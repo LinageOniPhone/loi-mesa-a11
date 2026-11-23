@@ -226,13 +226,21 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
       order[b] = v;
    }
 
-   /* Pass 0: everything in the low registers. Pass 1, if that runs out:
+   /* Pass 0: everything in the low registers. Pass 1: values that may live
+    * high take low halves only where enough stay free for the values that
+    * must live low (a budget per instruction), r32 and up elsewhere. Pass 2:
     * values that may live high search r32 and up first. */
+   int *lowonly = calloc(n + 1, sizeof(int)), *highlow = calloc(n + 1, sizeof(int));
+   for (unsigned i = 0; i < s->nr_ssa; ++i)
+      if (iv[i].start >= 0 && iv[i].low)
+         for (int p = iv[i].start; p <= iv[i].end; ++p)
+            lowonly[p] += halves(s->ssa_bits[i]);
    unsigned max_half = s->reserved;
    int owner_end[XD_NUM_HALVES];
    bool owner_multi[XD_NUM_HALVES];
    int failed = ok ? -1 : -2;
-   for (unsigned pass = 0; pass < 2 && ok; ++pass) {
+   for (unsigned pass = 0; pass < 3 && ok; ++pass) {
+      memset(highlow, 0, (n + 1) * sizeof(int));
       bool done = true;
       max_half = s->reserved;
       for (unsigned h = 0; h < XD_NUM_HALVES; ++h)
@@ -254,7 +262,15 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
          }
          unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
          unsigned first = ALIGN_POT(MAX2(s->reserved, s->ssa_min[v]), align);
-         unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
+         bool go_high = !iv[v].low && pass == 2;
+         if (!iv[v].low && pass == 1) {
+            for (int p = iv[v].start; p <= iv[v].end && !go_high; ++p)
+               go_high = lowonly[p] + highlow[p] + (int)need + (int)s->reserved > XD_LOW_HALVES;
+            if (!go_high)
+               for (int p = iv[v].start; p <= iv[v].end; ++p)
+                  highlow[p] += need;
+         }
+         unsigned start = go_high ? XD_LOW_HALVES : first;
          unsigned found = ~0u;
          /* a half is free if its owner's interval ended before this one
           * starts, or ends where it starts (read before the write, as the
@@ -295,6 +311,8 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
 
    *ivp = iv;
    *max_half_out = max_half;
+   free(lowonly);
+   free(highlow);
    free(order);
    free(loop_start);
    free(loop_end);

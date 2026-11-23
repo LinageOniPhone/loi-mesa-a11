@@ -8,6 +8,7 @@
 
 #include "xd_compiler.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_schedule.h"
 #include "compiler/glsl_types.h"
 
 const nir_shader_compiler_options xd_nir_options = {
@@ -168,6 +169,13 @@ xd_preprocess_nir(nir_shader *nir)
    /* phis to registers (copied in and out by the instruction selection) */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+
+   /* schedule within blocks to keep register pressure down (loads close to
+    * their uses), as Apple's code is: fewer registers and spills (a
+    * threshold of 24 measured best on the register-heavy tests). After
+    * leaving SSA, as nir_schedule requires. */
+   const nir_schedule_options sched = {.threshold = 24};
+   NIR_PASS(_, nir, nir_schedule, &sched);
 }
 
 bool
