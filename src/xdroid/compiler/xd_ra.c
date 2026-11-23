@@ -85,6 +85,12 @@ high_ok(const struct xd_ins *I)
    case XD_OP_FMUL:
    case XD_OP_FFMA:
    case XD_OP_BITOP:
+   case XD_OP_FCMPSEL:
+   case XD_OP_ICMPSEL:
+   case XD_OP_BFI:
+   case XD_OP_BFEIL:
+   case XD_OP_CONVERT:
+   case XD_OP_IMUL:
    case XD_OP_MOV:
    case XD_OP_LOAD:
    case XD_OP_STORE:
