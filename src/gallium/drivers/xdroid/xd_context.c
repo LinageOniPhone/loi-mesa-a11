@@ -51,8 +51,32 @@ static void *
 xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
               unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
 {
-   struct pipe_transfer *t = CALLOC_STRUCT(pipe_transfer);
+   struct pipe_transfer *t;
 
+   /*
+    * The recorded pass reads buffers when it runs, at the addresses of
+    * their storage when the draws were recorded: a write before then gets
+    * new storage (the old contents copied unless all of it is discarded),
+    * the old kept until the pass ran. Ending the pass instead would lose
+    * the tile's depth. Very large copies end the pass.
+    */
+   if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+       xd_draw_uses(xd_context(pctx), pres)) {
+      struct xd_resource *res = xd_resource(pres);
+      bool discard = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+      struct xd_bo *bo = discard || pres->width0 <= XD_RENAME_COPY_MAX
+                            ? xd_bo_create(xd_dev(pctx), res->bo->size, res->bo->heap) : NULL;
+
+      if (bo) {
+         if (!discard)
+            memcpy(bo->map, res->bo->map, pres->width0);
+         xd_draw_retire(xd_context(pctx), res->bo);
+         res->bo = bo;
+      } else {
+         xd_draw_flush(xd_context(pctx));
+      }
+   }
+   t = CALLOC_STRUCT(pipe_transfer);
    if (!t)
       return NULL;
    pipe_resource_reference(&t->resource, pres);
@@ -155,6 +179,24 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    t->layer_stride = (uintptr_t)res->stride * pres->height0;
    *out = t;
    return (uint8_t *)res->bo->map + box->y * res->stride + box->x * 4;
+}
+
+/* glBufferData on a buffer the pass reads: new storage, nothing to keep */
+static void
+xd_invalidate_resource(struct pipe_context *pctx, struct pipe_resource *pres)
+{
+   struct xd_resource *res = xd_resource(pres);
+   struct xd_bo *bo;
+
+   if (pres->target != PIPE_BUFFER || !xd_draw_uses(xd_context(pctx), pres))
+      return;
+   bo = xd_bo_create(xd_dev(pctx), res->bo->size, res->bo->heap);
+   if (!bo) {
+      xd_draw_flush(xd_context(pctx));
+      return;
+   }
+   xd_draw_retire(xd_context(pctx), res->bo);
+   res->bo = bo;
 }
 
 static void
@@ -440,6 +482,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->destroy = xd_context_destroy;
    p->flush = xd_flush;
    p->buffer_map = xd_buffer_map;
+   p->invalidate_resource = xd_invalidate_resource;
    p->buffer_unmap = xd_buffer_unmap;
    p->texture_map = xd_texture_map;
    p->texture_unmap = xd_texture_unmap;

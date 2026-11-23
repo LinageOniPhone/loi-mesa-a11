@@ -311,6 +311,20 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    return v;
 }
 
+/* the pass reads this buffer at the address recorded now (a write to it
+ * before the pass runs gets new storage: xd_buffer_map) */
+static void
+pass_buffer(struct xd_context *ctx, struct pipe_resource *pres)
+{
+   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
+      if (*r == pres)
+         return;
+   }
+   struct pipe_resource *ref = NULL;
+   pipe_resource_reference(&ref, pres);
+   util_dynarray_append(&ctx->pass_bufs, struct pipe_resource *, ref);
+}
+
 /* an OpenGL fragment shader's code for a blend state (false: refused) */
 static bool
 xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
@@ -674,6 +688,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
             return;
          }
          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
+         pass_buffer(ctx, b->buffer.resource);
          memcpy(attrs + 16 * a, &addr, 8);
          memcpy(attrs + 16 * a + 8, &stride, 4);
       }
@@ -763,6 +778,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                pipe_resource_reference(&d.ib, info->index.resource);
             }
             ib_va = xd_resource(d.ib)->bo->va + off;
+            pass_buffer(ctx, d.ib);
          }
          memcpy(blk, &ib_va, 8);
          memcpy(blk + 8, &first, 4);
@@ -1032,7 +1048,19 @@ out:
       pipe_resource_reference(&dr->ib, NULL);
    }
    util_dynarray_clear(&ctx->draws);
+   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
+      pipe_resource_reference(r, NULL);
+   util_dynarray_clear(&ctx->pass_bufs);
+   util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
+      xd_bo_destroy(dev, *b);
+   util_dynarray_clear(&ctx->retired);
    ctx->clear = false;
+}
+
+void
+xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo)
+{
+   util_dynarray_append(&ctx->retired, struct xd_bo *, bo);
 }
 
 /* whether the recorded pass uses a texture or index buffer, or renders into it */
@@ -1045,6 +1073,10 @@ xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
       if (dr->tex == pres || dr->ib == pres)
          return true;
    }
+   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
+      if (*r == pres)
+         return true;
+   }
    return false;
 }
 
@@ -1054,6 +1086,8 @@ xd_draw_init(struct xd_context *ctx)
    struct pipe_context *p = &ctx->base;
 
    util_dynarray_init(&ctx->draws, NULL);
+   util_dynarray_init(&ctx->pass_bufs, NULL);
+   util_dynarray_init(&ctx->retired, NULL);
    p->create_vs_state = xd_create_gfx_state;
    p->create_fs_state = xd_create_gfx_state;
    p->bind_vs_state = xd_bind_vs_state;
@@ -1082,4 +1116,6 @@ xd_draw_fini(struct xd_context *ctx)
    pipe_resource_reference(&ctx->target, NULL);
    pipe_sampler_view_reference(&ctx->fs_view, NULL);
    util_dynarray_fini(&ctx->draws);
+   util_dynarray_fini(&ctx->pass_bufs);
+   util_dynarray_fini(&ctx->retired);
 }

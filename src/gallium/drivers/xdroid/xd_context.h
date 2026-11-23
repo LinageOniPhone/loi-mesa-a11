@@ -14,6 +14,7 @@
  * compiler's uniform operands reach half 255) */
 #define XD_CB0_MAX     512
 #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
+#define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
 #define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 2 + 8 words in 0x80 bytes */
 
 struct xd_cb {
@@ -55,6 +56,8 @@ struct xd_context {
    bool clear;
    uint32_t clear_rgba[4];
    struct util_dynarray draws;      /* struct xd_draw */
+   struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
+   struct util_dynarray retired;    /* struct xd_bo *: buffers' old storage the draws read */
 };
 
 static inline struct xd_context *
@@ -82,5 +85,7 @@ void xd_draw_fini(struct xd_context *ctx);
 void xd_draw_flush(struct xd_context *ctx);
 /* whether the recorded pass reads or renders into a resource */
 bool xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres);
+/* a buffer's storage the recorded pass reads, kept until the pass ran */
+void xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo);
 
 #endif
