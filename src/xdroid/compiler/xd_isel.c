@@ -1611,15 +1611,17 @@ select_tex(struct isel *c, nir_tex_instr *tex)
    /* LOD: implicit (0, fragment only), bias (5), level (6), gradients (4) */
    unsigned mode = 0;
    int lodv = -1;
+   unsigned ngrad = 0;
    if (dxi >= 0 || dyi >= 0) {
-      if (dxi < 0 || dyi < 0 || dim != 1 || nir_src_num_components(tex->src[dxi].src) != 2) {
+      ngrad = 2 * nir_src_num_components(tex->src[dxi].src);
+      if (dxi < 0 || dyi < 0 || dim == 0 || tex->is_array || ngrad != 2 * nc) {
          fail(c, user, "texture gradients");
          return;
       }
-      /* 4 x 32-bit, interleaved as Apple's: dx.x, dy.x, dx.y, dy.y */
+      /* interleaved as Apple's: dx.x, dy.x, dx.y, dy.y (, dx.z, dy.z) */
       mode = 4;
-      lodv = new_ssa(c, 128);
-      for (unsigned i = 0; i < 4; ++i) {
+      lodv = new_ssa(c, 32 * ngrad);
+      for (unsigned i = 0; i < ngrad; ++i) {
          int src = (i & 1) ? dyi : dxi;
          tex_put(c, lodv, 2 * i, 32, get_val(c, val_of(c, tex->src[src].src.ssa, i >> 1), user),
                  user);
@@ -1653,14 +1655,18 @@ select_tex(struct isel *c, nir_tex_instr *tex)
       extra_kind = 0x40;
    }
    if (ri >= 0) {
-      if (extra >= 0 || (mode != 0)) {
-         fail(c, user, "texture compare with an offset or an explicit LOD");
-         return;
-      }
+      /* the reference (32-bit), then the offset (16-bit) if any: one group */
       struct val *r = get_val(c, val_of(c, tex->src[ri].src.ssa, 0), user);
-      extra = new_ssa(c, 32);
-      tex_put(c, extra, 0, 32, r, user);
-      extra_kind = 0x80;
+      unsigned g = new_ssa(c, extra >= 0 ? 48 : 32);
+      tex_put(c, g, 0, 32, r, user);
+      if (extra >= 0) {
+         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
+         m.src[0] = xd_ssa_part(extra, 16, 0);
+         m.dst = xd_ssa_part(g, 16, 2);
+         push(c, &m);
+      }
+      extra = g;
+      extra_kind |= 0x80;
    }
 
    struct xd_ins t = {.op = XD_OP_TEX, .nr_srcs = 3, .slot = T, .count = S,
@@ -1668,8 +1674,10 @@ select_tex(struct isel *c, nir_tex_instr *tex)
                       .tt = gather ? 0x40 | (tex->component << 4) : 0, .cc = extra_kind,
                       .inv = shared};
    t.src[0] = xd_ssa_part(cv, 32 * nc + (tex->is_array ? 16 : 0), cvoff);
-   t.src[1] = lodv >= 0 ? xd_ssa_part(lodv, mode == 4 ? 128 : 16, 0) : xd_imm(0, 16);
-   t.src[2] = extra >= 0 ? xd_ssa_part(extra, extra_kind == 0x80 ? 32 : 16, 0) : xd_imm(0, 16);
+   t.src[1] = lodv >= 0 ? xd_ssa_part(lodv, mode == 4 ? 32 * ngrad : 16, 0) : xd_imm(0, 16);
+   t.src[2] = extra >= 0 ? xd_ssa_part(extra, extra_kind == 0xc0 ? 48
+                                              : extra_kind == 0x80 ? 32 : 16, 0)
+                         : xd_imm(0, 16);
    unsigned d = push_def(c, &t, rbits * util_bitcount(mask));
    unsigned k = 0;
    for (unsigned i = 0; i < 4; ++i) {

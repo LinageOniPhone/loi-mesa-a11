@@ -284,8 +284,9 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
           * coordinates' register << 1 | 32-bit result, 40 = last use of
           * the coordinates (not when they are shared: inv); gather (40 | component << 4) | mask; LOD mode |
           * 08 kill helpers | 40, 80 = long form: LOD register (half), 80,
-          * extra operand (half | 1), kind (offset 40, compare 80 | LOD:
-          * none 20, fp16 or gradients 10, integer 30; 0 with compare). The
+          * extra operand (half | 1; compare and offset: the reference then
+          * the offset), kind (offset 40, compare 80 | LOD: fp16 or
+          * gradients 10, integer 30, none 20, none with compare 0). The
           * long form for 2D, explicit LODs and extra operands, as Apple. */
          xd_ref D = I->dst, C = I->src[0], L = I->src[1], X = I->src[2];
          unsigned dim = I->format & 3, flag = (I->format >> 2) & 1, icoord = (I->format >> 3) & 1;
@@ -305,14 +306,12 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          if (longf) {
             unsigned lod = lod_reg ? L.index : 0, kind;
             check(lod < 256);
-            if (I->cc & 0x80)
-               kind = 0;
-            else if (I->mode == 4 || (lod_reg && !icoord))
+            if (I->mode == 4 || (lod_reg && !icoord))
                kind = 0x10;
             else if (lod_reg)
                kind = 0x30;
             else
-               kind = 0x20;
+               kind = I->cc & 0x80 ? 0 : 0x20; /* none: 0 with compare */
             check(!extra || (X.index < 255 && !(X.index & 1)));
             raw |= ((uint64_t)lod << 48) | (0x80ull << 56);
             put(out, raw, 8);
