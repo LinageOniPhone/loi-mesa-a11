@@ -91,8 +91,8 @@ main(int argc, char **argv)
    FILE *fp = fopen(argv[3], "wb");
    fwrite(bin.code, 1, bin.size, fp);
    fclose(fp);
-   printf("%s: %u bytes of A11 code, %u register halves\n", argv[3], bin.size,
-          bin.nr_halves);
+   printf("%s: %u bytes of A11 code, %u register halves, %u bytes of scratch\n", argv[3],
+          bin.size, bin.nr_halves, bin.scratch_bytes);
 
    ralloc_free(nir);
    glsl_type_singleton_decref();

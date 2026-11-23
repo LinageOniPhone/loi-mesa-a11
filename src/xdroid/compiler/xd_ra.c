@@ -129,11 +129,15 @@ pinned_conflict(struct xd_shader *s, const struct interval *iv, unsigned v, unsi
    return false;
 }
 
-bool
-xd_allocate(struct xd_shader *s)
+/* One allocation attempt: -1 on success (s->ssa_reg filled, *max_half_out
+ * set), the value that found no register otherwise (*ivp: the intervals,
+ * for choosing what to spill; the caller frees them), -2 on an error. */
+static int
+try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
 {
    unsigned n = util_dynarray_num_elements(&s->ins, struct xd_ins);
    struct interval *iv = malloc(s->nr_ssa * sizeof(*iv));
+   free(s->ssa_reg);
    s->ssa_reg = malloc(s->nr_ssa * sizeof(uint32_t));
    for (unsigned i = 0; i < s->nr_ssa; ++i) {
       iv[i] = (struct interval){.start = -1, .end = -1};
@@ -227,6 +231,7 @@ xd_allocate(struct xd_shader *s)
    unsigned max_half = s->reserved;
    int owner_end[XD_NUM_HALVES];
    bool owner_multi[XD_NUM_HALVES];
+   int failed = ok ? -1 : -2;
    for (unsigned pass = 0; pass < 2 && ok; ++pass) {
       bool done = true;
       max_half = s->reserved;
@@ -272,6 +277,7 @@ xd_allocate(struct xd_shader *s)
          }
          if (found == ~0u) {
             done = false;
+            failed = v;
             break;
          }
          s->ssa_reg[v] = found;
@@ -281,13 +287,166 @@ xd_allocate(struct xd_shader *s)
          }
          max_half = MAX2(max_half, found + need);
       }
-      if (done)
+      if (done) {
+         failed = -1;
          break;
-      if (pass == 1) {
-         fprintf(stderr, "xd: out of registers (spilling not implemented)\n");
-         ok = false;
       }
    }
+
+   *ivp = iv;
+   *max_half_out = max_half;
+   free(order);
+   free(loop_start);
+   free(loop_end);
+   free(label_at);
+   return failed;
+}
+
+static unsigned
+ra_new_ssa(struct xd_shader *s, unsigned bits)
+{
+   unsigned i = s->nr_ssa++;
+   s->ssa_bits = realloc(s->ssa_bits, s->nr_ssa);
+   s->ssa_bits[i] = bits;
+   s->ssa_fixed = realloc(s->ssa_fixed, s->nr_ssa * sizeof(int16_t));
+   s->ssa_fixed[i] = -1;
+   s->ssa_min = realloc(s->ssa_min, s->nr_ssa);
+   s->ssa_min[i] = 0;
+   return i;
+}
+
+/* Can v live in scratch memory? Values up to 64 bits, never touched in
+ * parts (vectors built or read component by component stay), not pinned,
+ * not a spill's own temporary. */
+static bool
+spillable(struct xd_shader *s, unsigned v, const bool *temp)
+{
+   if (temp[v] || s->ssa_fixed[v] >= 0 || s->ssa_min[v] || s->ssa_bits[v] > 64)
+      return false;
+   xd_foreach_ins(s, I) {
+      xd_ref *refs[5] = {&I->dst, &I->src[0], &I->src[1], &I->src[2], &I->src[3]};
+      for (unsigned i = 0; i < 5; ++i)
+         if (refs[i]->kind == XD_REF_SSA && refs[i]->index == v &&
+             (refs[i]->offset || refs[i]->bits != s->ssa_bits[v]))
+            return false;
+      /* TEX/LD_VAR results are vectors in practice; MASK reads in place */
+      if (I->dst.kind == XD_REF_SSA && I->dst.index == v &&
+          (I->op == XD_OP_TEX || I->op == XD_OP_LD_VAR || I->op == XD_OP_PRELOAD))
+         return false;
+   }
+   return true;
+}
+
+/* A thread-private scratch access (Apple's spills: c5 60 00 11 00 c0 30 00):
+ * the value as 16-bit elements at slot (halves) */
+static struct xd_ins
+scratch_op(bool store, unsigned v, unsigned bits, unsigned slot)
+{
+   unsigned nh = bits <= 16 ? 1 : bits / 16;
+   struct xd_ins t = {.op = store ? XD_OP_STORE : XD_OP_LOAD, .format = 1,
+                      .mask = (1 << nh) - 1, .mode = 1 /* scratch */};
+   xd_ref data = xd_ssa(v, 16);
+   if (store) {
+      t.nr_srcs = 3;
+      t.src[0] = data;
+      t.src[1] = xd_imm(0, 64);
+      t.src[2] = xd_imm(slot, 32);
+   } else {
+      t.nr_srcs = 2;
+      t.dst = data;
+      t.src[0] = xd_imm(0, 64);
+      t.src[1] = xd_imm(slot, 32);
+   }
+   return t;
+}
+
+/* Spill v to slot: each definition writes a fresh temporary stored right
+ * after it; each use loads a fresh temporary right before it (and waits) */
+static void
+spill(struct xd_shader *s, unsigned v, unsigned slot, bool **temp)
+{
+   struct util_dynarray out;
+   util_dynarray_init(&out, NULL);
+   unsigned n = util_dynarray_num_elements(&s->ins, struct xd_ins);
+   unsigned bits = s->ssa_bits[v];
+   for (unsigned k = 0; k < n; ++k) {
+      struct xd_ins I = *util_dynarray_element(&s->ins, struct xd_ins, k);
+      bool reads = false;
+      for (unsigned i = 0; i < I.nr_srcs; ++i)
+         reads |= I.src[i].kind == XD_REF_SSA && I.src[i].index == v;
+      if (reads) {
+         unsigned u = ra_new_ssa(s, bits);
+         struct xd_ins ld = scratch_op(false, u, bits, slot);
+         struct xd_ins w = {.op = XD_OP_WAIT};
+         util_dynarray_append(&out, struct xd_ins, ld);
+         util_dynarray_append(&out, struct xd_ins, w);
+         for (unsigned i = 0; i < I.nr_srcs; ++i)
+            if (I.src[i].kind == XD_REF_SSA && I.src[i].index == v)
+               I.src[i].index = u;
+         *temp = realloc(*temp, s->nr_ssa);
+         (*temp)[u] = true;
+      }
+      bool writes = I.dst.kind == XD_REF_SSA && I.dst.index == v;
+      unsigned t = 0;
+      if (writes) {
+         t = ra_new_ssa(s, bits);
+         I.dst.index = t;
+         *temp = realloc(*temp, s->nr_ssa);
+         (*temp)[t] = true;
+      }
+      util_dynarray_append(&out, struct xd_ins, I);
+      if (writes) {
+         if (I.op == XD_OP_LOAD || I.op == XD_OP_TEX) {
+            struct xd_ins w = {.op = XD_OP_WAIT};
+            util_dynarray_append(&out, struct xd_ins, w);
+         }
+         struct xd_ins st = scratch_op(true, t, bits, slot);
+         util_dynarray_append(&out, struct xd_ins, st);
+      }
+   }
+   util_dynarray_fini(&s->ins);
+   s->ins = out;
+}
+
+bool
+xd_allocate(struct xd_shader *s)
+{
+   bool *temp = calloc(s->nr_ssa, 1);
+   unsigned max_half = 0;
+   bool ok = false;
+   for (unsigned round = 0; round < 4096; ++round) {
+      struct interval *iv = NULL;
+      int failed = try_allocate(s, &iv, &max_half);
+      if (failed == -1) {
+         ok = true;
+         free(iv);
+         break;
+      }
+      if (failed == -2) {
+         free(iv);
+         break;
+      }
+      /* spill the value live where allocation failed that lives longest */
+      int p = iv[failed].start, best = -1;
+      temp = realloc(temp, s->nr_ssa);
+      for (unsigned w = 0; w < s->nr_ssa; ++w) {
+         if (iv[w].start < 0 || iv[w].start > p || iv[w].end < p || !spillable(s, w, temp))
+            continue;
+         if (best < 0 || iv[w].end > iv[best].end)
+            best = w;
+      }
+      free(iv);
+      if (best < 0) {
+         fprintf(stderr, "xd: out of registers (nothing left to spill)\n");
+         break;
+      }
+      unsigned slot = s->scratch_halves;
+      s->scratch_halves += ALIGN_POT(halves(s->ssa_bits[best]), 2);
+      spill(s, best, slot, &temp);
+   }
+   free(temp);
+   if (!ok)
+      return false;
 
    /* rewrite SSA references to registers */
    xd_foreach_ins(s, I) {
@@ -301,10 +460,5 @@ xd_allocate(struct xd_shader *s)
    }
 
    s->max_half = max_half;
-   free(iv);
-   free(order);
-   free(loop_start);
-   free(loop_end);
-   free(label_at);
-   return ok;
+   return true;
 }

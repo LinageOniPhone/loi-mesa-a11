@@ -151,6 +151,7 @@ struct xd_shader {
                         * execution-mask counter in shaders with control
                         * flow) */
    unsigned nr_labels;
+   unsigned scratch_halves; /* thread-private scratch for spills, in halves */
    bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
    bool frag_vary;     /* fragment: there are varyings (the first read is
                         * marked) */
@@ -164,6 +165,7 @@ struct xd_binary {
    uint8_t *code;
    unsigned size;
    unsigned nr_halves;
+   unsigned scratch_bytes; /* per thread, for spills (0: none) */
 };
 
 void xd_preprocess_nir(nir_shader *nir);

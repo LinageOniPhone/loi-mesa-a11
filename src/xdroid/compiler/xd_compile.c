@@ -201,6 +201,7 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
       out->code = malloc(code.size);
       memcpy(out->code, code.data, code.size);
       out->nr_halves = s.max_half;
+      out->scratch_bytes = 2 * s.scratch_halves;
    }
 
    util_dynarray_fini(&code);

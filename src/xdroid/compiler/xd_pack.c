@@ -125,16 +125,21 @@ pack_mem(struct util_dynarray *out, struct xd_ins *I)
    xd_ref base = store ? I->src[1] : I->src[0];
    xd_ref off = store ? I->src[2] : I->src[1];
 
+   /* mode 1: thread-private scratch (spills), bit 28 and no base, as
+    * Apple's (c5 60 00 11 00 c0 30 00; its scratch loads lack bit 26 too) */
+   bool scratch = I->mode == 1;
    check(data.kind == XD_REF_REG);
-   check(base.bits == 64 && (base.kind == XD_REF_REG || base.kind == XD_REF_UNIFORM));
+   check(scratch ||
+         (base.bits == 64 && (base.kind == XD_REF_REG || base.kind == XD_REF_UNIFORM)));
    check(off.kind == XD_REF_IMM && off.imm < 0x10000);
 
-   uint64_t R = data.index, A = base.index, O = off.imm, F = I->format;
+   uint64_t R = data.index, A = scratch ? 0 : base.index, O = off.imm, F = I->format;
    uint64_t raw = (store ? 0x45 : 0x05) | ((F & 7) << 7) | ((R & 0x3f) << 10) |
                   ((A & 0xf) << 16) | ((O & 0xf) << 20) |
                   (1ull << 24) |                     /* offset: immediate */
-                  ((store ? 0ull : 1ull) << 26) |    /* set on loads */
-                  ((base.kind == XD_REF_UNIFORM ? 1ull : 0ull) << 27) |
+                  ((store || scratch ? 0ull : 1ull) << 26) | /* set on loads */
+                  ((uint64_t)scratch << 28) |
+                  ((!scratch && base.kind == XD_REF_UNIFORM ? 1ull : 0ull) << 27) |
                   (((O >> 4) & 0xf) << 32) | (((A >> 4) & 0xf) << 36) |
                   (((R >> 6) & 3) << 40) | ((uint64_t)I->shift << 42) |
                   (4ull << 44) | (1ull << 47) |      /* as Apple's A11 code */
