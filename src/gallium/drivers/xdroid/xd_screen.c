@@ -32,22 +32,38 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
    return "Apple";
 }
 
-/* buffers only, so far */
+/*
+ * Buffers, and linear 2D textures in the render-target formats (one level,
+ * one layer, one sample): rows of a multiple of 4 pixels, as the kernel's
+ * render job needs them.
+ */
 static struct pipe_resource *
 xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
 {
    struct xd_screen *screen = xd_screen(pscreen);
    struct xd_resource *res;
+   uint64_t size;
 
-   if (templ->target != PIPE_BUFFER)
+   if (templ->target == PIPE_BUFFER) {
+      size = templ->width0;
+   } else if (templ->target == PIPE_TEXTURE_2D && xd_format_renderable(templ->format) &&
+              templ->last_level == 0 && templ->array_size <= 1 && templ->depth0 <= 1 &&
+              templ->nr_samples <= 1) {
+      size = 0; /* below */
+   } else {
       return NULL;
+   }
    res = CALLOC_STRUCT(xd_resource);
    if (!res)
       return NULL;
    res->base = *templ;
    res->base.screen = pscreen;
    pipe_reference_init(&res->base.reference, 1);
-   res->bo = xd_bo_create(&screen->dev, templ->width0, XD_HEAP_GENERAL);
+   if (templ->target != PIPE_BUFFER) {
+      res->stride = ALIGN_POT(templ->width0, 4) * 4;
+      size = (uint64_t)res->stride * templ->height0;
+   }
+   res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
    if (!res->bo) {
       FREE(res);
       return NULL;
@@ -85,8 +101,19 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                        enum pipe_texture_target target, unsigned sample_count,
                        unsigned storage_sample_count, unsigned bind)
 {
-   return target == PIPE_BUFFER && sample_count <= 1 &&
-          !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER));
+   if (sample_count > 1)
+      return false;
+   if (target == PIPE_BUFFER)
+      return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+                        PIPE_BIND_VERTEX_BUFFER));
+   return target == PIPE_TEXTURE_2D && xd_format_renderable(format) &&
+          !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR));
+}
+
+static uint64_t
+xd_resource_get_address(struct pipe_screen *pscreen, struct pipe_resource *pres)
+{
+   return xd_resource(pres)->bo->va;
 }
 
 static void
@@ -166,7 +193,10 @@ xd_screen_create(int fd)
    ps->fence_reference = xd_fence_reference;
    ps->fence_finish = xd_fence_finish;
    ps->is_format_supported = xd_is_format_supported;
+   ps->resource_get_address = xd_resource_get_address;
    ps->nir_options[MESA_SHADER_COMPUTE] = &xd_nir_options; /* kernels too */
+   ps->nir_options[MESA_SHADER_VERTEX] = &xd_nir_options;
+   ps->nir_options[MESA_SHADER_FRAGMENT] = &xd_nir_options;
    xd_init_caps(screen);
    return ps;
 }

@@ -195,3 +195,22 @@ xd_submit_compute(struct xd_device *dev, uint64_t stream_va)
 
    return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
 }
+
+int
+xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
+{
+   struct xd_apple_render cmd = *r;
+   struct drm_pvr_job job = {
+      .type = DRM_PVR_JOB_TYPE_GEOMETRY,
+      .sync_ops = { .stride = sizeof(struct drm_pvr_sync_op) },
+      .cmd_stream = (uintptr_t)&cmd,
+      .cmd_stream_len = sizeof(cmd),
+   };
+   struct drm_pvr_ioctl_submit_jobs_args args = {
+      .jobs = { .stride = sizeof(job), .count = 1, .array = (uintptr_t)&job },
+   };
+
+   cmd.magic = XD_APPLE_RENDER_MAGIC;
+   cmd.vm_context_handle = dev->vm;
+   return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
+}

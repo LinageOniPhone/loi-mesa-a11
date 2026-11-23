@@ -23,7 +23,15 @@ struct xd_screen {
 struct xd_resource {
    struct pipe_resource base;
    struct xd_bo *bo;
+   unsigned stride; /* bytes per row: textures are linear, rows of a multiple of 4 pixels */
 };
+
+/* the render-target formats the kernel's render job stores (its format 1: BGRA8) */
+static inline bool
+xd_format_renderable(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
+}
 
 /* every submission is synchronous so far: a fence is always signalled */
 struct pipe_fence_handle {

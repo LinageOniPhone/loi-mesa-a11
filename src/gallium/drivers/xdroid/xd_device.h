@@ -43,6 +43,28 @@ struct xd_apple_compute {
    uint64_t _reserved1;
 };
 
+/*
+ * x-droid's Apple render job (version 1), the command stream of a geometry
+ * job: pvr_apple.h's struct pvr_apple_render. The kernel runs its tiler and
+ * 3D commands around the client's VDM stream: the target is cleared to
+ * clear_rgba first, then the stream's draws, then stored.
+ */
+#define XD_APPLE_RENDER_MAGIC 0x31524458 /* "XDR1" */
+#define XD_RENDER_MAX_W       1152
+#define XD_RENDER_MAX_H       2464
+
+struct xd_apple_render {
+   uint32_t magic;
+   uint32_t vm_context_handle;
+   uint64_t stream_va;
+   uint64_t target_va;
+   uint32_t width, height;
+   uint32_t stride_px;     /* a multiple of 4 */
+   uint32_t format;        /* 0: x2r10g10b10, 1: BGRA8 */
+   uint32_t clear_rgba[4]; /* IEEE single bits */
+   uint64_t _reserved;
+};
+
 struct xd_device {
    int fd;
    uint32_t vm;
@@ -68,5 +90,8 @@ void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
 
 /* Run a CDM control stream at stream_va to completion (synchronous). 0 or -errno. */
 int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
+
+/* Run a render (VDM stream, target) to completion (synchronous). 0 or -errno. */
+int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r);
 
 #endif

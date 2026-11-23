@@ -1,0 +1,59 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef XD_CONTEXT_H
+#define XD_CONTEXT_H
+
+#include "util/u_dynarray.h"
+#include "xd_screen.h"
+
+#define XD_MAX_GLOBALS 32
+#define XD_CB0_MAX     128 /* one uniform load: 32 words */
+
+struct xd_cb {
+   uint8_t data[XD_CB0_MAX];
+   unsigned size;
+};
+
+struct xd_gfx_shader;
+
+struct xd_context {
+   struct pipe_context base;
+
+   /* constant buffer 0 per stage (MESA_SHADER_VERTEX .. COMPUTE) */
+   struct xd_cb cb[MESA_SHADER_COMPUTE + 1];
+
+   /* compute */
+   struct xd_compute *cs;
+   struct pipe_resource *globals[XD_MAX_GLOBALS];
+   struct xd_bo *usc, *state, *stream; /* the launch's state program, uniforms, stream */
+
+   /* rendering (xd_draw.c): bound state, and the pass being recorded */
+   struct xd_gfx_shader *vs, *fs;
+   unsigned cull;                   /* PPP_CTRL cull mode */
+   struct pipe_resource *target;    /* colour buffer 0 */
+   bool clear;
+   uint32_t clear_rgba[4];
+   struct util_dynarray draws;      /* struct xd_draw */
+};
+
+static inline struct xd_context *
+xd_context(struct pipe_context *p)
+{
+   return (struct xd_context *)p;
+}
+
+static inline struct xd_device *
+xd_dev(struct pipe_context *pctx)
+{
+   return &xd_screen(pctx->screen)->dev;
+}
+
+void xd_draw_init(struct xd_context *ctx);
+void xd_draw_fini(struct xd_context *ctx);
+/* submit the recorded pass (draws and clear) as one render job */
+void xd_draw_flush(struct xd_context *ctx);
+
+#endif

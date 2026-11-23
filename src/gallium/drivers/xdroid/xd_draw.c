@@ -1,0 +1,451 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Rendering, first slice: a pass (a clear, then draws into colour buffer 0)
+ * becomes one kernel render job (x-droid's docs/GPU-DRIVER.md K2c-3: the
+ * kernel's tiler and 3D commands clear the target and store it; the client
+ * supplies the VDM stream). The stream, its PPP state and the state
+ * programs are built as x-droid's lab builds them (scripts/host/gpu-lab.py
+ * ta_draw_stream / draw_programs, iOS's words for these shader pairs) and
+ * as the kernel's gfx_cube_draw() does; the lab drew this way with our
+ * compiler's shaders, pixel-identical to Apple's.
+ *
+ * Per draw:
+ *   VDM   barrier (first draw), vertex state {0x48004000, 2, the vertex
+ *         state program, output count}, seven PPP state pointers, an index
+ *         list without index buffer {0x6e440600, count, 0, 0, 0xaa}; after
+ *         the last: the PPP terminate pointer, the stream terminate
+ *   PPP   varyings (f32 components), the fragment state program and the
+ *         varying block, OUTPUT_SEL, ISP words, region clip and viewport,
+ *         PPP_CTRL (cull mode), {0x20, 0}
+ *   USC   vertex state program (push constants: uniform load 0x03, the
+ *         launch), fragment state program (push constants: 0x17, the
+ *         launch, 58 f3 02 00, stop), the varying block
+ *
+ * Shaders are Vulkan-style (buffer references and push constants, vertex
+ * pulling through gl_VertexIndex), as x-droid's lab shaders. Supported so
+ * far: non-indexed triangle lists from vertex 0, no varyings or one
+ * varying of 2 or 4 floats (the layouts captured from iOS), every pass
+ * starts cleared (the kernel's render job has no load), BGRA8 targets.
+ */
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "compiler/nir/nir.h"
+#include "util/log.h"
+#include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
+#include "xd_compiler.h"
+#include "xd_context.h"
+
+struct xd_gfx_shader {
+   mesa_shader_stage stage;
+   struct xd_bo *code;
+   unsigned size, chunks;
+   unsigned nvary; /* f32 varying components written (vertex) or read (fragment) */
+};
+
+struct xd_draw {
+   struct xd_gfx_shader *vs, *fs;
+   struct xd_cb vcb, fcb;
+   unsigned count, cull;
+};
+
+/* iOS's varying blocks (G10's counterpart of the A10's DOUTI program) */
+static const uint8_t VARYING_VEC4[36] = {
+   0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00,
+   0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00,
+   0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00,
+};
+static const uint8_t VARYING_VEC2[36] = {
+   0x03, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x01, 0x01, 0x00,
+   0x03, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x01, 0x01, 0x00,
+   0x03, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x01, 0x01, 0x00,
+};
+static const uint8_t FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
+
+/* ---- shaders ---- */
+
+static unsigned
+count_varyings(nir_shader *nir, nir_variable_mode mode)
+{
+   unsigned n = 0;
+
+   nir_foreach_variable_with_modes(var, nir, mode) {
+      if (var->data.location >= VARYING_SLOT_VAR0)
+         n += glsl_get_components(var->type);
+   }
+   return n;
+}
+
+static void *
+xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+{
+   struct xd_binary bin = {0};
+   struct xd_gfx_shader *sh;
+   nir_shader *nir;
+   unsigned nvary;
+
+   if (cso->type != PIPE_SHADER_IR_NIR)
+      return NULL;
+   nir = cso->ir.nir;
+   nvary = count_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
+                                                                     : nir_var_shader_in);
+   if (nvary != 0 && nvary != 2 && nvary != 4) {
+      mesa_loge("xdroid: %u varying components: only 0, 2 or 4 (one varying) so far", nvary);
+      ralloc_free(nir);
+      return NULL;
+   }
+   xd_preprocess_nir(nir);
+   if (!xd_compile_nir(nir, &bin, NULL) || bin.scratch_bytes) {
+      mesa_loge("xdroid: %s shader cannot be compiled%s",
+                nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
+                bin.scratch_bytes ? " (it spills)" : "");
+      ralloc_free(nir);
+      free(bin.code);
+      return NULL;
+   }
+   sh = CALLOC_STRUCT(xd_gfx_shader);
+   sh->stage = nir->info.stage;
+   sh->nvary = nvary;
+   ralloc_free(nir);
+   sh->code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
+   if (!sh->code) {
+      free(bin.code);
+      FREE(sh);
+      return NULL;
+   }
+   memcpy(sh->code->map, bin.code, bin.size);
+   sh->size = bin.size;
+   sh->chunks = CLAMP(DIV_ROUND_UP(bin.nr_halves, 16), 1, 16);
+   free(bin.code);
+   return sh;
+}
+
+static void
+xd_delete_gfx_state(struct pipe_context *pctx, void *cso)
+{
+   struct xd_context *ctx = xd_context(pctx);
+   struct xd_gfx_shader *sh = cso;
+
+   /* recorded draws may still use it */
+   xd_draw_flush(ctx);
+   if (ctx->vs == sh)
+      ctx->vs = NULL;
+   if (ctx->fs == sh)
+      ctx->fs = NULL;
+   xd_bo_destroy(xd_dev(pctx), sh->code);
+   FREE(sh);
+}
+
+static void
+xd_bind_vs_state(struct pipe_context *pctx, void *cso)
+{
+   xd_context(pctx)->vs = cso;
+}
+
+static void
+xd_bind_fs_state(struct pipe_context *pctx, void *cso)
+{
+   xd_context(pctx)->fs = cso;
+}
+
+/* ---- fixed-function state ---- */
+
+/*
+ * PPP_CTRL bits 0-1, the cull mode (Orchard's A10 notes): the lab culled
+ * the back faces of a cube with counter-clockwise fronts with 1, so 1 culls
+ * clockwise triangles; 2 (counter-clockwise) and 3 (both) by analogy, not
+ * checked on the GPU yet.
+ */
+static void *
+xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasterizer_state *rs)
+{
+   unsigned *cull = MALLOC(sizeof(unsigned));
+   bool cw_is_back = rs->front_ccw;
+
+   if (rs->cull_face == PIPE_FACE_NONE)
+      *cull = 0;
+   else if (rs->cull_face == PIPE_FACE_FRONT_AND_BACK)
+      *cull = 3;
+   else
+      *cull = (rs->cull_face == PIPE_FACE_BACK) == cw_is_back ? 1 : 2;
+   return cull;
+}
+
+static void
+xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
+{
+   xd_context(pctx)->cull = cso ? *(unsigned *)cso : 0;
+}
+
+static void
+xd_delete_state(struct pipe_context *pctx, void *cso)
+{
+   FREE(cso);
+}
+
+static void
+xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffer_state *fb)
+{
+   struct xd_context *ctx = xd_context(pctx);
+   struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+
+   if (t != ctx->target)
+      xd_draw_flush(ctx);
+   pipe_resource_reference(&ctx->target, t);
+}
+
+static void
+xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_state *scissor,
+         const union pipe_color_union *color, double depth, unsigned stencil)
+{
+   struct xd_context *ctx = xd_context(pctx);
+
+   if (!(buffers & PIPE_CLEAR_COLOR0))
+      return;
+   if (scissor)
+      mesa_logw("xdroid: scissored clears not supported yet: clearing everything");
+   /* a clear starts a pass: the render job clears before its draws */
+   if (ctx->draws.size)
+      xd_draw_flush(ctx);
+   ctx->clear = true;
+   for (unsigned i = 0; i < 4; ++i)
+      ctx->clear_rgba[i] = fui(color->f[i]);
+}
+
+static void
+xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsigned drawid_offset,
+            const struct pipe_draw_indirect_info *indirect,
+            const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
+{
+   struct xd_context *ctx = xd_context(pctx);
+
+   if (!ctx->vs || !ctx->fs || !ctx->target)
+      return;
+   if (indirect || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
+       info->instance_count > 1) {
+      mesa_loge("xdroid: draw not supported yet (only non-indexed triangle lists)");
+      return;
+   }
+   if (ctx->vs->nvary != ctx->fs->nvary) {
+      mesa_loge("xdroid: vertex shader writes %u varying components, fragment shader reads %u",
+                ctx->vs->nvary, ctx->fs->nvary);
+      return;
+   }
+   for (unsigned i = 0; i < num_draws; ++i) {
+      struct xd_draw d = {
+         .vs = ctx->vs, .fs = ctx->fs,
+         .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+         .count = draws[i].count, .cull = ctx->cull,
+      };
+
+      if (draws[i].start || draws[i].count < 3)
+         continue; /* the index list counts from vertex 0 */
+      util_dynarray_append(&ctx->draws, struct xd_draw, d);
+   }
+}
+
+/* ---- the pass: one render job ---- */
+
+static void
+put32(uint8_t *p, uint32_t v)
+{
+   memcpy(p, &v, 4);
+}
+
+static void
+put64(uint8_t *p, uint64_t v)
+{
+   memcpy(p, &v, 8);
+}
+
+#define USC_PER_DRAW   0x100 /* vertex state program, fragment state program, varying block */
+#define PPP_PER_DRAW   0x400 /* PPP chunks (0x100), vertex (0x200) and fragment (0x300) constants */
+
+void
+xd_draw_flush(struct xd_context *ctx)
+{
+   struct xd_device *dev = xd_dev(&ctx->base);
+   unsigned ndraws = util_dynarray_num_elements(&ctx->draws, struct xd_draw);
+   struct xd_resource *rt;
+   struct xd_bo *usc = NULL, *stream = NULL;
+   unsigned W, H, tx, ty, nw = 0;
+   uint64_t vdm_size, ppp_base, term_va;
+   uint32_t *vdm;
+   int err;
+
+   if (!ndraws && !ctx->clear)
+      return;
+   if (!ctx->target)
+      goto out;
+   rt = xd_resource(ctx->target);
+   W = ctx->target->width0;
+   H = ctx->target->height0;
+   if (W > XD_RENDER_MAX_W || H > XD_RENDER_MAX_H) {
+      mesa_loge("xdroid: render target %ux%u larger than the kernel's %ux%u", W, H,
+                XD_RENDER_MAX_W, XD_RENDER_MAX_H);
+      goto out;
+   }
+   tx = DIV_ROUND_UP(W, 32);
+   ty = DIV_ROUND_UP(H, 32);
+
+   /* VDM words: barrier, per draw 5 + 14 + 5, then the terminate pointer and stream end */
+   vdm_size = align64(4 * (1 + 24 * ndraws + 3), 0x100);
+   ppp_base = vdm_size + 0x100;        /* the PPP terminate chunk sits in between */
+   usc = xd_bo_create(dev, MAX2(ndraws, 1) * USC_PER_DRAW, XD_HEAP_USC);
+   stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 0x10000, XD_HEAP_GENERAL);
+   if (!usc || !stream) {
+      mesa_loge("xdroid: no memory for the render pass");
+      goto out;
+   }
+   vdm = stream->map;
+   term_va = stream->va + vdm_size;
+   {
+      uint32_t term[3] = { 0x02000000, (tx - 1) << 18 | (ty - 1), 0 };
+      memcpy((uint8_t *)stream->map + vdm_size, term, sizeof(term));
+   }
+
+   vdm[nw++] = 0x20000160; /* barrier */
+   for (unsigned d = 0; d < ndraws; ++d) {
+      struct xd_draw *dr = util_dynarray_element(&ctx->draws, struct xd_draw, d);
+      uint8_t *u = (uint8_t *)usc->map + d * USC_PER_DRAW;
+      uint32_t usc_off = (uint32_t)(usc->va - XD_USC_BASE) + d * USC_PER_DRAW;
+      uint32_t vs_prog = usc_off, fs_prog = usc_off + 0x40, varying = usc_off + 0x80;
+      uint32_t vmain = (uint32_t)(dr->vs->code->va - XD_USC_BASE);
+      uint32_t fmain = (uint32_t)(dr->fs->code->va - XD_USC_BASE);
+      uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
+      uint8_t *pp = (uint8_t *)stream->map + pbase;
+      uint64_t vcb_va = stream->va + pbase + 0x200, fcb_va = stream->va + pbase + 0x300;
+      unsigned nv = dr->vs->nvary, off = 0;
+
+      /* the vertex state program */
+      memcpy(pp + 0x200, dr->vcb.data, dr->vcb.size);
+      if (dr->vcb.size) {
+         put64(u + off, 0x03 | (uint64_t)(DIV_ROUND_UP(dr->vcb.size, 4) & 0x1f) << 21 |
+                        (vcb_va >> 2) << 26);
+         off += 8;
+      }
+      /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
+      put64(u + off, 0x1000f | (uint64_t)(dr->vs->chunks & 0xf) << 4 |
+                     (nv == 4 ? 1ull << 36 : 0) | (uint64_t)(vmain >> 6) << 38);
+      off += 8;
+      u[off++] = 0x08; u[off++] = 0x01;
+
+      /* the fragment state program */
+      off = 0x40;
+      memcpy(pp + 0x300, dr->fcb.data, dr->fcb.size);
+      if (dr->fcb.size) {
+         put64(u + off, 0x17 | (uint64_t)(DIV_ROUND_UP(dr->fcb.size, 4) & 0x1f) << 21 |
+                        (fcb_va >> 2) << 26);
+         off += 8;
+      }
+      put64(u + off, 0x9050f | (uint64_t)(dr->fs->chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
+                     1ull << 32 | (uint64_t)(fmain >> 6) << 38);
+      off += 8;
+      memcpy(u + off, FS58, 4); off += 4;
+      u[off++] = 0x08; u[off++] = 0x01;
+      if (nv)
+         memcpy(u + 0x80, nv == 4 ? VARYING_VEC4 : VARYING_VEC2, 36);
+
+      /* the PPP chunks */
+      const uint32_t chunks[7][9] = {
+         { 0x000c0000, nv, 0 },
+         { 0x000000c0, 0xffff8002, fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
+         { 0x00020000, (4 + nv) << 24 | 0x010000 },
+         { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
+         { 0x00000c00, 0x80000000 | (tx - 1), ty - 1, fui(W / 2.0f), fui(W / 2.0f),
+           fui(H / 2.0f), fui(-(H / 2.0f)), 0, fui(1.0f) },
+         { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
+         { 0x00000020, 0 },
+      };
+      static const unsigned chunk_len[7] = { 3, 5, 2, 6, 9, 3, 2 };
+      uint64_t ptr[7];
+      unsigned coff = 0;
+
+      for (unsigned c = 0; c < 7; ++c) {
+         ptr[c] = stream->va + pbase + coff;
+         memcpy(pp + coff, chunks[c], 4 * chunk_len[c]);
+         coff += 4 * chunk_len[c];
+      }
+
+      /* the VDM words */
+      vdm[nw++] = 0x48004000;
+      vdm[nw++] = 2;
+      vdm[nw++] = vs_prog | 1 << 2;
+      vdm[nw++] = 4 + nv; /* vertex outputs: position, then the varying */
+      for (unsigned c = 0; c < 7; ++c) {
+         vdm[nw++] = chunk_len[c] << 8 | (uint32_t)(ptr[c] >> 32);
+         vdm[nw++] = (uint32_t)ptr[c];
+      }
+      vdm[nw++] = 0x6e440600;
+      vdm[nw++] = dr->count;
+      vdm[nw++] = 0;
+      vdm[nw++] = 0;
+      vdm[nw++] = 0xaa;
+   }
+   vdm[nw++] = 3 << 8 | (uint32_t)(term_va >> 32);
+   vdm[nw++] = (uint32_t)term_va;
+   vdm[nw++] = 0xc0000000;
+   assert(4 * nw <= vdm_size);
+
+   {
+      struct xd_apple_render r = {
+         .stream_va = stream->va,
+         .target_va = rt->bo->va,
+         .width = W,
+         .height = H,
+         .stride_px = rt->stride / 4,
+         .format = 1,
+      };
+
+      if (ctx->clear)
+         memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
+      if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
+         fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
+                 ", stream %#" PRIx64 ", USC %#" PRIx64 "\n",
+                 ndraws, W, H, rt->bo->va, stream->va, usc->va);
+      err = xd_submit_render(dev, &r);
+      if (err)
+         mesa_loge("xdroid: render job failed: %d", err);
+   }
+
+out:
+   xd_bo_destroy(dev, usc);
+   xd_bo_destroy(dev, stream);
+   util_dynarray_clear(&ctx->draws);
+   ctx->clear = false;
+}
+
+void
+xd_draw_init(struct xd_context *ctx)
+{
+   struct pipe_context *p = &ctx->base;
+
+   util_dynarray_init(&ctx->draws, NULL);
+   p->create_vs_state = xd_create_gfx_state;
+   p->create_fs_state = xd_create_gfx_state;
+   p->bind_vs_state = xd_bind_vs_state;
+   p->bind_fs_state = xd_bind_fs_state;
+   p->delete_vs_state = xd_delete_gfx_state;
+   p->delete_fs_state = xd_delete_gfx_state;
+   p->create_rasterizer_state = xd_create_rasterizer_state;
+   p->bind_rasterizer_state = xd_bind_rasterizer_state;
+   p->delete_rasterizer_state = xd_delete_state;
+   p->set_framebuffer_state = xd_set_framebuffer_state;
+   p->clear = xd_clear;
+   p->draw_vbo = xd_draw_vbo;
+}
+
+void
+xd_draw_fini(struct xd_context *ctx)
+{
+   xd_draw_flush(ctx);
+   pipe_resource_reference(&ctx->target, NULL);
+   util_dynarray_fini(&ctx->draws);
+}

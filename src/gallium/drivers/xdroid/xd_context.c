@@ -35,35 +35,14 @@
 #include "xd_compiler.h"
 #include "xd_screen.h"
 
-#define XD_MAX_GLOBALS 32
+#include "xd_context.h"
+
 #define XD_STREAM_SIZE 0x10000 /* the CDM may read past the stream: keep mapped memory */
-#define XD_CB0_MAX     128     /* one uniform load: 32 words */
 
 struct xd_compute {
    struct xd_bo *code;
    unsigned size, chunks;
 };
-
-struct xd_context {
-   struct pipe_context base;
-   struct xd_compute *cs;
-   uint8_t cb0[XD_CB0_MAX];
-   unsigned cb0_size;
-   struct pipe_resource *globals[XD_MAX_GLOBALS];
-   struct xd_bo *usc, *state, *stream; /* the launch's state program, uniforms, stream */
-};
-
-static inline struct xd_context *
-xd_context(struct pipe_context *p)
-{
-   return (struct xd_context *)p;
-}
-
-static struct xd_device *
-xd_dev(struct pipe_context *pctx)
-{
-   return &xd_screen(pctx->screen)->dev;
-}
 
 /* ---- transfers: buffers are CPU-mapped and coherent, jobs synchronous ---- */
 
@@ -83,6 +62,30 @@ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned le
    return (uint8_t *)xd_resource(pres)->bo->map + box->x;
 }
 
+/* linear 2D textures */
+static void *
+xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
+               unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
+{
+   struct xd_resource *res = xd_resource(pres);
+   struct pipe_transfer *t;
+
+   if (level || box->z || box->depth > 1)
+      return NULL;
+   /* the GPU writes render targets during a render: finish the pass first */
+   xd_draw_flush(xd_context(pctx));
+   t = CALLOC_STRUCT(pipe_transfer);
+   if (!t)
+      return NULL;
+   pipe_resource_reference(&t->resource, pres);
+   t->usage = usage;
+   t->box = *box;
+   t->stride = res->stride;
+   t->layer_stride = (uintptr_t)res->stride * pres->height0;
+   *out = t;
+   return (uint8_t *)res->bo->map + box->y * res->stride + box->x * 4;
+}
+
 static void
 xd_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
 {
@@ -93,6 +96,7 @@ xd_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
 static void
 xd_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned flags)
 {
+   xd_draw_flush(xd_context(pctx));
    if (fence) {
       struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
 
@@ -177,6 +181,11 @@ xd_get_compute_state_info(struct pipe_context *pctx, void *cso,
    info->private_memory = 0;
 }
 
+/*
+ * Constant buffer 0 of each stage, copied: a compute kernel's arguments, a
+ * vertex or fragment shader's push constants (our compiler reads byte B
+ * from uniform half B / 2 in every stage).
+ */
 static void
 xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint index,
                        const struct pipe_constant_buffer *cb)
@@ -184,9 +193,9 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
    struct xd_context *ctx = xd_context(pctx);
    const void *src = NULL;
 
-   if (shader != MESA_SHADER_COMPUTE || index != 0)
+   if (shader >= ARRAY_SIZE(ctx->cb) || index != 0)
       return;
-   ctx->cb0_size = 0;
+   ctx->cb[shader].size = 0;
    if (!cb)
       return;
    if (cb->user_buffer)
@@ -197,8 +206,8 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
       mesa_loge("xdroid: constant buffer 0 larger than %u bytes", XD_CB0_MAX);
       return;
    }
-   memcpy(ctx->cb0, src, cb->buffer_size);
-   ctx->cb0_size = cb->buffer_size;
+   memcpy(ctx->cb[shader].data, src, cb->buffer_size);
+   ctx->cb[shader].size = cb->buffer_size;
 }
 
 /* the buffers' GPU addresses, added to what the handles point at */
@@ -265,8 +274,8 @@ xd_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
    }
 
    /* the uniform block */
-   memcpy(ctx->state->map, ctx->cb0, ctx->cb0_size);
-   words = DIV_ROUND_UP(ctx->cb0_size, 4);
+   memcpy(ctx->state->map, ctx->cb[MESA_SHADER_COMPUTE].data, ctx->cb[MESA_SHADER_COMPUTE].size);
+   words = DIV_ROUND_UP(ctx->cb[MESA_SHADER_COMPUTE].size, 4);
 
    /* the state program */
    prog_off = (uint32_t)(ctx->usc->va - XD_USC_BASE);
@@ -323,6 +332,7 @@ xd_context_destroy(struct pipe_context *pctx)
    struct xd_context *ctx = xd_context(pctx);
    struct xd_device *dev = xd_dev(pctx);
 
+   xd_draw_fini(ctx);
    for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
       pipe_resource_reference(&ctx->globals[i], NULL);
    xd_bo_destroy(dev, ctx->usc);
@@ -345,6 +355,8 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->flush = xd_flush;
    p->buffer_map = xd_buffer_map;
    p->buffer_unmap = xd_buffer_unmap;
+   p->texture_map = xd_texture_map;
+   p->texture_unmap = xd_buffer_unmap;
    p->buffer_subdata = u_default_buffer_subdata;
    p->transfer_flush_region = u_default_transfer_flush_region;
    p->memory_barrier = xd_memory_barrier;
@@ -355,5 +367,6 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->get_compute_state_info = xd_get_compute_state_info;
    p->set_global_binding = xd_set_global_binding;
    p->launch_grid = xd_launch_grid;
+   xd_draw_init(ctx);
    return p;
 }
