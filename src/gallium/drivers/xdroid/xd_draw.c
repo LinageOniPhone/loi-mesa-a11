@@ -96,7 +96,9 @@ struct xd_draw {
    bool flat_last;            /* flat varyings from the triangle's last vertex */
    uint64_t fs_code_va;
    unsigned fs_chunks;
-   uint32_t ispa;             /* ISP word A (front and back): depth test, pass type */
+   uint32_t ispa[2];          /* ISP words A, B and control (front, back): depth and */
+   uint32_t ispb[2];          /* stencil tests, pass type */
+   uint32_t ispctl;
    float depth[2];            /* the viewport's z: translate, scale */
    struct pipe_resource *tex; /* referenced until the pass is submitted */
    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
@@ -599,7 +601,7 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
 {
    struct xd_context *ctx = xd_context(pctx);
 
-   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)))
+   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
       return;
    if (scissor)
       mesa_logw("xdroid: scissored clears not supported yet: clearing everything");
@@ -612,6 +614,10 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
 
       z->depth_valid = false;     /* the next pass starts at this depth */
       z->depth_clear = fui(depth);
+   }
+   if ((buffers & PIPE_CLEAR_STENCIL) && ctx->zs && xd_resource(ctx->zs)->stencil) {
+      xd_resource(ctx->zs)->stencil_valid = false;
+      xd_resource(ctx->zs)->stencil_clear = stencil & 0xff;
    }
    if (!(buffers & PIPE_CLEAR_COLOR0))
       return;
@@ -750,10 +756,32 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
                    (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0);
 
+   /*
+    * The stencil test (Rogue's ISPB, as iOS's: compare bits 25-27 in
+    * PIPE_FUNC order, ops on stencil fail / depth fail / pass at 22, 19, 16,
+    * read mask 8-15, write mask 0-7; the reference in ISPA's low byte;
+    * ISPCTL's two-sided bit 19 with it). Gallium's ops in Rogue's order:
+    * the wrapping ones and invert differ.
+    */
+   static const uint8_t sop[8] = { 0, 1, 2, 3, 4, 6, 7, 5 };
+   uint32_t ispas[2] = { ispa, ispa }, ispbs[2] = { 0x0e000000, 0x0e000000 }, ispctl = 0x40000;
+   if (ctx->zs && xd_resource(ctx->zs)->stencil && dsa && dsa->stencil[0].enabled) {
+      for (unsigned f = 0; f < 2; ++f) {
+         const struct pipe_stencil_state *st = &dsa->stencil[f && dsa->stencil[1].enabled ? 1 : 0];
+         unsigned ref = ctx->stencil_ref.ref_value[f && dsa->stencil[1].enabled ? 1 : 0];
+
+         ispas[f] |= ref & 0xff;
+         ispbs[f] = st->func << 25 | sop[st->fail_op] << 22 | sop[st->zfail_op] << 19 |
+                    sop[st->zpass_op] << 16 | st->valuemask << 8 | st->writemask;
+      }
+      ispctl |= 1u << 19;
+   }
+
    for (unsigned i = 0; i < num_draws; ++i) {
       struct xd_draw d = {
          .vs = ctx->vs, .fs = ctx->fs,
-         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks, .ispa = ispa,
+         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks,
+         .ispa = { ispas[0], ispas[1] }, .ispb = { ispbs[0], ispbs[1] }, .ispctl = ispctl,
          .depth = { ctx->has_viewport ? ctx->viewport.translate[2] : 0.0f,
                     ctx->has_viewport ? ctx->viewport.scale[2] : 1.0f },
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
@@ -944,6 +972,9 @@ xd_draw_flush(struct xd_context *ctx)
       memcpy(u + off, FS58, 4); off += 4;
       u[off++] = 0x08; u[off++] = 0x01;
       assert(off <= 0x80); /* texture 16 + uniforms 32 + launch 8 + 6 bytes */
+      if (xd_trace())
+         fprintf(stderr, "xdroid: draw %u: ISP ctl %08x, front %08x %08x, back %08x %08x\n", d,
+                 dr->ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1]);
       if (xd_trace()) {
          fprintf(stderr, "xdroid: draw %u: vertex constants %u bytes, fragment %u bytes; "
                  "fragment state program:", d, dr->vcb.size, dr->fcb.size);
@@ -972,7 +1003,7 @@ xd_draw_flush(struct xd_context *ctx)
            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
-         { 0x0000001f, 0x00040000, dr->ispa, 0x0e000000, dr->ispa, 0x0e000000 },
+         { 0x0000001f, dr->ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
          { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
            fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
@@ -1034,6 +1065,10 @@ xd_draw_flush(struct xd_context *ctx)
          r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
          r.depth_va = zs->bo->va;
          r.depth_clear = zs->depth_clear;
+         if (zs->stencil) {
+            r.flags |= XD_RENDER_STENCIL_STORE | (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
+            r.stencil_clear = zs->stencil_clear;
+         }
       }
       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
          fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
@@ -1055,9 +1090,12 @@ xd_draw_flush(struct xd_context *ctx)
       }
       if (!err && zs && (r.flags & XD_RENDER_DEPTH_STORE))
          zs->depth_valid = true;
+      if (!err && zs && (r.flags & XD_RENDER_STENCIL_STORE))
+         zs->stencil_valid = true;
       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
          const uint32_t *m = zs->bo->map;
-         uint64_t n = zs->bo->size / 4, last = 0, count = 0;
+         uint64_t n = XD_DEPTH_SIZE(zs->base.width0, zs->base.height0) *
+                      atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
          for (uint64_t i = 0; i < n; ++i)
             if (m[i] != 0xabababab) {
                last = i;
@@ -1066,6 +1104,25 @@ xd_draw_flush(struct xd_context *ctx)
          fprintf(stderr, "xdroid: depth store: %" PRIu64 " words written, the last at byte %#"
                  PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 ")\n", count,
                  4 * last + 4, XD_DEPTH_SIZE(W, H), zs->bo->size);
+         if (zs->stencil) {   /* the stencil plane's bytes */
+            const uint8_t *b = (const uint8_t *)zs->bo->map;
+            uint64_t s0 = XD_STENCIL_OFFSET(W, H), s1 = n * 4, sl = 0, sc = 0;
+            uint64_t hist[256] = {0};
+            for (uint64_t i = s0; i < s1; ++i)
+               if (b[i] != 0xab) {
+                  sl = i;
+                  sc++;
+                  hist[b[i]]++;
+               }
+            fprintf(stderr, "xdroid: stencil values:");
+            for (unsigned v = 0; v < 256; ++v)
+               if (hist[v])
+                  fprintf(stderr, " %#x x%" PRIu64, v, hist[v]);
+            fprintf(stderr, "\n");
+            fprintf(stderr, "xdroid: stencil store: %" PRIu64 " bytes written from %#" PRIx64
+                    ", the last at %#" PRIx64 " (expected end %#" PRIx64 ")\n", sc, s0, sl + 1,
+                    s0 + XD_STENCIL_SIZE(W, H));
+         }
       }
       if (err)
          mesa_loge("xdroid: render job failed: %d", err);

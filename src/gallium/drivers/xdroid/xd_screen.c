@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/format/u_format.h"
 #include "xd_screen.h"
 
 #include <stdlib.h>
@@ -90,6 +91,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       /* the render job loads and stores depth as 32-bit floats in iOS's
        * tiled layout (x-droid kernel patch 0036), whatever the format */
       size = XD_DEPTH_SIZE(templ->width0, templ->height0);
+      if (util_format_has_stencil(util_format_description(templ->format))) {
+         res->stencil = true;
+         size = XD_STENCIL_OFFSET(templ->width0, templ->height0) +
+                XD_STENCIL_SIZE(templ->width0, templ->height0);
+      }
       if (getenv("XD_DEPTH_PAD"))     /* finding faults: more room, marked */
          size *= atoi(getenv("XD_DEPTH_PAD"));
       res->depth_clear = 0x3f800000;

@@ -29,6 +29,9 @@ struct xd_resource {
    /* depth buffers (32-bit float, 32x32 tiles, whatever the format): */
    bool depth_valid;     /* the memory holds depth a pass stored */
    uint32_t depth_clear; /* else the depth a pass starts at (IEEE single) */
+   bool stencil;         /* a stencil plane follows (Z24S8 and the like) */
+   bool stencil_valid;
+   uint8_t stencil_clear;
 };
 
 /*

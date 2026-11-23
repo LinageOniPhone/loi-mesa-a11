@@ -245,7 +245,8 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
       .cmd_stream = (uintptr_t)&cmd,
       /* the 64-byte command unless there is a depth buffer (kernels before
        * patch 0036 take only that) */
-      .cmd_stream_len = r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE)
+      .cmd_stream_len = r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE |
+                                    XD_RENDER_STENCIL_LOAD | XD_RENDER_STENCIL_STORE)
                            ? sizeof(cmd) : offsetof(struct xd_apple_render, depth_va),
    };
    struct drm_pvr_ioctl_submit_jobs_args args = {

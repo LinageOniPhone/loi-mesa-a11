@@ -67,13 +67,16 @@ struct xd_apple_render {
    /* x-droid kernel patch 0036: sent only with the depth flags */
    uint64_t depth_va;      /* 32-bit float depth, 32x32 tiles */
    uint32_t depth_clear;   /* IEEE single bits */
-   uint32_t _reserved2;
+   uint32_t stencil_clear; /* 0-255 (patch 0037) */
 };
 
 /* the depth buffer: tiles load their depth from it (else depth_clear) and
  * store it back */
 #define XD_RENDER_DEPTH_LOAD  (1u << 1)
 #define XD_RENDER_DEPTH_STORE (1u << 2)
+/* the stencil plane after the depth plane (x-droid kernel patch 0037) */
+#define XD_RENDER_STENCIL_LOAD  (1u << 3)
+#define XD_RENDER_STENCIL_STORE (1u << 4)
 /* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
  * render job stores them, measured), up to the last tile's index */
 static inline uint64_t
@@ -85,6 +88,20 @@ XD_DEPTH_SIZE(unsigned w, unsigned h)
    for (unsigned b = 0; b < 16; b++)
       m |= (uint64_t)((y >> b) & 1) << (2 * b) | (uint64_t)((x >> b) & 1) << (2 * b + 1);
    return (m + 1) * 4096;
+}
+
+/* the stencil plane: after the depth plane at the next 16 KiB, a byte per
+ * pixel (the depth tiles at 1 KiB) */
+static inline uint64_t
+XD_STENCIL_OFFSET(unsigned w, unsigned h)
+{
+   return (XD_DEPTH_SIZE(w, h) + 16383) & ~16383ull;
+}
+
+static inline uint64_t
+XD_STENCIL_SIZE(unsigned w, unsigned h)
+{
+   return XD_DEPTH_SIZE(w, h) / 4;
 }
 
 /* tiles start as the target's pixels instead of the clear colour (BGRA8;

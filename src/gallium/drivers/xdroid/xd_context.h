@@ -50,7 +50,8 @@ struct xd_context {
    bool has_viewport;               /* set by the frontend (GL); else the whole target */
    struct pipe_blend_state *blend;  /* colour buffer 0's blending (fragment code) */
    float blend_color[4];
-   struct pipe_depth_stencil_alpha_state *dsa; /* the depth test (ISP words) */
+   struct pipe_depth_stencil_alpha_state *dsa; /* the depth and stencil tests (ISP words) */
+   struct pipe_stencil_ref stencil_ref;
    bool has_zs;                     /* a depth buffer is bound */
    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
    struct pipe_resource *target;    /* colour buffer 0 */

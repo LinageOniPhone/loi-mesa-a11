@@ -40,8 +40,6 @@ xd_bind_blend(struct pipe_context *pctx, void *cso)
 static void *
 xd_create_dsa(struct pipe_context *pctx, const struct pipe_depth_stencil_alpha_state *s)
 {
-   if (s->stencil[0].enabled)
-      mesa_logw("xdroid: stencil test not supported yet: ignored");
    return mem_dup(s, sizeof(*s));
 }
 
@@ -113,6 +111,7 @@ xd_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
 static void
 xd_set_stencil_ref(struct pipe_context *pctx, const struct pipe_stencil_ref ref)
 {
+   xd_context(pctx)->stencil_ref = ref;
 }
 
 static void
