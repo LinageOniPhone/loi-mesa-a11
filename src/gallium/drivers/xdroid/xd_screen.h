@@ -26,6 +26,9 @@ struct xd_resource {
    struct xd_bo *bo;
    unsigned stride; /* render targets: bytes per row, rows of a multiple of 4 pixels */
    bool twiddled;   /* sampled textures: RGBA8 texels in Morton order, y bit first */
+   /* depth buffers (32-bit float, 32x32 tiles, whatever the format): */
+   bool depth_valid;     /* the memory holds depth a pass stored */
+   uint32_t depth_clear; /* else the depth a pass starts at (IEEE single) */
 };
 
 /*

@@ -41,9 +41,9 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
  * render job needs them.
  */
 /*
- * Depth buffers: the depth test runs in the tile (the render job clears
- * each tile's depth to 1.0 and neither loads nor stores it), so a depth
- * resource only gives GL its storage; its contents are not kept.
+ * Depth buffers: the depth test runs in the tile; the render job loads it
+ * from and stores it to the depth resource (32-bit float tiles, x-droid
+ * kernel patch 0036), so depth survives from one pass to the next.
  */
 static bool
 xd_format_depth(enum pipe_format f)
@@ -86,6 +86,13 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
        !(templ->bind & PIPE_BIND_RENDER_TARGET)) {
       res->twiddled = true;
       size = (uint64_t)templ->width0 * templ->height0 * 4;
+   } else if (xd_format_depth(templ->format)) {
+      /* the render job loads and stores depth as 32-bit floats in iOS's
+       * tiled layout (x-droid kernel patch 0036), whatever the format */
+      size = XD_DEPTH_SIZE(templ->width0, templ->height0);
+      if (getenv("XD_DEPTH_PAD"))     /* finding faults: more room, marked */
+         size *= atoi(getenv("XD_DEPTH_PAD"));
+      res->depth_clear = 0x3f800000;
    } else if (templ->target != PIPE_BUFFER) {
       res->stride = ALIGN_POT(templ->width0, 4) * 4;
       size = (uint64_t)res->stride * templ->height0;
@@ -95,6 +102,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       FREE(res);
       return NULL;
    }
+   if (xd_format_depth(templ->format) && getenv("XD_DEPTH_PAD"))
+      memset(res->bo->map, 0xab, size);
    return &res->base;
 }
 

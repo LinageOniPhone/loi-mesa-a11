@@ -243,7 +243,10 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
       .type = DRM_PVR_JOB_TYPE_GEOMETRY,
       .sync_ops = { .stride = sizeof(struct drm_pvr_sync_op) },
       .cmd_stream = (uintptr_t)&cmd,
-      .cmd_stream_len = sizeof(cmd),
+      /* the 64-byte command unless there is a depth buffer (kernels before
+       * patch 0036 take only that) */
+      .cmd_stream_len = r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE)
+                           ? sizeof(cmd) : offsetof(struct xd_apple_render, depth_va),
    };
    struct drm_pvr_ioctl_submit_jobs_args args = {
       .jobs = { .stride = sizeof(job), .count = 1, .array = (uintptr_t)&job },

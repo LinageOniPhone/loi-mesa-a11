@@ -64,7 +64,28 @@ struct xd_apple_render {
    uint32_t clear_rgba[4]; /* IEEE single bits */
    uint32_t flags;         /* XD_RENDER_* */
    uint32_t _reserved;
+   /* x-droid kernel patch 0036: sent only with the depth flags */
+   uint64_t depth_va;      /* 32-bit float depth, 32x32 tiles */
+   uint32_t depth_clear;   /* IEEE single bits */
+   uint32_t _reserved2;
 };
+
+/* the depth buffer: tiles load their depth from it (else depth_clear) and
+ * store it back */
+#define XD_RENDER_DEPTH_LOAD  (1u << 1)
+#define XD_RENDER_DEPTH_STORE (1u << 2)
+/* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
+ * render job stores them, measured), up to the last tile's index */
+static inline uint64_t
+XD_DEPTH_SIZE(unsigned w, unsigned h)
+{
+   unsigned x = (w + 31) / 32 - 1, y = (h + 31) / 32 - 1;
+   uint64_t m = 0;
+
+   for (unsigned b = 0; b < 16; b++)
+      m |= (uint64_t)((y >> b) & 1) << (2 * b) | (uint64_t)((x >> b) & 1) << (2 * b + 1);
+   return (m + 1) * 4096;
+}
 
 /* tiles start as the target's pixels instead of the clear colour (BGRA8;
  * x-droid kernel patch 0035) */

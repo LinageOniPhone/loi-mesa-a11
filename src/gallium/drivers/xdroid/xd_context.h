@@ -51,7 +51,8 @@ struct xd_context {
    struct pipe_blend_state *blend;  /* colour buffer 0's blending (fragment code) */
    float blend_color[4];
    struct pipe_depth_stencil_alpha_state *dsa; /* the depth test (ISP words) */
-   bool has_zs;                     /* a depth buffer is bound (kept in the tile) */
+   bool has_zs;                     /* a depth buffer is bound */
+   struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
    struct pipe_resource *target;    /* colour buffer 0 */
    bool clear;
    uint32_t clear_rgba[4];

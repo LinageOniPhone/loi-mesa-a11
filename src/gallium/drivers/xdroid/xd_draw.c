@@ -586,9 +586,10 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    struct xd_context *ctx = xd_context(pctx);
    struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
 
-   if (t != ctx->target)
+   if (t != ctx->target || fb->zsbuf.texture != ctx->zs)
       xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, t);
+   pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
    ctx->has_zs = fb->zsbuf.texture != NULL;
 }
 
@@ -598,18 +599,22 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
 {
    struct xd_context *ctx = xd_context(pctx);
 
-   /* depth lives in the tile, cleared to 1.0 when each pass starts */
-   if ((buffers & PIPE_CLEAR_DEPTH) && depth != 1.0)
-      mesa_logw("xdroid: depth clears to %g not supported yet: 1.0", depth);
-   if ((buffers & PIPE_CLEAR_DEPTH) && !(buffers & PIPE_CLEAR_COLOR0) && ctx->draws.size)
-      mesa_logw("xdroid: a depth clear between draws is not supported yet: ignored");
-   if (!(buffers & PIPE_CLEAR_COLOR0))
+   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)))
       return;
    if (scissor)
       mesa_logw("xdroid: scissored clears not supported yet: clearing everything");
-   /* a clear starts a pass: the render job clears before its draws */
+   /* a clear starts a pass (the render job clears before its draws): the
+    * pass so far runs first; the other buffer carries over (loaded) */
    if (ctx->draws.size)
       xd_draw_flush(ctx);
+   if ((buffers & PIPE_CLEAR_DEPTH) && ctx->zs) {
+      struct xd_resource *z = xd_resource(ctx->zs);
+
+      z->depth_valid = false;     /* the next pass starts at this depth */
+      z->depth_clear = fui(depth);
+   }
+   if (!(buffers & PIPE_CLEAR_COLOR0))
+      return;
    ctx->clear = true;
    for (unsigned i = 0; i < 4; ++i)
       ctx->clear_rgba[i] = fui(color->f[i]);
@@ -1022,19 +1027,45 @@ xd_draw_flush(struct xd_context *ctx)
          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
       else
          r.flags = XD_RENDER_LOAD;
+      /* the depth buffer: loaded unless cleared since, stored for the next
+       * pass */
+      struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
+      if (zs) {
+         r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
+         r.depth_va = zs->bo->va;
+         r.depth_clear = zs->depth_clear;
+      }
       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
          fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
                  ", stream %#" PRIx64 ", USC %#" PRIx64 "%s\n",
                  ndraws, W, H, rt->bo->va, stream->va, usc->va,
                  r.flags & XD_RENDER_LOAD ? ", loading the target" : ", cleared");
+      if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace") && zs)
+         fprintf(stderr, "xdroid: depth buffer %#" PRIx64 ": %s, stored\n", zs->bo->va,
+                 r.flags & XD_RENDER_DEPTH_LOAD ? "loaded" : "cleared");
       err = xd_submit_render(dev, &r);
       if (err == -EINVAL && r.flags) {
          static bool warned;
          if (!warned)
-            mesa_logw("xdroid: the kernel cannot load the target (patch 0035): clearing instead");
+            mesa_logw("xdroid: the kernel cannot load the target or keep depth (patches "
+                      "0035, 0036): clearing instead");
          warned = true;
          r.flags = 0;
          err = xd_submit_render(dev, &r);
+      }
+      if (!err && zs && (r.flags & XD_RENDER_DEPTH_STORE))
+         zs->depth_valid = true;
+      if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
+         const uint32_t *m = zs->bo->map;
+         uint64_t n = zs->bo->size / 4, last = 0, count = 0;
+         for (uint64_t i = 0; i < n; ++i)
+            if (m[i] != 0xabababab) {
+               last = i;
+               count++;
+            }
+         fprintf(stderr, "xdroid: depth store: %" PRIu64 " words written, the last at byte %#"
+                 PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 ")\n", count,
+                 4 * last + 4, XD_DEPTH_SIZE(W, H), zs->bo->size);
       }
       if (err)
          mesa_loge("xdroid: render job failed: %d", err);
@@ -1114,6 +1145,7 @@ xd_draw_fini(struct xd_context *ctx)
 {
    xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, NULL);
+   pipe_resource_reference(&ctx->zs, NULL);
    pipe_sampler_view_reference(&ctx->fs_view, NULL);
    util_dynarray_fini(&ctx->draws);
    util_dynarray_fini(&ctx->pass_bufs);
