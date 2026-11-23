@@ -60,7 +60,7 @@ xd_insert_waits(struct xd_shader *s)
          memset(pending, 0, s->nr_ssa * sizeof(bool));
       }
       util_dynarray_append(&out, struct xd_ins, *I);
-      if (I->op == XD_OP_LOAD)
+      if (I->op == XD_OP_LOAD || I->op == XD_OP_TEX)
          pending[I->dst.index] = true;
    }
 
