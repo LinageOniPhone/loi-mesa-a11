@@ -19,22 +19,28 @@
 
 enum val_kind {
    VAL_NONE,
-   VAL_SSA,      /* in a virtual register */
+   VAL_SSA,      /* in a virtual register (index, offset into a vector) */
    VAL_UNIFORM,  /* a uniform register */
    VAL_CONST,    /* a constant */
    VAL_EXTENDED, /* (ssa 32-bit) extended to 64, << shift */
    VAL_SR,       /* a special register, read with get_sr on first use */
+   VAL_FMOD,     /* fneg/fabs of an SSA value: a source modifier of its fp
+                  * users, an instruction only for other users */
+   VAL_CMP,      /* a comparison: folded into the compare-select that uses
+                  * it, 0/1 in a register for other users */
 };
 
 struct val {
    enum val_kind kind;
    uint8_t bits;
-   uint32_t index; /* SSA index or uniform half */
-   uint64_t value; /* constant */
-   bool sext;
+   uint8_t offset;   /* VAL_SSA/VAL_FMOD: halves into a vector value */
+   uint32_t index;   /* SSA index or uniform half */
+   uint64_t value;   /* constant */
+   bool sext, neg, abs;
    uint8_t shift;
    uint8_t sr;
-   int32_t moved;  /* VAL_UNIFORM/VAL_SR: SSA of its copy in registers, or -1 */
+   int32_t moved;    /* SSA of its copy in registers, or -1 */
+   nir_alu_instr *cmp;
 };
 
 struct isel {
@@ -59,13 +65,20 @@ fail(struct isel *c, nir_instr *instr, const char *why)
    c->failed = true;
 }
 
+/* 8-bit values live in 16-bit halves */
+static unsigned
+reg_bits(unsigned bits)
+{
+   return bits < 16 ? 16 : bits;
+}
+
 static unsigned
 new_ssa(struct isel *c, unsigned bits)
 {
    struct xd_shader *s = c->s;
    unsigned i = s->nr_ssa++;
    s->ssa_bits = realloc(s->ssa_bits, s->nr_ssa);
-   s->ssa_bits[i] = bits;
+   s->ssa_bits[i] = reg_bits(bits);
    return i;
 }
 
@@ -87,8 +100,56 @@ push(struct isel *c, const struct xd_ins *t)
    util_dynarray_append(&c->s->ins, struct xd_ins, *t);
 }
 
-static unsigned new_ssa(struct isel *c, unsigned bits);
-static struct xd_ins *emit(struct isel *c, enum xd_op op);
+static struct val
+ssa_val(unsigned index, unsigned bits)
+{
+   return (struct val){.kind = VAL_SSA, .bits = reg_bits(bits), .index = index, .moved = -1};
+}
+
+static void
+set_ssa(struct isel *c, nir_def *def, unsigned index)
+{
+   *val_of(c, def, 0) = ssa_val(index, def->bit_size);
+}
+
+/* Push t with a new destination of `bits`; returns its SSA */
+static unsigned
+push_def(struct isel *c, struct xd_ins *t, unsigned bits)
+{
+   unsigned d = new_ssa(c, bits);
+   t->dst = xd_ssa(d, reg_bits(bits));
+   push(c, t);
+   return d;
+}
+
+static unsigned
+mov_imm(struct isel *c, uint32_t v, unsigned bits)
+{
+   struct xd_ins t = {.op = XD_OP_MOV_IMM, .nr_srcs = 1};
+   t.src[0] = xd_imm(v, bits);
+   return push_def(c, &t, bits);
+}
+
+static xd_ref reg_of(struct isel *c, struct val *v, nir_instr *user);
+static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y,
+                            unsigned bits, nir_instr *user);
+
+static int
+fp8_of(struct val *v)
+{
+   if (v->kind != VAL_CONST || v->bits != 32)
+      return -1;
+   union { float f; uint32_t u; } x = {.u = (uint32_t)v->value};
+   for (unsigned e8 = 0; e8 < 256; ++e8) {
+      unsigned e = (e8 >> 4) & 7, m = e8 & 0xf;
+      float y = e == 0 ? (m / 16.0f) * 0.25f : (1.0f + m / 16.0f) * (float)(1 << e) / 8.0f;
+      if (e8 & 0x80)
+         y = -y;
+      if (y == x.f && (y != 0.0f || (x.u >> 31) == (e8 >> 7)))
+         return e8;
+   }
+   return -1;
+}
 
 /* A register holding a value (moving uniforms and constants in) */
 static xd_ref
@@ -96,30 +157,21 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
 {
    switch (v->kind) {
    case VAL_SSA:
-      return xd_ssa(v->index, v->bits);
+      return xd_ssa_part(v->index, v->bits, v->offset);
    case VAL_SR: {
       if (v->moved < 0) {
-         unsigned d = new_ssa(c, 32);
-         struct xd_ins *I = emit(c, XD_OP_GET_SR);
-         I->dst = xd_ssa(d, 32);
-         I->sr = v->sr;
-         v->moved = d;
+         struct xd_ins t = {.op = XD_OP_GET_SR, .sr = v->sr};
+         v->moved = push_def(c, &t, 32);
       }
-      if (v->bits == 64) { /* a 64-bit special register: zero-extended */
-         v->kind = VAL_EXTENDED;
-         v->index = v->moved;
+      if (v->bits == 64)
          fail(c, user, "64-bit special register used directly");
-      }
       return xd_ssa(v->moved, 32);
    }
    case VAL_UNIFORM: {
       if (v->moved < 0) {
-         unsigned d = new_ssa(c, v->bits);
-         struct xd_ins *I = emit(c, XD_OP_MOV_U);
-         I->dst = xd_ssa(d, v->bits);
-         I->src[0] = xd_uniform(v->index, v->bits);
-         I->nr_srcs = 1;
-         v->moved = d;
+         struct xd_ins t = {.op = XD_OP_MOV_U, .nr_srcs = 1};
+         t.src[0] = xd_uniform(v->index, v->bits);
+         v->moved = push_def(c, &t, v->bits);
       }
       return xd_ssa(v->moved, v->bits);
    }
@@ -128,13 +180,27 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
          fail(c, user, "64-bit constant");
          return xd_imm(0, 32);
       }
-      unsigned bits = v->bits == 64 ? 32 : v->bits;
-      unsigned d = new_ssa(c, bits);
-      struct xd_ins *I = emit(c, XD_OP_MOV_IMM);
-      I->dst = xd_ssa(d, bits);
-      I->src[0] = xd_imm((uint32_t)v->value, bits);
-      I->nr_srcs = 1;
-      return xd_ssa(d, bits);
+      unsigned bits = v->bits == 64 ? 32 : reg_bits(v->bits);
+      return xd_ssa(mov_imm(c, (uint32_t)v->value, bits), bits);
+   }
+   case VAL_FMOD: {
+      if (v->moved < 0) {
+         struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
+         t.src[0] = xd_ssa_part(v->index, v->bits, v->offset);
+         t.src[0].neg = v->neg;
+         t.src[0].abs = v->abs;
+         t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+         v->moved = push_def(c, &t, 32);
+      }
+      return xd_ssa(v->moved, 32);
+   }
+   case VAL_CMP: {
+      if (v->moved < 0) {
+         struct val one = {.kind = VAL_CONST, .bits = 32, .value = 1, .moved = -1};
+         struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
+         v->moved = emit_select(c, v, &one, &zero, 32, user);
+      }
+      return xd_ssa(v->moved, 32);
    }
    default:
       fail(c, user, "operand kind");
@@ -142,82 +208,238 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
    }
 }
 
-static xd_ref
-as_reg(struct isel *c, nir_def *def, nir_instr *user)
-{
-   return reg_of(c, val_of(c, def, 0), user);
-}
-
-/* A special register's value as a 32-bit SSA (reading it now if needed) */
+/* A source's value, special registers read into registers */
 static struct val *
-sr_as_ssa(struct isel *c, struct val *v, nir_instr *user)
+get(struct isel *c, nir_alu_src *src, nir_instr *user)
 {
+   struct val *v = val_of(c, src->src.ssa, src->swizzle[0]);
    if (v->kind == VAL_SR) {
       unsigned bits = v->bits;
       v->bits = 32;
       xd_ref r = reg_of(c, v, user);
-      *v = (struct val){.kind = bits == 64 ? VAL_EXTENDED : VAL_SSA,
-                        .bits = bits, .index = r.index, .moved = -1};
+      *v = (struct val){.kind = bits == 64 ? VAL_EXTENDED : VAL_SSA, .bits = bits,
+                        .index = r.index, .moved = -1};
    }
    return v;
 }
 
-/* An ALU operand: a register, or an 8-bit immediate where allowed */
 static xd_ref
-alu_src(struct isel *c, nir_alu_src *src, bool imm8, bool fp, nir_instr *user)
+as_reg(struct isel *c, nir_def *def, unsigned comp, nir_instr *user)
 {
-   nir_def *def = src->src.ssa;
-   struct val *v = sr_as_ssa(c, val_of(c, def, src->swizzle[0]), user);
-   if (v->kind == VAL_CONST && imm8) {
-      if (!fp && v->value < 0x100)
-         return xd_imm((uint32_t)v->value, v->bits);
-      /* fp: Apple's 8-bit float (sign, exponent bias 3, 4-bit mantissa) */
-      if (fp && v->bits == 32) {
-         union { float f; uint32_t u; } x = {.u = (uint32_t)v->value};
-         for (unsigned e8 = 0; e8 < 256; ++e8) {
-            unsigned e = (e8 >> 4) & 7, m = e8 & 0xf;
-            float y = e == 0 ? (m / 16.0f) * 0.25f
-                             : (1.0f + m / 16.0f) * (float)(1 << e) / 8.0f;
-            if (e8 & 0x80)
-               y = -y;
-            if (y == x.f)
-               return xd_imm(e8, 32);
-         }
-      }
+   return reg_of(c, val_of(c, def, comp), user);
+}
+
+/* An integer operand: a register, or an 8-bit immediate where allowed */
+static xd_ref
+int_operand(struct isel *c, struct val *v, bool imm8, nir_instr *user)
+{
+   if (imm8 && v->kind == VAL_CONST && v->value < 0x100)
+      return xd_imm((uint32_t)v->value, reg_bits(v->bits));
+   return reg_of(c, v, user);
+}
+
+/* An fp operand: a register with modifiers, or an 8-bit float immediate */
+static xd_ref
+fp_operand(struct isel *c, struct val *v, bool imm8, nir_instr *user)
+{
+   if (imm8) {
+      int e8 = fp8_of(v);
+      if (e8 >= 0)
+         return xd_imm(e8, 32);
+   }
+   if (v->kind == VAL_FMOD) {
+      xd_ref r = xd_ssa_part(v->index, v->bits, v->offset);
+      r.neg = v->neg;
+      r.abs = v->abs;
+      return r;
    }
    return reg_of(c, v, user);
 }
 
-static void
-set_ssa(struct isel *c, nir_def *def, unsigned index)
+static bool
+is_fp_cmp(nir_op op)
 {
-   *val_of(c, def, 0) = (struct val){.kind = VAL_SSA, .bits = def->bit_size,
-                                     .index = index, .moved = -1};
+   return op == nir_op_flt || op == nir_op_fge || op == nir_op_feq || op == nir_op_fneu;
+}
+
+static bool
+is_int_cmp(nir_op op)
+{
+   return op == nir_op_ilt || op == nir_op_ige || op == nir_op_ult || op == nir_op_uge ||
+          op == nir_op_ieq || op == nir_op_ine;
+}
+
+/* D = cc(A, B) ? X : Y */
+static unsigned
+emit_cmpsel(struct isel *c, bool fp, unsigned cc, xd_ref A, xd_ref B, struct val *x,
+            struct val *y, unsigned bits, nir_instr *user)
+{
+   struct xd_ins t = {.op = fp ? XD_OP_FCMPSEL : XD_OP_ICMPSEL, .nr_srcs = 4, .cc = cc};
+   t.src[0] = A;
+   t.src[1] = B;
+   /* fp compare-selects: X and Y in registers, as Apple's compiler does */
+   t.src[2] = fp ? reg_of(c, x, user) : int_operand(c, x, true, user);
+   t.src[3] = fp ? reg_of(c, y, user) : int_operand(c, y, true, user);
+   return push_def(c, &t, bits);
+}
+
+/* cond ? x : y, the condition a comparison (folded) or a 0/1 value */
+static unsigned
+emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsigned bits,
+            nir_instr *user)
+{
+   if (bits != 32) {
+      fail(c, user, "select size");
+      return 0;
+   }
+   if (cond->kind == VAL_CMP && cond->moved < 0) {
+      nir_alu_instr *cmp = cond->cmp;
+      unsigned sbits = nir_src_bit_size(cmp->src[0].src);
+      struct val *a = get(c, &cmp->src[0], user), *b = get(c, &cmp->src[1], user);
+      bool swap = false;
+      if (sbits != 32) {
+         fail(c, &cmp->instr, "comparison size");
+         return 0;
+      }
+      if (is_fp_cmp(cmp->op)) {
+         /* selector = (M1 condition << 1) | 1: eq 1, lt 3, ge b */
+         unsigned sel = cmp->op == nir_op_flt ? 0x3 : cmp->op == nir_op_fge ? 0xb : 0x1;
+         swap = cmp->op == nir_op_fneu;
+         xd_ref A = fp_operand(c, a, false, user), B = fp_operand(c, b, true, user);
+         return emit_cmpsel(c, true, sel, A, B, swap ? y : x, swap ? x : y, bits, user);
+      }
+      /* M1 integer conditions: ult 1, seq 4, slt 5 */
+      unsigned cc;
+      switch (cmp->op) {
+      case nir_op_ilt: cc = 5; break;
+      case nir_op_ige: cc = 5; swap = true; break;
+      case nir_op_ult: cc = 1; break;
+      case nir_op_uge: cc = 1; swap = true; break;
+      case nir_op_ieq: cc = 4; break;
+      default: cc = 4; swap = true; break; /* ine */
+      }
+      xd_ref A = reg_of(c, a, user), B = int_operand(c, b, true, user);
+      return emit_cmpsel(c, false, cc, A, B, swap ? y : x, swap ? x : y, bits, user);
+   }
+   /* a 0/1 value: cond == 0 ? y : x */
+   xd_ref A = reg_of(c, cond, user);
+   return emit_cmpsel(c, false, 4, A, xd_imm(0, 32), y, x, bits, user);
+}
+
+static void
+select_shift(struct isel *c, nir_alu_instr *alu)
+{
+   nir_instr *user = &alu->instr;
+   struct val *x = get(c, &alu->src[0], user), *k = get(c, &alu->src[1], user);
+   xd_ref amount;
+   if (k->kind == VAL_CONST) {
+      amount = xd_imm(k->value & 31, 32);
+   } else {
+      /* NIR's shifts use the amount's low 5 bits: mask it, as Apple's
+       * compiler does */
+      struct xd_ins m = {.op = XD_OP_BITOP, .nr_srcs = 2, .tt = 0x8};
+      m.src[0] = reg_of(c, k, user);
+      m.src[1] = xd_imm(31, 32);
+      amount = xd_ssa(push_def(c, &m, 32), 32);
+   }
+   struct xd_ins t = {.nr_srcs = 3};
+   if (alu->op == nir_op_ishr) {
+      t.op = XD_OP_ASR;
+      t.nr_srcs = 2;
+      t.src[0] = reg_of(c, x, user);
+      t.src[1] = amount;
+   } else {
+      /* x << k = bfi(0, x, k); x >> k = bfeil(0, x, k), full width */
+      t.op = alu->op == nir_op_ishl ? XD_OP_BFI : XD_OP_BFEIL;
+      t.src[0] = xd_imm(0, 32);
+      t.src[1] = reg_of(c, x, user);
+      t.src[2] = amount;
+   }
+   set_ssa(c, &alu->def, push_def(c, &t, 32));
 }
 
 static void
 select_alu(struct isel *c, nir_alu_instr *alu)
 {
    nir_def *def = &alu->def;
+   nir_instr *user = &alu->instr;
    unsigned bits = def->bit_size;
-   struct val *srcv = sr_as_ssa(c, val_of(c, alu->src[0].src.ssa, alu->src[0].swizzle[0]),
-                                &alu->instr);
    struct val *dstv = val_of(c, def, 0);
 
+   /* vectors: only gathering components */
+   if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4 ||
+       (alu->op == nir_op_mov && def->num_components > 1)) {
+      for (unsigned i = 0; i < def->num_components; ++i) {
+         unsigned s = alu->op == nir_op_mov ? 0 : i;
+         unsigned comp = alu->op == nir_op_mov ? alu->src[0].swizzle[i]
+                                               : alu->src[s].swizzle[0];
+         *val_of(c, def, i) = *val_of(c, alu->src[s].src.ssa, comp);
+      }
+      return;
+   }
    if (def->num_components != 1) {
-      fail(c, &alu->instr, "vector ALU");
+      fail(c, user, "vector ALU");
+      return;
+   }
+
+   unsigned sbits = nir_src_bit_size(alu->src[0].src);
+   struct val *srcv = get(c, &alu->src[0], user);
+
+   if (is_fp_cmp(alu->op) || is_int_cmp(alu->op)) {
+      *dstv = (struct val){.kind = VAL_CMP, .bits = 1, .cmp = alu, .moved = -1};
       return;
    }
 
    switch (alu->op) {
+   case nir_op_bcsel: {
+      struct val *x = get(c, &alu->src[1], user), *y = get(c, &alu->src[2], user);
+      set_ssa(c, def, emit_select(c, srcv, x, y, bits, user));
+      return;
+   }
+   case nir_op_b2f32:
+   case nir_op_b2i32: {
+      bool f = alu->op == nir_op_b2f32;
+      struct val one = {.kind = VAL_CONST, .bits = 32, .value = f ? 0x3f800000 : 1,
+                        .moved = -1};
+      struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
+      set_ssa(c, def, emit_select(c, srcv, &one, &zero, 32, user));
+      return;
+   }
+
    case nir_op_u2u32:
+   case nir_op_i2i32:
       if (srcv->kind == VAL_EXTENDED && srcv->shift == 0) { /* truncation */
-         *dstv = (struct val){.kind = VAL_SSA, .bits = 32, .index = srcv->index,
-                              .moved = -1};
+         *dstv = ssa_val(srcv->index, 32);
          return;
       }
-      if (srcv->bits == 32) {
+      if (sbits == 32) {
          *dstv = *srcv;
+         return;
+      }
+      if (sbits <= 16 && alu->op == nir_op_u2u32) {
+         /* zero-extension: 0 + x (16-bit B), as Apple's compiler does */
+         struct xd_ins t = {.op = XD_OP_IADD, .nr_srcs = 2};
+         t.src[0] = xd_imm(0, 32);
+         t.src[1] = reg_of(c, srcv, user);
+         set_ssa(c, def, push_def(c, &t, 32));
+         return;
+      }
+      break;
+
+   case nir_op_u2u16:
+   case nir_op_u2u8:
+   case nir_op_i2i16:
+   case nir_op_i2i8:
+      /* truncation: the low half (8-bit values live in 16-bit halves) */
+      if (srcv->kind == VAL_SSA && srcv->bits >= 16) {
+         *dstv = *srcv;
+         dstv->bits = 16;
+         return;
+      }
+      if (srcv->kind == VAL_CONST) {
+         *dstv = *srcv;
+         dstv->bits = bits;
+         dstv->value &= (1ull << bits) - 1;
          return;
       }
       break;
@@ -225,8 +447,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_unpack_64_2x32_split_x:
       /* the low half of a zero-extended 32-bit value is the value */
       if (srcv->kind == VAL_EXTENDED && srcv->shift == 0) {
-         *dstv = (struct val){.kind = VAL_SSA, .bits = 32, .index = srcv->index,
-                              .moved = -1};
+         *dstv = ssa_val(srcv->index, 32);
          return;
       }
       break;
@@ -234,8 +455,8 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_pack_64_2x32_split: {
       /* (x, 0): x zero-extended to 64 bits */
       struct val *hi = val_of(c, alu->src[1].src.ssa, alu->src[1].swizzle[0]);
-      if (srcv->kind == VAL_SSA && srcv->bits == 32 && hi->kind == VAL_CONST &&
-          hi->value == 0) {
+      if (srcv->kind == VAL_SSA && srcv->bits == 32 && srcv->offset == 0 &&
+          hi->kind == VAL_CONST && hi->value == 0) {
          *dstv = (struct val){.kind = VAL_EXTENDED, .bits = 64, .index = srcv->index,
                               .moved = -1};
          return;
@@ -245,7 +466,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
 
    case nir_op_u2u64:
    case nir_op_i2i64:
-      if (srcv->kind == VAL_SSA && srcv->bits == 32) {
+      if (srcv->kind == VAL_SSA && srcv->bits == 32 && srcv->offset == 0) {
          *dstv = (struct val){
             .kind = VAL_EXTENDED, .bits = 64, .index = srcv->index,
             .sext = alu->op == nir_op_i2i64, .moved = -1};
@@ -263,50 +484,58 @@ select_alu(struct isel *c, nir_alu_instr *alu)
             return;
          }
       }
+      FALLTHROUGH;
+   case nir_op_ushr:
+   case nir_op_ishr:
+      if (bits == 32) {
+         select_shift(c, alu);
+         return;
+      }
       break;
 
-   case nir_op_iadd: {
-      struct val *va = sr_as_ssa(c, val_of(c, alu->src[0].src.ssa, alu->src[0].swizzle[0]),
-                                 &alu->instr);
-      struct val *vb = sr_as_ssa(c, val_of(c, alu->src[1].src.ssa, alu->src[1].swizzle[0]),
-                                 &alu->instr);
-      if (va->kind == VAL_EXTENDED || va->kind == VAL_CONST) { /* commute */
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ineg: {
+      struct val zero = {.kind = VAL_CONST, .bits = bits, .value = 0, .moved = -1};
+      struct val *va = alu->op == nir_op_ineg ? &zero : srcv;
+      struct val *vb = alu->op == nir_op_ineg ? srcv : get(c, &alu->src[1], user);
+      bool sub = alu->op != nir_op_iadd;
+      if (!sub && (va->kind == VAL_EXTENDED || va->kind == VAL_CONST)) { /* commute */
          struct val *tv = va; va = vb; vb = tv;
       }
-      struct xd_ins *I;
-      xd_ref A = reg_of(c, va, &alu->instr), B;
+      xd_ref A = va->kind == VAL_CONST && va->value == 0 ? xd_imm(0, reg_bits(bits))
+                                                         : reg_of(c, va, user);
+      xd_ref B;
       bool b_sext = false;
       unsigned shift = 0;
+      int64_t k = vb->kind == VAL_CONST ? util_sign_extend(vb->value, vb->bits) : 0;
       if (vb->kind == VAL_EXTENDED) {
          B = xd_ssa(vb->index, 32);
          b_sext = vb->sext;
          shift = vb->shift;
-      } else if (vb->kind == VAL_CONST && vb->value < 0x100) {
-         B = xd_imm((uint32_t)vb->value, bits);
+      } else if (vb->kind == VAL_CONST && k > -0x100 && k < 0x100) {
+         if (k < 0) {
+            sub = !sub;
+            k = -k;
+         }
+         B = xd_imm((uint32_t)k, reg_bits(bits));
       } else {
-         B = reg_of(c, vb, &alu->instr);
+         B = reg_of(c, vb, user);
       }
-      unsigned d = new_ssa(c, bits);
-      I = emit(c, XD_OP_IADD);
-      I->dst = xd_ssa(d, bits);
-      I->src[0] = A;
-      I->src[1] = B;
-      I->nr_srcs = 2;
-      I->shift = shift;
-      I->b_sext = b_sext;
-      set_ssa(c, def, d);
+      B.neg = sub;
+      struct xd_ins t = {.op = XD_OP_IADD, .nr_srcs = 2, .shift = shift, .b_sext = b_sext};
+      t.src[0] = A;
+      t.src[1] = B;
+      set_ssa(c, def, push_def(c, &t, bits));
       return;
    }
 
    case nir_op_imul:
       if (bits == 32) {
          struct xd_ins t = {.op = XD_OP_IMUL, .nr_srcs = 2};
-         t.src[0] = alu_src(c, &alu->src[0], false, false, &alu->instr);
-         t.src[1] = alu_src(c, &alu->src[1], false, false, &alu->instr);
-         unsigned d = new_ssa(c, 32);
-         t.dst = xd_ssa(d, 32);
-         push(c, &t);
-         set_ssa(c, def, d);
+         t.src[0] = reg_of(c, srcv, user);
+         t.src[1] = reg_of(c, get(c, &alu->src[1], user), user);
+         set_ssa(c, def, push_def(c, &t, 32));
          return;
       }
       break;
@@ -314,18 +543,58 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_iand:
    case nir_op_ior:
    case nir_op_ixor:
+   case nir_op_inot:
       if (bits == 32 || bits == 16) {
          struct xd_ins t = {.op = XD_OP_BITOP, .nr_srcs = 2};
-         t.src[0] = alu_src(c, &alu->src[0], false, false, &alu->instr);
-         t.src[1] = alu_src(c, &alu->src[1], true, false, &alu->instr);
-         t.tt = alu->op == nir_op_iand ? 0x8 : alu->op == nir_op_ior ? 0xe : 0x6;
-         unsigned d = new_ssa(c, bits);
-         t.dst = xd_ssa(d, bits);
-         push(c, &t);
-         set_ssa(c, def, d);
+         /* truth table over (A | B << 1): and 8, xor 6, or e, not A 5 */
+         t.tt = alu->op == nir_op_iand ? 0x8 : alu->op == nir_op_ior ? 0xe
+                : alu->op == nir_op_ixor ? 0x6 : 0x5;
+         t.src[0] = reg_of(c, srcv, user);
+         t.src[1] = alu->op == nir_op_inot ? xd_imm(0, bits)
+                    : int_operand(c, get(c, &alu->src[1], user), true, user);
+         set_ssa(c, def, push_def(c, &t, bits));
          return;
       }
       break;
+
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_fmin:
+   case nir_op_fmax: {
+      if (bits != 32)
+         break;
+      bool fp = alu->op == nir_op_fmin || alu->op == nir_op_fmax;
+      struct val *b = get(c, &alu->src[1], user);
+      /* fp: ltn 7 / gtn f selectors; integer: slt 5, sgt 6, ult 1, ugt 2 */
+      static const uint8_t ccs[] = {
+         [nir_op_imin] = 5, [nir_op_imax] = 6, [nir_op_umin] = 1,
+         [nir_op_umax] = 2, [nir_op_fmin] = 0x7, [nir_op_fmax] = 0xf,
+      };
+      xd_ref A = reg_of(c, srcv, user);
+      xd_ref B = reg_of(c, b, user);
+      struct val va = ssa_val(0, 32), vb = va;
+      va.index = A.index; va.offset = A.offset;
+      vb.index = B.index; vb.offset = B.offset;
+      set_ssa(c, def, emit_cmpsel(c, fp, ccs[alu->op], A, B, &va, &vb, 32, user));
+      return;
+   }
+
+   case nir_op_i2f32:
+   case nir_op_u2f32:
+   case nir_op_f2i32:
+   case nir_op_f2u32: {
+      if (sbits != 32)
+         break;
+      static const uint8_t modes[] = {
+         [nir_op_f2u32] = 8, [nir_op_f2i32] = 9, [nir_op_u2f32] = 0xa, [nir_op_i2f32] = 0xb,
+      };
+      struct xd_ins t = {.op = XD_OP_CONVERT, .nr_srcs = 1, .mode = modes[alu->op]};
+      t.src[0] = reg_of(c, srcv, user);
+      set_ssa(c, def, push_def(c, &t, 32));
+      return;
+   }
 
    case nir_op_fadd:
    case nir_op_fmul:
@@ -337,39 +606,52 @@ select_alu(struct isel *c, nir_alu_instr *alu)
                       : alu->op == nir_op_ffma ? XD_OP_FFMA : XD_OP_FADD;
       struct xd_ins t = {.op = op};
       if (alu->op == nir_op_fsat) { /* fsat(x) = x + -0, saturated */
-         t.src[0] = alu_src(c, &alu->src[0], false, true, &alu->instr);
+         t.src[0] = fp_operand(c, srcv, false, user);
          t.src[1] = xd_imm(0x80, 32);
          t.sat = true;
          t.nr_srcs = 2;
       } else {
          unsigned n = nir_op_infos[alu->op].num_inputs;
+         /* fadd/fmul: B takes an immediate, A does not */
+         unsigned order[3] = {0, 1, 2};
+         if (n == 2 && fp8_of(get(c, &alu->src[0], user)) >= 0 &&
+             get(c, &alu->src[1], user)->kind != VAL_CONST) {
+            order[0] = 1;
+            order[1] = 0;
+         }
          for (unsigned i = 0; i < n; ++i)
-            t.src[i] = alu_src(c, &alu->src[i], i == 1, true, &alu->instr);
+            t.src[i] = fp_operand(c, get(c, &alu->src[order[i]], user), i >= 1, user);
          t.nr_srcs = n;
       }
-      unsigned d = new_ssa(c, 32);
-      t.dst = xd_ssa(d, 32);
-      push(c, &t);
-      set_ssa(c, def, d);
+      set_ssa(c, def, push_def(c, &t, 32));
       return;
    }
 
    case nir_op_fneg:
-   case nir_op_fabs: {
+   case nir_op_fabs:
       if (bits != 32)
          break;
-      /* x * -1 / |x| + -0: a plain fp op with the modifier on A */
-      struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
-      t.src[0] = alu_src(c, &alu->src[0], false, true, &alu->instr);
-      t.src[0].neg = alu->op == nir_op_fneg;
-      t.src[0].abs = alu->op == nir_op_fabs;
-      t.src[1] = xd_imm(0x80, 32); /* -0.0 */
-      unsigned d = new_ssa(c, 32);
-      t.dst = xd_ssa(d, 32);
-      push(c, &t);
-      set_ssa(c, def, d);
+      if (srcv->kind == VAL_SSA || srcv->kind == VAL_FMOD) {
+         *dstv = *srcv;
+         dstv->kind = VAL_FMOD;
+         dstv->moved = -1;
+         if (alu->op == nir_op_fabs) {
+            dstv->abs = true;
+            dstv->neg = false;
+         } else {
+            dstv->neg = !dstv->neg;
+         }
+         return;
+      }
+      {
+         struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
+         t.src[0] = reg_of(c, srcv, user);
+         t.src[0].neg = alu->op == nir_op_fneg;
+         t.src[0].abs = alu->op == nir_op_fabs;
+         t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+         set_ssa(c, def, push_def(c, &t, 32));
+      }
       return;
-   }
 
    case nir_op_frcp:
    case nir_op_frsq:
@@ -383,11 +665,8 @@ select_alu(struct isel *c, nir_alu_instr *alu)
          [nir_op_flog2] = 0xc, [nir_op_fexp2] = 0xd,
       };
       struct xd_ins t = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = fops[alu->op]};
-      t.src[0] = alu_src(c, &alu->src[0], false, true, &alu->instr);
-      unsigned d = new_ssa(c, 32);
-      t.dst = xd_ssa(d, 32);
-      push(c, &t);
-      set_ssa(c, def, d);
+      t.src[0] = reg_of(c, srcv, user);
+      set_ssa(c, def, push_def(c, &t, 32));
       return;
    }
 
@@ -398,7 +677,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    default:
       break;
    }
-   fail(c, &alu->instr, "ALU");
+   fail(c, user, "ALU");
 }
 
 /* Memory address: (base, offset) */
@@ -410,26 +689,33 @@ address(struct isel *c, nir_def *addr, nir_instr *user, xd_ref *base, xd_ref *of
    if (v->kind == VAL_UNIFORM && v->bits == 64)
       *base = xd_uniform(v->index, 64); /* memory takes a uniform base */
    else
-      *base = as_reg(c, addr, user);
+      *base = as_reg(c, addr, 0, user);
+}
+
+static bool
+mem_format(unsigned bits, unsigned n, uint8_t *format)
+{
+   *format = bits == 8 ? XD_FORMAT_I8 : bits == 16 ? XD_FORMAT_I16 : XD_FORMAT_I32;
+   return (bits == 32 && n >= 1 && n <= 4) || ((bits == 8 || bits == 16) && n == 1);
 }
 
 static void
 select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
 {
+   nir_instr *user = &intr->instr;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_kernel_input: {
       if (!nir_src_is_const(intr->src[0])) {
-         fail(c, &intr->instr, "indirect kernel input");
+         fail(c, user, "indirect kernel input");
          return;
       }
       unsigned off = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
       if (intr->def.num_components != 1 || off % 4) {
-         fail(c, &intr->instr, "kernel input layout");
+         fail(c, user, "kernel input layout");
          return;
       }
       *val_of(c, &intr->def, 0) = (struct val){
-         .kind = VAL_UNIFORM, .bits = intr->def.bit_size, .index = off / 2,
-         .moved = -1};
+         .kind = VAL_UNIFORM, .bits = intr->def.bit_size, .index = off / 2, .moved = -1};
       return;
    }
 
@@ -443,37 +729,72 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant: {
       unsigned bits = intr->def.bit_size, n = intr->def.num_components;
-      if (bits != 32 || n != 1) {
-         fail(c, &intr->instr, "load size");
+      struct xd_ins t = {.op = XD_OP_LOAD, .nr_srcs = 2, .mask = (1 << n) - 1};
+      if (!mem_format(bits, n, &t.format)) {
+         fail(c, user, "load size");
          return;
       }
-      struct xd_ins t = {.op = XD_OP_LOAD, .nr_srcs = 2, .format = XD_FORMAT_I32,
-                         .mask = 1};
-      address(c, intr->src[0].ssa, &intr->instr, &t.src[0], &t.src[1]);
-      unsigned d = new_ssa(c, 32);
-      t.dst = xd_ssa(d, 32);
-      push(c, &t);
-      set_ssa(c, &intr->def, d);
+      /* vector accesses: lsl 2, as in Apple's code */
+      t.shift = n > 1 ? 2 : 0;
+      address(c, intr->src[0].ssa, user, &t.src[0], &t.src[1]);
+      unsigned d = push_def(c, &t, reg_bits(bits) * n);
+      for (unsigned i = 0; i < n; ++i) {
+         struct val *v = val_of(c, &intr->def, i);
+         *v = ssa_val(d, bits);
+         v->offset = i * reg_bits(bits) / 16;
+      }
       return;
    }
 
    case nir_intrinsic_store_global: {
       nir_def *val = intr->src[0].ssa;
-      if (val->bit_size != 32 || val->num_components != 1 ||
-          nir_intrinsic_write_mask(intr) != 1) {
-         fail(c, &intr->instr, "store size");
+      unsigned bits = val->bit_size, n = val->num_components;
+      struct xd_ins t = {.op = XD_OP_STORE, .nr_srcs = 3, .mask = (1 << n) - 1};
+      if (!mem_format(bits, n, &t.format) ||
+          nir_intrinsic_write_mask(intr) != (1u << n) - 1) {
+         fail(c, user, "store size");
          return;
       }
-      struct xd_ins t = {.op = XD_OP_STORE, .nr_srcs = 3, .format = XD_FORMAT_I32,
-                         .mask = 1};
-      t.src[0] = as_reg(c, val, &intr->instr);
-      address(c, intr->src[1].ssa, &intr->instr, &t.src[1], &t.src[2]);
+      t.shift = n > 1 ? 2 : 0;
+      if (n == 1) {
+         t.src[0] = as_reg(c, val, 0, user);
+      } else {
+         /* the components in consecutive registers: as they are, or moved
+          * into a new vector */
+         struct val *v0 = val_of(c, val, 0);
+         bool consecutive = v0->kind == VAL_SSA;
+         for (unsigned i = 1; i < n && consecutive; ++i) {
+            struct val *v = val_of(c, val, i);
+            consecutive = v->kind == VAL_SSA && v->index == v0->index &&
+                          v->offset == v0->offset + 2 * i;
+         }
+         if (consecutive) {
+            t.src[0] = xd_ssa_part(v0->index, 32 * n, v0->offset);
+         } else {
+            unsigned d = new_ssa(c, 32 * n);
+            for (unsigned i = 0; i < n; ++i) {
+               struct val *v = val_of(c, val, i);
+               struct xd_ins m = {.nr_srcs = 1};
+               if (v->kind == VAL_CONST) {
+                  m.op = XD_OP_MOV_IMM;
+                  m.src[0] = xd_imm((uint32_t)v->value, 32);
+               } else {
+                  m.op = XD_OP_MOV;
+                  m.src[0] = reg_of(c, v, user);
+               }
+               m.dst = xd_ssa_part(d, 32, 2 * i);
+               push(c, &m);
+            }
+            t.src[0] = xd_ssa(d, 32 * n);
+         }
+      }
+      address(c, intr->src[1].ssa, user, &t.src[1], &t.src[2]);
       push(c, &t);
       return;
    }
 
    default:
-      fail(c, &intr->instr, "intrinsic");
+      fail(c, user, "intrinsic");
    }
 }
 
@@ -497,14 +818,11 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          switch (instr->type) {
          case nir_instr_type_load_const: {
             nir_load_const_instr *lc = nir_instr_as_load_const(instr);
-            if (lc->def.num_components != 1) {
-               fail(&c, instr, "vector constant");
-               break;
-            }
-            *val_of(&c, &lc->def, 0) = (struct val){
-               .kind = VAL_CONST, .bits = lc->def.bit_size,
-               .value = nir_const_value_as_uint(lc->value[0], lc->def.bit_size),
-               .moved = -1};
+            for (unsigned i = 0; i < lc->def.num_components; ++i)
+               *val_of(&c, &lc->def, i) = (struct val){
+                  .kind = VAL_CONST, .bits = lc->def.bit_size,
+                  .value = nir_const_value_as_uint(lc->value[i], lc->def.bit_size),
+                  .moved = -1};
             break;
          }
          case nir_instr_type_alu:

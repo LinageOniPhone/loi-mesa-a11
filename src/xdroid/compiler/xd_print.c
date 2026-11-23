@@ -11,6 +11,9 @@ static const char *const names[] = {
    [XD_OP_FADD] = "fadd",     [XD_OP_FMUL] = "fmul",       [XD_OP_FFMA] = "ffma",
    [XD_OP_FOP] = "fop",       [XD_OP_IADD] = "iadd",       [XD_OP_IMUL] = "imul",
    [XD_OP_BITOP] = "bitop",   [XD_OP_MOV_IMM] = "mov_imm", [XD_OP_MOV_U] = "mov_u",
+   [XD_OP_FCMPSEL] = "fcmpsel", [XD_OP_ICMPSEL] = "icmpsel", [XD_OP_BFI] = "bfi",
+   [XD_OP_BFEIL] = "bfeil",   [XD_OP_ASR] = "asr",         [XD_OP_CONVERT] = "convert",
+   [XD_OP_MOV] = "mov",
    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
 };
@@ -25,6 +28,8 @@ ref(FILE *fp, xd_ref r)
    switch (r.kind) {
    case XD_REF_SSA:
       fprintf(fp, "%%%u", r.index);
+      if (r.offset)
+         fprintf(fp, "+%u", r.offset);
       break;
    case XD_REF_REG:
       if (r.bits == 16)
@@ -69,6 +74,16 @@ xd_print(struct xd_shader *s, FILE *fp)
          fprintf(fp, " sr%u", I->sr);
       if (I->op == XD_OP_FOP)
          fprintf(fp, " op%x", I->fop);
+      if (I->op == XD_OP_FCMPSEL || I->op == XD_OP_ICMPSEL)
+         fprintf(fp, " cc%x", I->cc);
+      if (I->op == XD_OP_CONVERT)
+         fprintf(fp, " mode%x", I->mode);
+      if (I->op == XD_OP_BITOP)
+         fprintf(fp, " tt%x", I->tt);
+      if (I->width)
+         fprintf(fp, " width %u", I->width);
+      if (I->op == XD_OP_LOAD || I->op == XD_OP_STORE)
+         fprintf(fp, " format %u mask %x", I->format, I->mask);
       if (I->shift)
          fprintf(fp, " << %u", I->shift);
       if (I->b_sext)

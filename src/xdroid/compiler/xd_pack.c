@@ -127,9 +127,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          if (I->op == XD_OP_FFMA) {
             /* C at byte 5, its modifiers at byte 6; an immediate B keeps its
              * bits 7:6 in 61:60 (Apple: ca 11 c4 0c 04 c6 04 10 = 3.5) */
-            raw |= (uint64_t)src_small(I->src[2]) << 40;
+            unsigned chi;
+            raw |= (uint64_t)src_byte(I->src[2], &chi) << 40;
             raw |= (uint64_t)fmods(I->src[2]) << 48;
-            raw |= (uint64_t)hi << 60;
+            raw |= ((uint64_t)hi << 60) | ((uint64_t)chi << 62); /* C: 7:6 in 63:62 */
             put(out, raw, 8);
          } else {
             raw |= (uint64_t)hi << 44;
@@ -188,8 +189,83 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          break;
       }
 
+      case XD_OP_FCMPSEL:
+      case XD_OP_ICMPSEL: {
+         /* D = cc(A, B) ? X : Y (8 bytes): A byte 2, B byte 3, X byte 5, Y
+          * byte 6; immediates keep bits 7:6 in 39:38 (B), 57:56 (X), 61:60
+          * (Y). fp: the condition is the opcode's selector, byte 4 the
+          * modifiers; integer: byte 4 = sizes (X/Y 32-bit 0, A 1, B 2) and
+          * the condition in 5:3. Header bit 8: 32-bit result. */
+         bool fp = I->op == XD_OP_FCMPSEL;
+         unsigned bhi, xhi, yhi;
+         unsigned a = src_small(I->src[0]);
+         unsigned b = src_byte(I->src[1], &bhi);
+         unsigned x = src_byte(I->src[2], &xhi);
+         unsigned y = src_byte(I->src[3], &yhi);
+         check(I->dst.bits == 32);
+         uint64_t raw = header(fp ? ((I->cc & 0xf) << 4) | 0xa : 0x1e, I->dst, true) |
+                        ((uint64_t)a << 16) | ((uint64_t)b << 24);
+         unsigned b4 = fp ? fmods(I->src[0]) | (fmods(I->src[1]) << 3)
+                          : 1 | (reg32(I->src[0]) ? 2 : 0) | (reg32(I->src[1]) ? 4 : 0) |
+                               ((I->cc & 7) << 3);
+         raw |= (uint64_t)(b4 | (bhi << 6)) << 32;
+         raw |= ((uint64_t)x << 40) | ((uint64_t)y << 48) |
+                ((uint64_t)(xhi | (yhi << 4)) << 56);
+         put(out, raw, 8);
+         break;
+      }
+
+      case XD_OP_BFI:
+      case XD_OP_BFEIL: {
+         /* 8 bytes: A byte 2, B byte 3, sizes byte 4 (D 32-bit 0, A 1, B 2,
+          * C 3), width 44:40 (0 = all), long flag 47, C byte 6 */
+         uint64_t raw = header(I->op == XD_OP_BFI ? 0x2e : 0x6e, I->dst, false) |
+                        ((uint64_t)src_small(I->src[0]) << 16) |
+                        ((uint64_t)src_small(I->src[1]) << 24);
+         raw |= (uint64_t)((I->dst.bits >= 32 ? 1 : 0) | (reg32(I->src[0]) ? 2 : 0) |
+                           (reg32(I->src[1]) ? 4 : 0) | (reg32(I->src[2]) ? 8 : 0))
+                << 32;
+         raw |= ((uint64_t)(I->width & 0x1f) << 40) | (1ull << 47) |
+                ((uint64_t)src_small(I->src[2]) << 48);
+         put(out, raw, 8);
+         break;
+      }
+
+      case XD_OP_ASR: {
+         uint64_t raw = header(0xee, I->dst, false) |
+                        ((uint64_t)src_small(I->src[0]) << 16) |
+                        ((uint64_t)src_small(I->src[1]) << 24);
+         raw |= (uint64_t)((I->dst.bits >= 32 ? 1 : 0) | (reg32(I->src[0]) ? 2 : 0) |
+                           (reg32(I->src[1]) ? 4 : 0))
+                << 32;
+         put(out, raw, 6);
+         break;
+      }
+
+      case XD_OP_CONVERT: {
+         /* mode byte 2, source byte 3, byte 4: D 32-bit 0, source 32-bit
+          * 5, round to nearest even 6 (int -> float, as Apple's code) */
+         bool to_float = I->mode >= 0xa;
+         uint64_t raw = header(0xbe, I->dst, false) | ((uint64_t)(I->mode & 0xf) << 16) |
+                        ((uint64_t)src_small(I->src[0]) << 24);
+         raw |= (uint64_t)((I->dst.bits >= 32 ? 1 : 0) | (reg32(I->src[0]) ? 0x20 : 0) |
+                           (to_float ? 0x40 : 0))
+                << 32;
+         put(out, raw, 6);
+         break;
+      }
+
       /* the 4/6-byte x2 class: opcode bit 6 = 32-bit destination, the
        * destination in byte 1 */
+      case XD_OP_MOV: {
+         check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
+         check(I->src[0].kind == XD_REF_REG);
+         uint64_t raw = (I->dst.bits >= 32 ? 0x42 : 0x02) | ((uint64_t)I->dst.index << 8) |
+                        ((uint64_t)src_small(I->src[0]) << 16);
+         put(out, raw, 4);
+         break;
+      }
+
       case XD_OP_MOV_IMM: {
          check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
          bool wide = I->dst.bits >= 32;

@@ -94,7 +94,9 @@ xd_allocate(struct xd_shader *s)
                used[s->ssa_reg[v] + h] = false;
       }
 
-      if (I->dst.kind == XD_REF_SSA) {
+      /* a vector built by moves into its components is allocated at the
+       * first move */
+      if (I->dst.kind == XD_REF_SSA && s->ssa_reg[I->dst.index] == ~0u) {
          unsigned v = I->dst.index, need = halves(s->ssa_bits[v]);
          unsigned align = need >= 2 ? 2 : 1;
          unsigned found = ~0u;
@@ -129,7 +131,8 @@ xd_allocate(struct xd_shader *s)
       xd_ref *refs[5] = {&I->dst, &I->src[0], &I->src[1], &I->src[2], &I->src[3]};
       for (unsigned i = 0; i < 5; ++i)
          if (refs[i]->kind == XD_REF_SSA) {
-            refs[i]->index = s->ssa_reg[refs[i]->index];
+            refs[i]->index = s->ssa_reg[refs[i]->index] + refs[i]->offset;
+            refs[i]->offset = 0;
             refs[i]->kind = XD_REF_REG;
          }
    }

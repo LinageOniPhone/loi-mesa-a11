@@ -32,7 +32,9 @@ enum xd_ref_kind {
 
 typedef struct {
    uint8_t kind;
-   uint8_t bits; /* 16, 32 or 64 */
+   uint8_t bits;   /* 16, 32 or 64 (a vector's component: its own size) */
+   uint8_t offset; /* SSA: halves into a vector value (component i of a
+                    * 32-bit vector = 2i) */
    bool neg, abs;
    uint32_t index;
    uint32_t imm;
@@ -46,6 +48,13 @@ enum xd_op {
    XD_OP_IADD,     /* D = A + (B << shift), sizes from the operands */
    XD_OP_IMUL,     /* D = A * B (32-bit) */
    XD_OP_BITOP,    /* D = tt(A, B) */
+   XD_OP_FCMPSEL,  /* D = cc(A, B) ? X : Y, fp; cc = the opcode's selector */
+   XD_OP_ICMPSEL,  /* D = cc(A, B) ? X : Y, integer; cc = M1 condition */
+   XD_OP_BFI,      /* D = A with B's low `width` bits inserted at C */
+   XD_OP_BFEIL,    /* D = A with (B >> C)'s low `width` bits in the low bits */
+   XD_OP_ASR,      /* D = A >> B, arithmetic */
+   XD_OP_CONVERT,  /* D = convert(A), mode = f->u32 8, f->s32 9, u32->f a, s32->f b */
+   XD_OP_MOV,      /* D = A (register or immediate) */
    XD_OP_MOV_IMM,  /* D = imm */
    XD_OP_MOV_U,    /* D = uniform (32-bit) */
    XD_OP_GET_SR,   /* D = special register sr */
@@ -70,6 +79,7 @@ struct xd_ins {
 
    bool sat;
    uint8_t fop, sr, tt, shift;
+   uint8_t cc, mode, width; /* cmpsel condition, convert mode, bitfield width (0 = all) */
    bool b_sext; /* iadd: B sign-extended to the destination's size */
 
    /* memory: base = src[mem_base], offset = src[mem_base + 1] (scaled by
@@ -116,6 +126,12 @@ static inline xd_ref
 xd_ssa(unsigned index, unsigned bits)
 {
    return (xd_ref){.kind = XD_REF_SSA, .bits = bits, .index = index};
+}
+
+static inline xd_ref
+xd_ssa_part(unsigned index, unsigned bits, unsigned offset)
+{
+   return (xd_ref){.kind = XD_REF_SSA, .bits = bits, .index = index, .offset = offset};
 }
 
 static inline xd_ref
