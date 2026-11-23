@@ -44,7 +44,8 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
 /*
  * Depth buffers: the depth test runs in the tile; the render job loads it
  * from and stores it to the depth resource (32-bit float tiles, x-droid
- * kernel patch 0036), so depth survives from one pass to the next.
+ * kernel patch 0036; Z16 as 16-bit unorm, patch 0038), so depth survives
+ * from one pass to the next.
  */
 static bool
 xd_format_depth(enum pipe_format f)
@@ -89,8 +90,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       size = (uint64_t)templ->width0 * templ->height0 * 4;
    } else if (xd_format_depth(templ->format)) {
       /* the render job loads and stores depth as 32-bit floats in iOS's
-       * tiled layout (x-droid kernel patch 0036), whatever the format */
-      size = XD_DEPTH_SIZE(templ->width0, templ->height0);
+       * tiled layout (x-droid kernel patch 0036), Z16 as 16-bit unorm
+       * (patch 0038) */
+      res->depth16 = templ->format == PIPE_FORMAT_Z16_UNORM;
+      size = res->depth16 ? XD_DEPTH16_SIZE(templ->width0, templ->height0)
+                          : XD_DEPTH_SIZE(templ->width0, templ->height0);
       if (util_format_has_stencil(util_format_description(templ->format))) {
          res->stencil = true;
          size = XD_STENCIL_OFFSET(templ->width0, templ->height0) +
@@ -98,7 +102,7 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       }
       if (getenv("XD_DEPTH_PAD"))     /* finding faults: more room, marked */
          size *= atoi(getenv("XD_DEPTH_PAD"));
-      res->depth_clear = 0x3f800000;
+      res->depth_clear = res->depth16 ? 0xffff : 0x3f800000;
    } else if (templ->target != PIPE_BUFFER) {
       res->stride = ALIGN_POT(templ->width0, 4) * 4;
       size = (uint64_t)res->stride * templ->height0;
@@ -106,7 +110,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
     * finding faults: a whole marked buffer instead) */
    if (xd_format_depth(templ->format) && !getenv("XD_DEPTH_PAD"))
-      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil);
+      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil,
+                                res->depth16);
    else
       res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
    if (!res->bo) {

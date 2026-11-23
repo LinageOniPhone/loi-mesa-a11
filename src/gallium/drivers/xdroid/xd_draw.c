@@ -613,7 +613,8 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
       struct xd_resource *z = xd_resource(ctx->zs);
 
       z->depth_valid = false;     /* the next pass starts at this depth */
-      z->depth_clear = fui(depth);
+      z->depth_clear = z->depth16 ? (uint32_t)(CLAMP(depth, 0.0, 1.0) * 65535.0 + 0.5)
+                                  : fui(depth);
    }
    if ((buffers & PIPE_CLEAR_STENCIL) && ctx->zs && xd_resource(ctx->zs)->stencil) {
       xd_resource(ctx->zs)->stencil_valid = false;
@@ -1065,6 +1066,8 @@ xd_draw_flush(struct xd_context *ctx)
          r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
          r.depth_va = zs->bo->va;
          r.depth_clear = zs->depth_clear;
+         if (zs->depth16)
+            r.flags |= XD_RENDER_DEPTH_16;
          if (zs->stencil) {
             r.flags |= XD_RENDER_STENCIL_STORE | (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
             r.stencil_clear = zs->stencil_clear;
@@ -1094,16 +1097,38 @@ xd_draw_flush(struct xd_context *ctx)
          zs->stencil_valid = true;
       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
          const uint32_t *m = zs->bo->map;
-         uint64_t n = XD_DEPTH_SIZE(zs->base.width0, zs->base.height0) *
-                      atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
+         const uint64_t dsize = zs->depth16 ? XD_DEPTH16_SIZE(W, H) : XD_DEPTH_SIZE(W, H);
+         uint64_t n = dsize * atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
+         uint64_t stray = 0, missed = 0;
+         uint32_t lo = ~0u, hi = 0;
          for (uint64_t i = 0; i < n; ++i)
             if (m[i] != 0xabababab) {
                last = i;
                count++;
+               if (zs->depth16) {   /* the 16-bit values' range */
+                  lo = MIN3(lo, m[i] & 0xffff, m[i] >> 16);
+                  hi = MAX3(hi, m[i] & 0xffff, m[i] >> 16);
+               }
             }
+         /* the pages written against the pages xd_bo_create_zs maps */
+         uint8_t *want = calloc(n * 4 / XD_PAGE + 1, 1);
+         for (unsigned y = 0; want && y < H; y += 32)
+            for (unsigned x = 0; x < W; x += 32)
+               want[xd_zs_depth_page(x, y, zs->depth16) / XD_PAGE] = 1;
+         for (uint64_t p = 0; want && p < n * 4 / XD_PAGE; ++p) {
+            bool any = false;
+            for (uint64_t i = p * XD_PAGE / 4; i < (p + 1) * XD_PAGE / 4 && !any; ++i)
+               any = m[i] != 0xabababab;
+            stray += any && !want[p];
+            missed += !any && want[p];
+         }
+         free(want);
          fprintf(stderr, "xdroid: depth store: %" PRIu64 " words written, the last at byte %#"
-                 PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 ")\n", count,
-                 4 * last + 4, XD_DEPTH_SIZE(W, H), zs->bo->size);
+                 PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 "); pages written "
+                 "outside the mapped set %" PRIu64 ", mapped but not written %" PRIu64 "\n",
+                 count, 4 * last + 4, dsize, zs->bo->size, stray, missed);
+         if (zs->depth16)
+            fprintf(stderr, "xdroid: depth16 values %#x to %#x\n", lo, hi);
          if (zs->stencil) {   /* the stencil plane's bytes */
             const uint8_t *b = (const uint8_t *)zs->bo->map;
             uint64_t s0 = XD_STENCIL_OFFSET(W, H), s1 = n * 4, sl = 0, sc = 0;

@@ -200,24 +200,32 @@ morton_y(unsigned x, unsigned y)
    return m;
 }
 
+uint64_t
+xd_zs_depth_page(unsigned x, unsigned y, bool depth16)
+{
+   /* the tile's Morton index, its low bits (y, x, y for 16-bit: 2x4 tiles;
+    * y, x for 32-bit: 2x2) inside the page */
+   return (morton_y(x / 32, y / 32) >> (depth16 ? 3 : 2)) * XD_PAGE;
+}
+
 /*
  * The render job stores depth as 32x32 tiles of 4 KiB in Morton order (y
  * bit first) over a power of two square, the stencil plane likewise at
- * 1 KiB per tile (x-droid kernel patches 0036, 0037). A 16 KiB GPU page
- * then holds a 2x2 group of depth tiles (a 4x4 group of stencil tiles),
- * at the group's own Morton index. iOS maps only the pages its image
+ * 1 KiB per tile (x-droid kernel patches 0036, 0037), 16-bit depth at
+ * 2 KiB (patch 0038). A 16 KiB GPU page then holds a 2x2 group of depth
+ * tiles (2 wide, 4 high for 16-bit; a 4x4 group of stencil tiles). iOS maps only the pages its image
  * touches (its Depth32Float textures hold whole page groups row by row,
  * 0xaf8000 bytes at 1125x2436, inside a GPU span of the Morton square):
  * so does this, the pages in row order in one buffer, each mapped at its
  * Morton place in a reserved span; the rest of the span stays unmapped.
  */
 struct xd_bo *
-xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
+xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, bool depth16)
 {
    const unsigned tx = (w + 31) / 32, ty = (h + 31) / 32;
-   const unsigned dgw = (tx + 1) / 2, dgh = (ty + 1) / 2;   /* depth pages */
+   const unsigned dgw = (tx + 1) / 2, dgh = depth16 ? (ty + 3) / 4 : (ty + 1) / 2;
    const unsigned sgw = (tx + 3) / 4, sgh = (ty + 3) / 4;   /* stencil pages */
-   const uint64_t dspan = (morton_y(dgw - 1, dgh - 1) + 1) * XD_PAGE;
+   const uint64_t dspan = xd_zs_depth_page(32 * tx - 1, 32 * ty - 1, depth16) + XD_PAGE;
    const uint64_t sspan = stencil ? (morton_y(sgw - 1, sgh - 1) + 1) * XD_PAGE : 0;
    const unsigned n = dgw * dgh + (stencil ? sgw * sgh : 0);
    struct xd_bo *bo = calloc(1, sizeof(*bo));
@@ -227,7 +235,8 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
    };
    struct drm_pvr_ioctl_get_bo_mmap_offset_args mo = {0};
 
-   assert(dspan == ((XD_DEPTH_SIZE(w, h) + XD_PAGE - 1) & ~(uint64_t)(XD_PAGE - 1)));
+   assert(dspan == (((depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h)) + XD_PAGE - 1) &
+                    ~(uint64_t)(XD_PAGE - 1)));
    if (!bo)
       return NULL;
    bo->heap = XD_HEAP_GENERAL;
@@ -257,7 +266,9 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
       unsigned k = s ? i - dgw * dgh : i, gw = s ? sgw : dgw;
       struct drm_pvr_ioctl_vm_map_args m = {
          .vm_context_handle = dev->vm,
-         .device_addr = bo->va + (s ? dspan : 0) + morton_y(k % gw, k / gw) * XD_PAGE,
+         .device_addr = bo->va + (s ? dspan + morton_y(k % gw, k / gw) * XD_PAGE
+                                    : xd_zs_depth_page(k % gw * 64, k / gw * (depth16 ? 128 : 64),
+                                                       depth16)),
          .handle = bo->handle,
          .offset = (uint64_t)i * XD_PAGE,
          .size = XD_PAGE,

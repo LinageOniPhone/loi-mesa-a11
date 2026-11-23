@@ -28,7 +28,8 @@ struct xd_resource {
    bool twiddled;   /* sampled textures: RGBA8 texels in Morton order, y bit first */
    /* depth buffers (32-bit float, 32x32 tiles, whatever the format): */
    bool depth_valid;     /* the memory holds depth a pass stored */
-   uint32_t depth_clear; /* else the depth a pass starts at (IEEE single) */
+   uint32_t depth_clear; /* else the depth a pass starts at (IEEE single; depth16: 0-0xffff) */
+   bool depth16;         /* Z16: 16-bit unorm tiles (half the size) */
    bool stencil;         /* a stencil plane follows (Z24S8 and the like) */
    bool stencil_valid;
    uint8_t stencil_clear;
