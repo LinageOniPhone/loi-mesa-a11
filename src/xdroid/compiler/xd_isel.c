@@ -348,6 +348,46 @@ is_int_cmp(nir_op op)
           op == nir_op_ieq || op == nir_op_ine;
 }
 
+/* The condition with A and B swapped: integer ult 1 / ugt 2, slt 5 / sgt
+ * 6 (eq stays); fp compare-select selectors lt 3 / gt 5, ge b / le d (as
+ * Apple's fc_gt and fc_le kernels), fp mask conditions lt 1 / gt 2. A
+ * constant on the left becomes an immediate on the right, as Apple's
+ * compiler does. */
+static unsigned
+mirror_icc(unsigned cc)
+{
+   switch (cc) {
+   case 1: return 2;
+   case 2: return 1;
+   case 5: return 6;
+   case 6: return 5;
+   default: return cc;
+   }
+}
+
+static unsigned
+mirror_fsel(unsigned sel)
+{
+   switch (sel) {
+   case 0x3: return 0x5;
+   case 0x5: return 0x3;
+   case 0xb: return 0xd;
+   case 0xd: return 0xb;
+   default: return sel;
+   }
+}
+
+static bool
+swap_operands(struct val **a, struct val **b)
+{
+   if ((*a)->kind != VAL_CONST || (*b)->kind == VAL_CONST)
+      return false;
+   struct val *t = *a;
+   *a = *b;
+   *b = t;
+   return true;
+}
+
 /* D = cc(A, B) ? X : Y */
 static unsigned
 emit_cmpsel(struct isel *c, bool fp, unsigned cc, xd_ref A, xd_ref B, struct val *x,
@@ -384,6 +424,8 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
          /* selector = (M1 condition << 1) | 1: eq 1, lt 3, ge b */
          unsigned sel = cmp->op == nir_op_flt ? 0x3 : cmp->op == nir_op_fge ? 0xb : 0x1;
          swap ^= cmp->op == nir_op_fneu;
+         if (swap_operands(&a, &b))
+            sel = mirror_fsel(sel);
          xd_ref A = fp_operand(c, a, false, user), B = fp_operand(c, b, true, user);
          return emit_cmpsel(c, true, sel, A, B, swap ? y : x, swap ? x : y, bits, user);
       }
@@ -397,6 +439,8 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
       case nir_op_ieq: cc = 4; break;
       default: cc = 4; swap = !swap; break; /* ine */
       }
+      if (swap_operands(&a, &b))
+         cc = mirror_icc(cc);
       xd_ref A = reg_of(c, a, user), B = int_operand(c, b, true, user);
       return emit_cmpsel(c, false, cc, A, B, swap ? y : x, swap ? x : y, bits, user);
    }
@@ -672,6 +716,21 @@ select_alu(struct isel *c, nir_alu_instr *alu)
 
    case nir_op_imul:
       if (bits == 32) {
+         /* x * (2^k + 1) = x + (x << k), k <= 4: one add, as Apple's
+          * compiler does for x * 3 */
+         struct val *a = srcv, *b = get(c, &alu->src[1], user);
+         swap_operands(&a, &b);
+         if (b->kind == VAL_CONST && a->kind != VAL_CONST) {
+            uint32_t m = (uint32_t)b->value - 1;
+            if (m >= 2 && m <= 16 && util_is_power_of_two_nonzero(m)) {
+               xd_ref x = reg_of(c, a, user);
+               struct xd_ins t = {.op = XD_OP_IADD, .nr_srcs = 2, .shift = util_logbase2(m)};
+               t.src[0] = x;
+               t.src[1] = x;
+               set_ssa(c, def, push_def(c, &t, 32));
+               return;
+            }
+         }
          struct xd_ins t = {.op = XD_OP_IMUL, .nr_srcs = 2};
          t.src[0] = reg_of(c, srcv, user);
          t.src[1] = reg_of(c, get(c, &alu->src[1], user), user);
@@ -1030,6 +1089,8 @@ emit_cond_mask(struct isel *c, struct val *cond, enum xd_mask_kind kind, unsigne
          t.mask_fp = true;
          t.cc = cmp->op == nir_op_flt || cmp->op == nir_op_fge ? 1 : 0;
          t.inv = cmp->op == nir_op_fge || cmp->op == nir_op_fneu;
+         if (swap_operands(&a, &b) && t.cc == 1)
+            t.cc = 2;
          t.src[0] = fp_operand(c, a, false, user);
          t.src[1] = fp_operand(c, b, true, user);
       } else {
@@ -1041,6 +1102,8 @@ emit_cond_mask(struct isel *c, struct val *cond, enum xd_mask_kind kind, unsigne
          case nir_op_ieq: t.cc = 4; break;
          default: t.cc = 4; t.inv = true; break; /* ine */
          }
+         if (swap_operands(&a, &b))
+            t.cc = mirror_icc(t.cc);
          t.src[0] = reg_of(c, a, user);
          t.src[1] = b->kind == VAL_CONST && b->value < 0x40 ? xd_imm(b->value, 32)
                                                             : reg_of(c, b, user);

@@ -107,6 +107,7 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
    bool ok = xd_select(nir, &s);
 
    if (ok) {
+      xd_coalesce(&s);
       xd_insert_waits(&s);
       if (debug) {
          fprintf(debug, "-- selected\n");

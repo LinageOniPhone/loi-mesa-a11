@@ -7,6 +7,7 @@ libxdroid_compiler = static_library(
     'xd_compile.c',
     'xd_isel.c',
     'xd_ra.c',
+    'xd_opt.c',
     'xd_pack.c',
     'xd_print.c',
   ),

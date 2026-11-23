@@ -115,7 +115,7 @@ struct xd_shader {
    uint8_t *ssa_bits;  /* size of each SSA value */
    uint32_t *ssa_reg;  /* after allocation: its first half */
    unsigned max_half;  /* registers used, in halves */
-   unsigned reserved;  /* halves 0..reserved-1 not allocated (r0l: the
+   unsigned reserved;  /* halves 0..reserved-1 not allocated (r0: the
                         * execution-mask counter in shaders with control
                         * flow) */
    unsigned nr_labels;
@@ -141,6 +141,9 @@ bool xd_select(nir_shader *nir, struct xd_shader *s);
 /* xd_ra.c */
 bool xd_allocate(struct xd_shader *s);
 void xd_insert_waits(struct xd_shader *s);
+
+/* xd_opt.c */
+void xd_coalesce(struct xd_shader *s);
 
 /* xd_pack.c */
 bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
