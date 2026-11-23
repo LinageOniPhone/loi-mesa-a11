@@ -351,7 +351,11 @@ xd_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
       }
    }
 
-   /* the uniform block */
+   /* the uniform block: one load (compute's caps say 128 bytes) */
+   if (ctx->cb[MESA_SHADER_COMPUTE].size > 4 * XD_ULOAD_WORDS) {
+      mesa_loge("xdroid: compute arguments over %u bytes", 4 * XD_ULOAD_WORDS);
+      return;
+   }
    memcpy(ctx->state->map, ctx->cb[MESA_SHADER_COMPUTE].data, ctx->cb[MESA_SHADER_COMPUTE].size);
    words = DIV_ROUND_UP(ctx->cb[MESA_SHADER_COMPUTE].size, 4);
 

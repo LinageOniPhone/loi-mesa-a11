@@ -149,7 +149,10 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, 
               nir->info.name ? nir->info.name : "");
 
    xd_preprocess_nir(nir);
-   if (!xd_compile_nir(nir, &bin, NULL) || bin.scratch_bytes) {
+   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa"))
+      nir_print_shader(nir, stderr);
+   if (!xd_compile_nir(nir, &bin, getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa") ?
+                                     stderr : NULL) || bin.scratch_bytes) {
       mesa_loge("xdroid: %s shader cannot be compiled%s", vertex ? "vertex" : "fragment",
                 bin.scratch_bytes ? " (it spills)" : "");
       ralloc_free(nir);
@@ -579,8 +582,44 @@ put64(uint8_t *p, uint64_t v)
 }
 
 #define USC_PER_DRAW   0x100 /* vertex state program, fragment state program, varying block */
-#define PPP_PER_DRAW   0x600 /* PPP chunks (0x100), vertex (0x200) and fragment (0x300) constants,
-                              * texture state and sampler (0x400; the loads may read 128 bytes) */
+#define PPP_PER_DRAW   0x600 /* PPP chunks (0x100), vertex (0x100) and fragment (0x300) constants,
+                              * texture state and sampler (0x500; the loads may read 128 bytes) */
+#define PPP_VCB        0x100
+#define PPP_FCB        0x300
+#define PPP_TEX        0x500
+
+/*
+ * A stage's constants into uniform registers: one load per 32 words
+ * (0x03 | destination uniform << 9 | count << 21 | address >> 2 << 26,
+ * count 32 = 0). 0x03 is the uniform load in every stage, as iOS's vertex
+ * programs and its end-of-tile program (the clear colour) use it; 0x17
+ * fills texture state and 0x13 sampler state (the end-of-tile program's
+ * image descriptor), never uniforms. The destination counts 32-bit uniforms, as iOS's
+ * addIndirectUniformDMA advances it by each chunk's count while the address
+ * moves 128 bytes; 4 loads of 32 reach destination 96 (bit 5 of the opcode,
+ * destination bit 7, stays clear).
+ */
+static unsigned
+put_uniform_loads(uint8_t *u, unsigned off, uint64_t opcode, uint64_t va, unsigned size)
+{
+   unsigned words = DIV_ROUND_UP(size, 4);
+
+   for (unsigned d = 0; d < words; d += XD_ULOAD_WORDS) {
+      unsigned n = MIN2(words - d, XD_ULOAD_WORDS);
+
+      put64(u + off, opcode | (uint64_t)d << 9 | (uint64_t)(n & 0x1f) << 21 |
+                     ((va + 4 * d) >> 2) << 26);
+      off += 8;
+   }
+   return off;
+}
+
+/* the resource-count word's uniform field: 32-bit uniforms / 32, at least 1 */
+static uint32_t
+uniform_chunks(unsigned size)
+{
+   return MAX2(DIV_ROUND_UP(size, 4 * XD_ULOAD_WORDS), 1) << 1;
+}
 
 void
 xd_draw_flush(struct xd_context *ctx)
@@ -635,48 +674,49 @@ xd_draw_flush(struct xd_context *ctx)
       uint32_t fmain = (uint32_t)(dr->fs->code->va - XD_USC_BASE);
       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
       uint8_t *pp = (uint8_t *)stream->map + pbase;
-      uint64_t vcb_va = stream->va + pbase + 0x200, fcb_va = stream->va + pbase + 0x300;
+      uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
       unsigned nv = dr->vs->nvary, off = 0;
 
       /* the vertex state program */
-      memcpy(pp + 0x200, dr->vcb.data, dr->vcb.size);
-      if (dr->vcb.size) {
-         put64(u + off, 0x03 | (uint64_t)(DIV_ROUND_UP(dr->vcb.size, 4) & 0x1f) << 21 |
-                        (vcb_va >> 2) << 26);
-         off += 8;
-      }
+      memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
+      off = put_uniform_loads(u, off, 0x03, vcb_va, dr->vcb.size);
       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
       put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
                      (nv == 4 ? 1ull << 36 : 0) | (uint64_t)(vmain >> 6) << 38);
       off += 8;
       u[off++] = 0x08; u[off++] = 0x01;
+      assert(off <= 0x40); /* uniforms 32 + launch 8 + stop */
 
       /* the fragment state program: texture state and sampler first */
       off = 0x40;
       if (dr->tex) {
          struct xd_resource *t = xd_resource(dr->tex);
-         uint64_t ts_va = stream->va + pbase + 0x400, w = dr->tex->width0, h = dr->tex->height0;
+         uint64_t ts_va = stream->va + pbase + PPP_TEX, w = dr->tex->width0, h = dr->tex->height0;
 
-         put64(pp + 0x400, 0x0344050aull | (w - 1) << 27 | (h - 1) << 41);
-         put64(pp + 0x408, t->bo->va >> 2);
-         put64(pp + 0x410, 0);
-         put64(pp + 0x418, dr->sampler);
+         put64(pp + PPP_TEX, 0x0344050aull | (w - 1) << 27 | (h - 1) << 41);
+         put64(pp + PPP_TEX + 0x08, t->bo->va >> 2);
+         put64(pp + PPP_TEX + 0x10, 0);
+         put64(pp + PPP_TEX + 0x18, dr->sampler);
          put64(u + off, 0x00100017ull | (ts_va >> 2) << 26);
          off += 8;
          put64(u + off, 0x00100013ull | ((ts_va + 0x18) >> 2) << 26);
          off += 8;
       }
-      memcpy(pp + 0x300, dr->fcb.data, dr->fcb.size);
-      if (dr->fcb.size) {
-         put64(u + off, 0x17 | (uint64_t)(DIV_ROUND_UP(dr->fcb.size, 4) & 0x1f) << 21 |
-                        (fcb_va >> 2) << 26);
-         off += 8;
-      }
+      memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
+      off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
       put64(u + off, 0x9050f | (uint64_t)(dr->fs->chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);
       off += 8;
       memcpy(u + off, FS58, 4); off += 4;
       u[off++] = 0x08; u[off++] = 0x01;
+      assert(off <= 0x80); /* texture 16 + uniforms 32 + launch 8 + 6 bytes */
+      if (xd_trace()) {
+         fprintf(stderr, "xdroid: draw %u: vertex constants %u bytes, fragment %u bytes; "
+                 "fragment state program:", d, dr->vcb.size, dr->fcb.size);
+         for (unsigned i = 0x40; i < off; ++i)
+            fprintf(stderr, " %02x", u[i]);
+         fprintf(stderr, "\n");
+      }
       if (nv)
          memcpy(u + 0x80, nv == 4 ? VARYING_VEC4 : VARYING_VEC2, 36);
 
@@ -684,7 +724,7 @@ xd_draw_flush(struct xd_context *ctx)
       const uint32_t chunks[7][9] = {
          { 0x000c0000, nv, 0 },
          /* resource counts: uniform registers / 32 (at least 1), textures / 8, samplers / 4 */
-         { 0x000000c0, 0xffff8000 | MAX2(DIV_ROUND_UP(dr->fcb.size, 128), 1) << 1 |
+         { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
                           (dr->tex ? 1 << 4 | 1 << 9 : 0),
            fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
@@ -709,7 +749,7 @@ xd_draw_flush(struct xd_context *ctx)
 
       /* the VDM words */
       vdm[nw++] = 0x48004000;
-      vdm[nw++] = 2;
+      vdm[nw++] = uniform_chunks(dr->vcb.size); /* the vertex program's resource counts */
       vdm[nw++] = vs_prog | 1 << 2;
       vdm[nw++] = 4 + nv; /* vertex outputs: position, then the varying */
       for (unsigned c = 0; c < 7; ++c) {

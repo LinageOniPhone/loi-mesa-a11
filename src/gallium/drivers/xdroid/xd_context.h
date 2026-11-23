@@ -10,7 +10,10 @@
 #include "xd_screen.h"
 
 #define XD_MAX_GLOBALS 32
-#define XD_CB0_MAX     128 /* one uniform load: 32 words */
+/* constant buffer 0 per stage: up to four uniform loads of 32 words (the
+ * compiler's uniform operands reach half 255) */
+#define XD_CB0_MAX     512
+#define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
 
 struct xd_cb {
    uint8_t data[XD_CB0_MAX];

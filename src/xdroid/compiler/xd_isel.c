@@ -646,6 +646,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_u2u16:
    case nir_op_u2u8:
    case nir_op_i2i16:
+   case nir_op_i2imp: /* GL's mediump integers: the low half */
    case nir_op_i2i8:
       /* truncation: the low half (8-bit values live in 16-bit halves) */
       if (srcv->kind == VAL_SSA && srcv->bits >= 16) {
@@ -951,6 +952,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
     * even */
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
+   case nir_op_f2fmp: /* GL's mediump: any rounding */
    case nir_op_f2f32: {
       unsigned to = alu->op == nir_op_f2f32 ? 32 : 16;
       if (sbits != (to == 32 ? 16 : 32))

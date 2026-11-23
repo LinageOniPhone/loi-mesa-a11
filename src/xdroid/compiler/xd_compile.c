@@ -124,7 +124,7 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (nir_src_is_if(src) || nir_src_parent_instr(src)->type != nir_instr_type_alu)
          return false;
       nir_op op = nir_instr_as_alu(nir_src_parent_instr(src))->op;
-      if (op != nir_op_f2f16 && op != nir_op_f2f16_rtne)
+      if (op != nir_op_f2f16 && op != nir_op_f2f16_rtne && op != nir_op_f2fmp)
          return false;
    }
    nir_intrinsic_instr *h = nir_instr_as_intrinsic(nir_instr_clone(nir, &intr->instr));
