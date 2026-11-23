@@ -98,6 +98,46 @@ lower_tex_queries(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* A 32-bit fragment input used only as fp16 (f2f16 of each read, e.g.
+ * half4(in.col)) is read into halves directly, as Apple's code does
+ * (`51 00 01 80`): the interpolator rounds to fp16 itself, and on the GPU its
+ * rounding differs from a convert after a 32-bit read in borderline cases
+ * (13 of 124 pixels of the lab's colour triangle, one unit each). Not for
+ * flat inputs, which are copied, nor f2f16_rtz. */
+static bool
+fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input || intr->def.bit_size != 32 ||
+       intr->def.num_components != 1)
+      return false;
+   nir_shader *nir = b->shader;
+   unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.location == (int)loc && var->data.interpolation == INTERP_MODE_FLAT)
+         return false;
+   }
+   if (nir_def_is_unused(&intr->def))
+      return false;
+   nir_foreach_use_including_if(src, &intr->def) {
+      if (nir_src_is_if(src) || nir_src_parent_instr(src)->type != nir_instr_type_alu)
+         return false;
+      nir_op op = nir_instr_as_alu(nir_src_parent_instr(src))->op;
+      if (op != nir_op_f2f16 && op != nir_op_f2f16_rtne)
+         return false;
+   }
+   nir_intrinsic_instr *h = nir_instr_as_intrinsic(nir_instr_clone(nir, &intr->instr));
+   h->def.bit_size = 16;
+   nir_intrinsic_set_dest_type(h, nir_type_float16);
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_builder_instr_insert(b, &h->instr);
+   nir_foreach_use_safe(src, &intr->def) {
+      nir_alu_instr *cvt = nir_instr_as_alu(nir_src_parent_instr(src));
+      nir_def_replace(&cvt->def, &h->def);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* OpenCL's global offset: not supported by this driver, always 0 */
 static bool
 lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -165,6 +205,9 @@ xd_preprocess_nir(nir_shader *nir)
    optimize(nir);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    optimize(nir);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,
+               nir_metadata_control_flow, NULL);
 
    /* phis to registers (copied in and out by the instruction selection) */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
