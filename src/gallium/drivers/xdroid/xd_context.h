@@ -80,5 +80,7 @@ void xd_draw_init(struct xd_context *ctx);
 void xd_draw_fini(struct xd_context *ctx);
 /* submit the recorded pass (draws and clear) as one render job */
 void xd_draw_flush(struct xd_context *ctx);
+/* whether the recorded pass reads or renders into a resource */
+bool xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres);
 
 #endif

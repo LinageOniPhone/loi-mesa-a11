@@ -62,8 +62,13 @@ struct xd_apple_render {
    uint32_t stride_px;     /* a multiple of 4 */
    uint32_t format;        /* 0: x2r10g10b10, 1: BGRA8 */
    uint32_t clear_rgba[4]; /* IEEE single bits */
-   uint64_t _reserved;
+   uint32_t flags;         /* XD_RENDER_* */
+   uint32_t _reserved;
 };
+
+/* tiles start as the target's pixels instead of the clear colour (BGRA8;
+ * x-droid kernel patch 0035) */
+#define XD_RENDER_LOAD (1u << 0)
 
 struct xd_device {
    int fd;

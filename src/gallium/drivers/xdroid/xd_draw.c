@@ -1000,13 +1000,26 @@ xd_draw_flush(struct xd_context *ctx)
          .format = 1,
       };
 
+      /* a pass that does not start with a clear continues the target's
+       * image (several passes per frame, readbacks between draws) */
       if (ctx->clear)
          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
+      else
+         r.flags = XD_RENDER_LOAD;
       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
          fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
-                 ", stream %#" PRIx64 ", USC %#" PRIx64 "\n",
-                 ndraws, W, H, rt->bo->va, stream->va, usc->va);
+                 ", stream %#" PRIx64 ", USC %#" PRIx64 "%s\n",
+                 ndraws, W, H, rt->bo->va, stream->va, usc->va,
+                 r.flags & XD_RENDER_LOAD ? ", loading the target" : ", cleared");
       err = xd_submit_render(dev, &r);
+      if (err == -EINVAL && r.flags) {
+         static bool warned;
+         if (!warned)
+            mesa_logw("xdroid: the kernel cannot load the target (patch 0035): clearing instead");
+         warned = true;
+         r.flags = 0;
+         err = xd_submit_render(dev, &r);
+      }
       if (err)
          mesa_loge("xdroid: render job failed: %d", err);
    }
@@ -1020,6 +1033,19 @@ out:
    }
    util_dynarray_clear(&ctx->draws);
    ctx->clear = false;
+}
+
+/* whether the recorded pass uses a texture or index buffer, or renders into it */
+bool
+xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
+{
+   if (pres == ctx->target && (ctx->draws.size || ctx->clear))
+      return true;
+   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
+      if (dr->tex == pres || dr->ib == pres)
+         return true;
+   }
+   return false;
 }
 
 void

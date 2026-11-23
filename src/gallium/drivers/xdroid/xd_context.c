@@ -136,14 +136,15 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
 
    if (level || box->z || box->depth > 1 || !res->bo->map)
       return NULL; /* imported buffers are not CPU-mapped */
+   /* a recorded pass that samples a texture, or renders into a target,
+    * runs first; other uploads leave the pass (and its tile depth) alone */
    if (res->twiddled) {
-      /* the GPU may still read it in a recorded pass */
-      if (usage & PIPE_MAP_WRITE)
+      if ((usage & PIPE_MAP_WRITE) && xd_draw_uses(xd_context(pctx), pres))
          xd_draw_flush(xd_context(pctx));
       return xd_twiddled_map(res, usage, box, out);
    }
-   /* the GPU writes render targets during a render: finish the pass first */
-   xd_draw_flush(xd_context(pctx));
+   if (xd_draw_uses(xd_context(pctx), pres))
+      xd_draw_flush(xd_context(pctx));
    t = CALLOC_STRUCT(pipe_transfer);
    if (!t)
       return NULL;
