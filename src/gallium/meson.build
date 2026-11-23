@@ -178,6 +178,11 @@ if with_gallium_virgl
 else
   driver_virgl = declare_dependency()
 endif
+if with_gallium_xdroid
+  subdir('drivers/xdroid')
+else
+  driver_xdroid = declare_dependency()
+endif
 if with_gallium_lima
   subdir('winsys/lima/drm')
   subdir('drivers/lima')

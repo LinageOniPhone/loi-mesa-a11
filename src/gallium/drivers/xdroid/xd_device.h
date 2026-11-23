@@ -1,0 +1,72 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * The A11's kernel interface: powervr's UAPI with x-droid's Apple jobs
+ * (x-droid's docs/GPU-DRIVER.md, K2c and K4a). One GPU VM per device;
+ * buffer objects mapped into it at addresses from the A11's heaps.
+ */
+
+#ifndef XD_DEVICE_H
+#define XD_DEVICE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "util/simple_mtx.h"
+#include "util/vma.h"
+
+/* the heaps the kernel reports for the A11 (drivers/gpu/drm/imagination/pvr_apple.h) */
+enum xd_heap {
+   XD_HEAP_GENERAL,  /* buffers, streams */
+   XD_HEAP_USC,      /* shader code: within 4 GiB of XD_USC_BASE */
+   XD_HEAP_STATE,    /* uniform data for state programs' indirect loads */
+   XD_HEAP_COUNT,
+};
+
+#define XD_USC_BASE    0x1100000000ull  /* shader addresses are 32-bit offsets from it */
+#define XD_STATE_BASE  0x1700000000ull  /* indirect uniform loads: word offsets from it */
+#define XD_PAGE        0x4000ull        /* GPU page */
+
+/*
+ * x-droid's Apple compute job (version 1), the command stream of a compute
+ * job: pvr_apple.h's struct pvr_apple_compute.
+ */
+#define XD_APPLE_COMPUTE_MAGIC 0x31434458 /* "XDC1" */
+
+struct xd_apple_compute {
+   uint32_t magic;
+   uint32_t vm_context_handle;
+   uint64_t stream_va;
+   uint32_t flags;
+   uint32_t _reserved0;
+   uint64_t _reserved1;
+};
+
+struct xd_device {
+   int fd;
+   uint32_t vm;
+   simple_mtx_t lock; /* the VA heaps */
+   struct util_vma_heap heap[XD_HEAP_COUNT];
+   uint64_t heap_base[XD_HEAP_COUNT], heap_size[XD_HEAP_COUNT];
+   bool fresh_va; /* XD_DEBUG=fresh-va: never reuse a GPU address (cache experiments) */
+};
+
+struct xd_bo {
+   uint32_t handle;
+   enum xd_heap heap;
+   uint64_t size; /* a multiple of XD_PAGE */
+   uint64_t va;   /* GPU address in the device's VM */
+   void *map;     /* CPU mapping (coherent) */
+};
+
+bool xd_device_init(struct xd_device *dev, int fd);
+void xd_device_fini(struct xd_device *dev);
+
+struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap);
+void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
+
+/* Run a CDM control stream at stream_va to completion (synchronous). 0 or -errno. */
+int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
+
+#endif

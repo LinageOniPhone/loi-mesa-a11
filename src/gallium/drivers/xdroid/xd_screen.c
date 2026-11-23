@@ -1,0 +1,172 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "xd_screen.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "util/u_inlines.h"
+#include "util/u_memory.h"
+#include "util/u_screen.h"
+#include "xd_compiler.h"
+#include "xd_public.h"
+
+static const char *
+xd_get_name(struct pipe_screen *pscreen)
+{
+   return "Apple A11 (G10)";
+}
+
+static const char *
+xd_get_vendor(struct pipe_screen *pscreen)
+{
+   return "x-droid";
+}
+
+static const char *
+xd_get_device_vendor(struct pipe_screen *pscreen)
+{
+   return "Apple";
+}
+
+/* buffers only, so far */
+static struct pipe_resource *
+xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
+{
+   struct xd_screen *screen = xd_screen(pscreen);
+   struct xd_resource *res;
+
+   if (templ->target != PIPE_BUFFER)
+      return NULL;
+   res = CALLOC_STRUCT(xd_resource);
+   if (!res)
+      return NULL;
+   res->base = *templ;
+   res->base.screen = pscreen;
+   pipe_reference_init(&res->base.reference, 1);
+   res->bo = xd_bo_create(&screen->dev, templ->width0, XD_HEAP_GENERAL);
+   if (!res->bo) {
+      FREE(res);
+      return NULL;
+   }
+   return &res->base;
+}
+
+static void
+xd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
+{
+   struct xd_resource *res = xd_resource(pres);
+
+   xd_bo_destroy(&xd_screen(pscreen)->dev, res->bo);
+   FREE(res);
+}
+
+static void
+xd_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
+                   struct pipe_fence_handle *fence)
+{
+   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL, fence ? &fence->reference : NULL))
+      FREE(*ptr);
+   *ptr = fence;
+}
+
+static bool
+xd_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
+                struct pipe_fence_handle *fence, uint64_t timeout)
+{
+   return true;
+}
+
+static bool
+xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+                       enum pipe_texture_target target, unsigned sample_count,
+                       unsigned storage_sample_count, unsigned bind)
+{
+   return target == PIPE_BUFFER && sample_count <= 1 &&
+          !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER));
+}
+
+static void
+xd_screen_destroy(struct pipe_screen *pscreen)
+{
+   struct xd_screen *screen = xd_screen(pscreen);
+
+   xd_device_fini(&screen->dev);
+   glsl_type_singleton_decref();
+   FREE(screen);
+}
+
+/*
+ * Compute only: what the decoded hardware and our compiler support (one
+ * thread group launch per dispatch, 11-bit thread group sizes in the CDM's
+ * launch words, 64-bit global addresses; no shared memory yet).
+ */
+static void
+xd_init_caps(struct xd_screen *screen)
+{
+   struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
+   struct pipe_compute_caps *cc = (struct pipe_compute_caps *)&screen->base.compute_caps;
+   struct pipe_shader_caps *sc =
+      (struct pipe_shader_caps *)&screen->base.shader_caps[MESA_SHADER_COMPUTE];
+
+   caps->compute = true;
+   caps->max_constant_buffer_size = 128;   /* the uniform block one load brings in */
+   caps->constant_buffer_offset_alignment = 4;
+   caps->min_map_buffer_alignment = 64;
+   caps->max_texel_buffer_elements = 0;
+
+   cc->address_bits = 64;
+   cc->grid_dimension = 3;
+   cc->max_grid_size[0] = cc->max_grid_size[1] = cc->max_grid_size[2] = 65535;
+   cc->max_block_size[0] = cc->max_block_size[1] = 512;
+   cc->max_block_size[2] = 64;
+   cc->max_threads_per_block = 512;
+   cc->max_local_size = 0;
+   cc->max_clock_frequency = 1000;
+   cc->max_compute_units = 3;
+   cc->subgroup_sizes = 32;
+   cc->max_subgroups = 512 / 32;
+   cc->max_mem_alloc_size = 256 << 20;
+   cc->max_global_size = 1ull << 30;
+
+   sc->max_const_buffer0_size = 128;
+   sc->max_const_buffers = 1;
+   sc->max_shader_buffers = 0;
+   sc->max_inputs = 0;
+   sc->max_temps = 128;
+   sc->integers = true;
+   sc->fp16 = true;
+   sc->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+}
+
+struct pipe_screen *
+xd_screen_create(int fd)
+{
+   struct xd_screen *screen = CALLOC_STRUCT(xd_screen);
+
+   if (!screen)
+      return NULL;
+   if (!xd_device_init(&screen->dev, fd)) {
+      FREE(screen);
+      return NULL;
+   }
+   glsl_type_singleton_init_or_ref();
+
+   struct pipe_screen *ps = &screen->base;
+   ps->destroy = xd_screen_destroy;
+   ps->get_name = xd_get_name;
+   ps->get_vendor = xd_get_vendor;
+   ps->get_device_vendor = xd_get_device_vendor;
+   ps->context_create = xd_context_create;
+   ps->resource_create = xd_resource_create;
+   ps->resource_destroy = xd_resource_destroy;
+   ps->fence_reference = xd_fence_reference;
+   ps->fence_finish = xd_fence_finish;
+   ps->is_format_supported = xd_is_format_supported;
+   ps->nir_options[MESA_SHADER_COMPUTE] = &xd_nir_options; /* kernels too */
+   xd_init_caps(screen);
+   return ps;
+}

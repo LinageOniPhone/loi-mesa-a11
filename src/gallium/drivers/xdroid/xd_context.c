@@ -1,0 +1,359 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * The context: buffer transfers and compute dispatches.
+ *
+ * A dispatch is laid out as x-droid's pvr-compute ran every test kernel on
+ * the phone (x-droid's tools/regread/pvr-compute.c, docs/GPU-DRIVER.md K4a):
+ *
+ *   state data heap  constant buffer 0 (the kernel arguments, global buffer
+ *                    addresses patched in by set_global_binding): our
+ *                    compiler reads argument byte B from uniform half B / 2
+ *   USC code heap    the state program: mov r0, the block's word offset
+ *                    from XD_STATE_BASE; mov r1, 0; the indirect uniform
+ *                    load (u0.., one 32-bit uniform per word); the start
+ *                    word (main shader offset, register chunks); stop.
+ *                    The kernel itself in a buffer of its own
+ *   general heap     the CDM control stream: the launch (header 3, the
+ *                    state program with 2 register chunks, total threads,
+ *                    thread group size), 0xc0000160, the terminate
+ *
+ * Submissions are synchronous, so the launch's buffers are reused.
+ */
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "compiler/nir/nir.h"
+#include "util/log.h"
+#include "util/u_inlines.h"
+#include "util/u_memory.h"
+#include "util/u_transfer.h"
+#include "xd_compiler.h"
+#include "xd_screen.h"
+
+#define XD_MAX_GLOBALS 32
+#define XD_STREAM_SIZE 0x10000 /* the CDM may read past the stream: keep mapped memory */
+#define XD_CB0_MAX     128     /* one uniform load: 32 words */
+
+struct xd_compute {
+   struct xd_bo *code;
+   unsigned size, chunks;
+};
+
+struct xd_context {
+   struct pipe_context base;
+   struct xd_compute *cs;
+   uint8_t cb0[XD_CB0_MAX];
+   unsigned cb0_size;
+   struct pipe_resource *globals[XD_MAX_GLOBALS];
+   struct xd_bo *usc, *state, *stream; /* the launch's state program, uniforms, stream */
+};
+
+static inline struct xd_context *
+xd_context(struct pipe_context *p)
+{
+   return (struct xd_context *)p;
+}
+
+static struct xd_device *
+xd_dev(struct pipe_context *pctx)
+{
+   return &xd_screen(pctx->screen)->dev;
+}
+
+/* ---- transfers: buffers are CPU-mapped and coherent, jobs synchronous ---- */
+
+static void *
+xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
+              unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
+{
+   struct pipe_transfer *t = CALLOC_STRUCT(pipe_transfer);
+
+   if (!t)
+      return NULL;
+   pipe_resource_reference(&t->resource, pres);
+   t->usage = usage;
+   t->level = level;
+   t->box = *box;
+   *out = t;
+   return (uint8_t *)xd_resource(pres)->bo->map + box->x;
+}
+
+static void
+xd_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
+{
+   pipe_resource_reference(&t->resource, NULL);
+   FREE(t);
+}
+
+static void
+xd_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned flags)
+{
+   if (fence) {
+      struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
+
+      pipe_reference_init(&f->reference, 1);
+      pctx->screen->fence_reference(pctx->screen, fence, NULL);
+      *fence = f;
+   }
+}
+
+static void
+xd_memory_barrier(struct pipe_context *pctx, unsigned flags)
+{
+   /* jobs complete before launch_grid returns */
+}
+
+/* ---- compute ---- */
+
+static void *
+xd_create_compute_state(struct pipe_context *pctx, const struct pipe_compute_state *cso)
+{
+   struct xd_binary bin = {0};
+   struct xd_compute *cs;
+   nir_shader *nir;
+
+   if (cso->ir_type != PIPE_SHADER_IR_NIR || cso->static_shared_mem)
+      return NULL;
+   /*
+    * NIR as spirv_to_nir gives it for an OpenCL kernel (x-droid's test
+    * frontend); the driver owns it from here.
+    */
+   nir = (nir_shader *)cso->prog;
+   xd_preprocess_nir(nir);
+   if (!xd_compile_nir(nir, &bin, NULL) || bin.scratch_bytes) {
+      /* spilling needs scratch memory, which compute jobs do not set up yet */
+      mesa_loge("xdroid: %s cannot be compiled%s", nir->info.name ? nir->info.name : "kernel",
+                bin.scratch_bytes ? " (it spills)" : "");
+      ralloc_free(nir);
+      free(bin.code);
+      return NULL;
+   }
+   ralloc_free(nir);
+
+   cs = CALLOC_STRUCT(xd_compute);
+   cs->code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
+   if (!cs->code) {
+      free(bin.code);
+      FREE(cs);
+      return NULL;
+   }
+   memcpy(cs->code->map, bin.code, bin.size);
+   cs->size = bin.size;
+   /* register chunks of 16 halves; 16 chunks (all 256 halves) encode as 0 */
+   cs->chunks = CLAMP(DIV_ROUND_UP(bin.nr_halves, 16), 1, 16);
+   free(bin.code);
+   return cs;
+}
+
+static void
+xd_bind_compute_state(struct pipe_context *pctx, void *cso)
+{
+   xd_context(pctx)->cs = cso;
+}
+
+static void
+xd_delete_compute_state(struct pipe_context *pctx, void *cso)
+{
+   struct xd_compute *cs = cso;
+
+   if (xd_context(pctx)->cs == cs)
+      xd_context(pctx)->cs = NULL;
+   xd_bo_destroy(xd_dev(pctx), cs->code);
+   FREE(cs);
+}
+
+static void
+xd_get_compute_state_info(struct pipe_context *pctx, void *cso,
+                          struct pipe_compute_state_object_info *info)
+{
+   info->max_threads = 512;
+   info->preferred_simd_size = 32;
+   info->simd_sizes = 32;
+   info->private_memory = 0;
+}
+
+static void
+xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint index,
+                       const struct pipe_constant_buffer *cb)
+{
+   struct xd_context *ctx = xd_context(pctx);
+   const void *src = NULL;
+
+   if (shader != MESA_SHADER_COMPUTE || index != 0)
+      return;
+   ctx->cb0_size = 0;
+   if (!cb)
+      return;
+   if (cb->user_buffer)
+      src = cb->user_buffer;
+   else if (cb->buffer)
+      src = (uint8_t *)xd_resource(cb->buffer)->bo->map + cb->buffer_offset;
+   if (!src || cb->buffer_size > XD_CB0_MAX) {
+      mesa_loge("xdroid: constant buffer 0 larger than %u bytes", XD_CB0_MAX);
+      return;
+   }
+   memcpy(ctx->cb0, src, cb->buffer_size);
+   ctx->cb0_size = cb->buffer_size;
+}
+
+/* the buffers' GPU addresses, added to what the handles point at */
+static void
+xd_set_global_binding(struct pipe_context *pctx, unsigned first, unsigned count,
+                      struct pipe_resource **resources, uint32_t **handles)
+{
+   struct xd_context *ctx = xd_context(pctx);
+
+   for (unsigned i = 0; i < count && first + i < XD_MAX_GLOBALS; ++i) {
+      pipe_resource_reference(&ctx->globals[first + i], resources ? resources[i] : NULL);
+      if (resources && resources[i]) {
+         uint64_t addr;
+
+         memcpy(&addr, handles[i], sizeof(addr));
+         addr += xd_resource(resources[i])->bo->va;
+         memcpy(handles[i], &addr, sizeof(addr));
+      }
+   }
+}
+
+static void
+put32(uint8_t *p, uint32_t v)
+{
+   memcpy(p, &v, 4);
+}
+
+static void
+put64(uint8_t *p, uint64_t v)
+{
+   memcpy(p, &v, 8);
+}
+
+static void
+xd_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+{
+   struct xd_context *ctx = xd_context(pctx);
+   struct xd_device *dev = xd_dev(pctx);
+   struct xd_compute *cs = ctx->cs;
+   uint8_t *p;
+   unsigned off = 0, words;
+   uint32_t prog_off, main_off, total[3];
+   int err;
+
+   if (!cs || info->indirect || info->variable_shared_mem) {
+      mesa_loge("xdroid: dispatch not supported yet (%s)",
+                !cs ? "no kernel" : info->indirect ? "indirect" : "shared memory");
+      return;
+   }
+   if (dev->fresh_va && ctx->usc) {
+      xd_bo_destroy(dev, ctx->usc);
+      xd_bo_destroy(dev, ctx->state);
+      xd_bo_destroy(dev, ctx->stream);
+      ctx->usc = ctx->state = ctx->stream = NULL;
+   }
+   if (!ctx->usc) {
+      ctx->usc = xd_bo_create(dev, XD_PAGE, XD_HEAP_USC);
+      ctx->state = xd_bo_create(dev, XD_PAGE, XD_HEAP_STATE);
+      ctx->stream = xd_bo_create(dev, XD_STREAM_SIZE, XD_HEAP_GENERAL);
+      if (!ctx->usc || !ctx->state || !ctx->stream) {
+         mesa_loge("xdroid: no memory for the dispatch");
+         return;
+      }
+   }
+
+   /* the uniform block */
+   memcpy(ctx->state->map, ctx->cb0, ctx->cb0_size);
+   words = DIV_ROUND_UP(ctx->cb0_size, 4);
+
+   /* the state program */
+   prog_off = (uint32_t)(ctx->usc->va - XD_USC_BASE);
+   main_off = (uint32_t)(cs->code->va - XD_USC_BASE);
+   p = ctx->usc->map;
+   p[off++] = 0x52; p[off++] = 0x00;                          /* mov r0, imm32 */
+   put32(p + off, (uint32_t)((ctx->state->va - XD_STATE_BASE) / 4)); off += 4;
+   p[off++] = 0x52; p[off++] = 0x02;                          /* mov r1, 0 */
+   put32(p + off, 0); off += 4;
+   if (words) {                                               /* u0.. <- STATE_BASE + r0 * 4 */
+      put64(p + off, 0x1b | (uint64_t)(words & 0x1f) << 21);
+      off += 8;
+   }
+   put64(p + off, 0x1000f | (uint64_t)(cs->chunks & 0xf) << 4 |   /* start the kernel */
+                  (uint64_t)(main_off >> 6) << 38);
+   off += 8;
+   p[off++] = 0x08; p[off++] = 0x01;                          /* stop */
+
+   /* the CDM stream: one launch */
+   for (unsigned i = 0; i < 3; ++i)
+      total[i] = info->grid[i] * info->block[i];
+   p = ctx->stream->map;
+   put32(p + 0x00, 3);                  /* header: no shared memory, uniforms or textures */
+   put32(p + 0x04, prog_off | 2 << 2);  /* the state program, 2 register chunks */
+   put32(p + 0x08, total[0]);
+   put32(p + 0x0c, total[1]);
+   put32(p + 0x10, total[2]);
+   put32(p + 0x14, info->block[0]);
+   put32(p + 0x18, info->block[1]);
+   put32(p + 0x1c, info->block[2]);
+   put32(p + 0x20, 0xc0000160);
+   put32(p + 0x24, 0x80000000);
+
+   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace")) {
+      fprintf(stderr, "xdroid: launch: stream %#" PRIx64 ", state program %#" PRIx64
+              " (r0 %#x), uniforms %u words at %#" PRIx64 ", kernel %#" PRIx64
+              " (%u bytes, %u chunks), %u x %u threads:",
+              ctx->stream->va, ctx->usc->va, (uint32_t)((ctx->state->va - XD_STATE_BASE) / 4),
+              words, ctx->state->va, cs->code->va, cs->size, cs->chunks, total[0], info->block[0]);
+      for (unsigned i = 0; i < off; ++i)
+         fprintf(stderr, " %02x", ((uint8_t *)ctx->usc->map)[i]);
+      fprintf(stderr, "\n");
+   }
+   err = xd_submit_compute(dev, ctx->stream->va);
+   if (err)
+      mesa_loge("xdroid: compute job failed: %d", err);
+}
+
+/* ---- the context ---- */
+
+static void
+xd_context_destroy(struct pipe_context *pctx)
+{
+   struct xd_context *ctx = xd_context(pctx);
+   struct xd_device *dev = xd_dev(pctx);
+
+   for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
+      pipe_resource_reference(&ctx->globals[i], NULL);
+   xd_bo_destroy(dev, ctx->usc);
+   xd_bo_destroy(dev, ctx->state);
+   xd_bo_destroy(dev, ctx->stream);
+   FREE(ctx);
+}
+
+struct pipe_context *
+xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+{
+   struct xd_context *ctx = CALLOC_STRUCT(xd_context);
+
+   if (!ctx)
+      return NULL;
+   struct pipe_context *p = &ctx->base;
+   p->screen = screen;
+   p->priv = priv;
+   p->destroy = xd_context_destroy;
+   p->flush = xd_flush;
+   p->buffer_map = xd_buffer_map;
+   p->buffer_unmap = xd_buffer_unmap;
+   p->buffer_subdata = u_default_buffer_subdata;
+   p->transfer_flush_region = u_default_transfer_flush_region;
+   p->memory_barrier = xd_memory_barrier;
+   p->set_constant_buffer = xd_set_constant_buffer;
+   p->create_compute_state = xd_create_compute_state;
+   p->bind_compute_state = xd_bind_compute_state;
+   p->delete_compute_state = xd_delete_compute_state;
+   p->get_compute_state_info = xd_get_compute_state_info;
+   p->set_global_binding = xd_set_global_binding;
+   p->launch_grid = xd_launch_grid;
+   return p;
+}
