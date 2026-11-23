@@ -55,6 +55,21 @@ reg32(xd_ref r)
    return r.kind == XD_REF_REG && r.bits >= 32;
 }
 
+/* The fp class: fp16 (x6) when the result and every register source are
+ * 16-bit, as Apple's half code (fadd16 86 02 c1 c0 00 00); otherwise fp32
+ * (xa), which also takes 16-bit sources and writes 16-bit results with
+ * conversion (f2h: fadd32 r0l, r0, -0 = 8a 02 c0 00 04 20). */
+static unsigned
+fp_class(const struct xd_ins *I, bool has_dst)
+{
+   if (has_dst && I->dst.bits != 16)
+      return 0xa;
+   for (unsigned i = 0; i < I->nr_srcs; ++i)
+      if (I->src[i].kind == XD_REF_REG && I->src[i].bits != 16)
+         return 0xa;
+   return 0x6;
+}
+
 /* fp modifier bits for one source: abs, neg, 32-bit register */
 static unsigned
 fmods(xd_ref r)
@@ -126,7 +141,7 @@ pack_mask(struct util_dynarray *out, struct xd_ins *I)
       unsigned bhi;
       unsigned a = src_small(I->src[0]);
       unsigned b = src_byte(I->src[1], &bhi);
-      raw = ((((I->cc & 3) << 2) | 2) << 4) | 0xa | (I->inv ? 0x400 : 0) |
+      raw = ((((I->cc & 3) << 2) | 2) << 4) | fp_class(I, false) | (I->inv ? 0x400 : 0) |
             ((uint64_t)a << 16) | ((uint64_t)b << 24) |
             ((uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) | (I->mask_kind << 6))
              << 32) |
@@ -178,7 +193,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          unsigned sel = I->op == XD_OP_FADD ? 0x8 : I->op == XD_OP_FMUL ? 0x4 : 0xc;
          unsigned a = src_small(I->src[0]);
          unsigned b = src_byte(I->src[1], &hi);
-         uint64_t raw = header((sel << 4) | 0xa, I->dst, true) |
+         uint64_t raw = header((sel << 4) | fp_class(I, true), I->dst, true) |
                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
          raw |= (uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) |
                            (I->sat ? 0x40 : 0))
@@ -269,8 +284,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          unsigned b = src_byte(I->src[1], &bhi);
          unsigned x = src_byte(I->src[2], &xhi);
          unsigned y = src_byte(I->src[3], &yhi);
-         check(I->dst.bits == 32);
-         uint64_t raw = header(fp ? ((I->cc & 0xf) << 4) | 0xa : 0x1e, I->dst, true) |
+         /* header bit 8: 32-bit result and X/Y; fp16 when all are 16-bit */
+         check(I->dst.bits == 32 || (fp && I->dst.bits == 16));
+         uint64_t raw = header(fp ? ((I->cc & 0xf) << 4) | fp_class(I, true) : 0x1e, I->dst,
+                               true) |
                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
          unsigned b4 = fp ? fmods(I->src[0]) | (fmods(I->src[1]) << 3)
                           : 1 | (reg32(I->src[0]) ? 2 : 0) | (reg32(I->src[1]) ? 4 : 0) |
@@ -325,19 +342,17 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
       /* the 4/6-byte x2 class: opcode bit 6 = 32-bit destination, the
        * destination in byte 1 */
       case XD_OP_MOV: {
+         /* A register copy is iadd d, s, #0 (6 bytes, any size up to 64
+          * bits in one instruction, bit-exact). The x2 class's register-
+          * source form (42 dd 4s 00) is not a copy on the GPU (the phone,
+          * 2026-11-23): Apple's code only uses it with byte 3 bit 4, a
+          * register -> uniform store, and never copies registers. */
          check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
-         check(I->src[0].kind == XD_REF_REG);
-         /* 64-bit: two 32-bit moves */
-         unsigned parts = I->dst.bits == 64 ? 2 : 1;
-         for (unsigned p = 0; p < parts; ++p) {
-            xd_ref d = I->dst, a = I->src[0];
-            d.index += 2 * p;
-            a.index += 2 * p;
-            check(d.index < XD_NUM_HALVES && a.index < XD_NUM_HALVES);
-            uint64_t raw = (I->dst.bits >= 32 ? 0x42 : 0x02) | ((uint64_t)d.index << 8) |
-                           ((uint64_t)src_small(a) << 16);
-            put(out, raw, 4);
-         }
+         check(I->src[0].kind == XD_REF_REG && !I->src[0].neg && !I->src[0].abs);
+         uint64_t raw = header(0x0e, I->dst, false) |
+                        ((uint64_t)src_small(I->src[0]) << 16) | (0ull << 24);
+         raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2)) << 32;
+         put(out, raw, 6);
          break;
       }
 

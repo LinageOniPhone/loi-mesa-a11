@@ -17,6 +17,7 @@
  */
 
 #include "xd_compiler.h"
+#include "util/half_float.h"
 
 enum val_kind {
    VAL_NONE,
@@ -187,9 +188,11 @@ static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, str
 static int
 fp8_of(struct val *v)
 {
-   if (v->kind != VAL_CONST || v->bits != 32)
+   if (v->kind != VAL_CONST || (v->bits != 32 && v->bits != 16))
       return -1;
    union { float f; uint32_t u; } x = {.u = (uint32_t)v->value};
+   if (v->bits == 16) /* the same 8-bit immediates in fp16 (fmul16 x, 0.5) */
+      x.f = _mesa_half_to_float((uint16_t)v->value);
    for (unsigned e8 = 0; e8 < 256; ++e8) {
       unsigned e = (e8 >> 4) & 7, m = e8 & 0xf;
       float y = e == 0 ? (m / 16.0f) * 0.25f : (1.0f + m / 16.0f) * (float)(1 << e) / 8.0f;
@@ -240,9 +243,9 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
          t.src[0].neg = v->neg;
          t.src[0].abs = v->abs;
          t.src[1] = xd_imm(0x80, 32); /* -0.0 */
-         set_cached(c, v, push_def(c, &t, 32));
+         set_cached(c, v, push_def(c, &t, v->bits));
       }
-      return xd_ssa(v->moved, 32);
+      return xd_ssa(v->moved, v->bits);
    }
    case VAL_EXTENDED: {
       /* (x extended to 64 bits) << shift: 0 + that, with the 64-bit add
@@ -407,7 +410,9 @@ static unsigned
 emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsigned bits,
             nir_instr *user)
 {
-   if (bits != 32) {
+   /* 16-bit results only from fp compare-selects (fcmpsel16) */
+   bool fp_cmp = cond->kind == VAL_CMP && !cached(c, cond) && is_fp_cmp(cond->cmp->op);
+   if (bits != 32 && !(bits == 16 && fp_cmp)) {
       fail(c, user, "select size");
       return 0;
    }
@@ -416,7 +421,7 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
       unsigned sbits = nir_src_bit_size(cmp->src[0].src);
       struct val *a = get(c, &cmp->src[0], user), *b = get(c, &cmp->src[1], user);
       bool swap = cond->neg;
-      if (sbits != 32) {
+      if (sbits != 32 && !(sbits == 16 && is_fp_cmp(cmp->op))) {
          fail(c, &cmp->instr, "comparison size");
          return 0;
       }
@@ -785,9 +790,9 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_umax:
    case nir_op_fmin:
    case nir_op_fmax: {
-      if (bits != 32)
-         break;
       bool fp = alu->op == nir_op_fmin || alu->op == nir_op_fmax;
+      if (bits != 32 && !(fp && bits == 16))
+         break;
       struct val *b = get(c, &alu->src[1], user);
       /* fp: ltn 7 / gtn f selectors; integer: slt 5, sgt 6, ult 1, ugt 2 */
       static const uint8_t ccs[] = {
@@ -796,10 +801,10 @@ select_alu(struct isel *c, nir_alu_instr *alu)
       };
       xd_ref A = reg_of(c, srcv, user);
       xd_ref B = reg_of(c, b, user);
-      struct val va = ssa_val(0, 32), vb = va;
+      struct val va = ssa_val(0, bits), vb = va;
       va.index = A.index; va.offset = A.offset;
       vb.index = B.index; vb.offset = B.offset;
-      set_ssa(c, def, emit_cmpsel(c, fp, ccs[alu->op], A, B, &va, &vb, 32, user));
+      set_ssa(c, def, emit_cmpsel(c, fp, ccs[alu->op], A, B, &va, &vb, bits, user));
       return;
    }
 
@@ -822,7 +827,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_fmul:
    case nir_op_ffma:
    case nir_op_fsat: {
-      if (bits != 32)
+      if (bits != 32 && bits != 16)
          break;
       enum xd_op op = alu->op == nir_op_fmul ? XD_OP_FMUL
                       : alu->op == nir_op_ffma ? XD_OP_FFMA : XD_OP_FADD;
@@ -845,13 +850,29 @@ select_alu(struct isel *c, nir_alu_instr *alu)
             t.src[i] = fp_operand(c, get(c, &alu->src[order[i]], user), i >= 1, user);
          t.nr_srcs = n;
       }
-      set_ssa(c, def, push_def(c, &t, 32));
+      set_ssa(c, def, push_def(c, &t, bits));
+      return;
+   }
+
+   /* fp32 <-> fp16: an fp32 add of -0.0 with the sizes of each side, as
+    * Apple's compiler does (f2h: fadd32 r0l, r0, -0); rounding to nearest
+    * even */
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f32: {
+      unsigned to = alu->op == nir_op_f2f32 ? 32 : 16;
+      if (sbits != (to == 32 ? 16 : 32))
+         break;
+      struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
+      t.src[0] = fp_operand(c, srcv, false, user);
+      t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+      set_ssa(c, def, push_def(c, &t, to));
       return;
    }
 
    case nir_op_fneg:
    case nir_op_fabs:
-      if (bits != 32)
+      if (bits != 32 && bits != 16)
          break;
       if (srcv->kind == VAL_SSA || srcv->kind == VAL_FMOD) {
          *dstv = *srcv;
@@ -871,7 +892,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
          t.src[0].neg = alu->op == nir_op_fneg;
          t.src[0].abs = alu->op == nir_op_fabs;
          t.src[1] = xd_imm(0x80, 32); /* -0.0 */
-         set_ssa(c, def, push_def(c, &t, 32));
+         set_ssa(c, def, push_def(c, &t, bits));
       }
       return;
 
@@ -880,7 +901,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    case nir_op_ffloor:
    case nir_op_flog2:
    case nir_op_fexp2: {
-      if (bits != 32)
+      if (bits != 32 && bits != 16)
          break;
       static const uint8_t fops[] = {
          [nir_op_ffloor] = 0x0, [nir_op_frcp] = 0x8, [nir_op_frsq] = 0x9,
@@ -888,7 +909,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
       };
       struct xd_ins t = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = fops[alu->op]};
       t.src[0] = reg_of(c, srcv, user);
-      set_ssa(c, def, push_def(c, &t, 32));
+      set_ssa(c, def, push_def(c, &t, bits));
       return;
    }
 
@@ -1081,7 +1102,8 @@ emit_cond_mask(struct isel *c, struct val *cond, enum xd_mask_kind kind, unsigne
 {
    struct xd_ins t = {.op = XD_OP_MASK, .mask_kind = kind, .n = n, .nr_srcs = 2};
    if (cond->kind == VAL_CMP && !cached(c, cond) &&
-       nir_src_bit_size(cond->cmp->src[0].src) == 32) {
+       (nir_src_bit_size(cond->cmp->src[0].src) == 32 ||
+        (nir_src_bit_size(cond->cmp->src[0].src) == 16 && is_fp_cmp(cond->cmp->op)))) {
       nir_alu_instr *cmp = cond->cmp;
       struct val *a = get(c, &cmp->src[0], user), *b = get(c, &cmp->src[1], user);
       if (is_fp_cmp(cmp->op)) {
