@@ -57,6 +57,46 @@ xd_io_type_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+/* Texture size and level queries read what the driver puts in the push
+ * constants (Apple's driver too gives the sizes in uniforms): per texture
+ * T, at byte XD_TEXINFO + 16 T, width, height, depth or layers, levels
+ * (32 bits each). The size at a level is max(1, size >> level). */
+static bool
+lower_tex_queries(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
+      return false;
+   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (ti < 0)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[ti].src));
+   if (var->data.binding >= 4)
+      return false; /* left to fail in selection */
+   unsigned base = XD_TEXINFO + 16 * var->data.binding;
+   b->cursor = nir_before_instr(instr);
+   nir_def *res;
+   if (tex->op == nir_texop_query_levels) {
+      res = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = base + 12, .range = 4);
+   } else {
+      int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      nir_def *lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
+      nir_def *c[4];
+      unsigned n = tex->def.num_components;
+      for (unsigned i = 0; i < n; ++i) {
+         c[i] = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = base + 4 * i,
+                                       .range = 4);
+         if (!(tex->is_array && i == n - 1))
+            c[i] = nir_umax(b, nir_ushr(b, c[i], lod), nir_imm_int(b, 1));
+      }
+      res = nir_vec(b, c, n);
+   }
+   nir_def_replace(&tex->def, res);
+   return true;
+}
+
 /* OpenCL's global offset: not supported by this driver, always 0 */
 static bool
 lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -115,6 +155,8 @@ xd_preprocess_nir(nir_shader *nir)
                xd_io_type_size, (nir_lower_io_options)0);
       NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_shader_out, NULL,
                NULL);
+      NIR_PASS(_, nir, nir_shader_instructions_pass, lower_tex_queries,
+               nir_metadata_control_flow, NULL);
    }
 
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);

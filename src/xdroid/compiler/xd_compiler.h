@@ -26,6 +26,12 @@
 #define XD_NUM_HALVES 256
 #define XD_LOW_HALVES 64
 
+/* Byte offset of the texture size/level block in the push constants
+ * (xd_compile.c lower_tex_queries; the driver fills it): bytes 64-127, 4
+ * textures, as uniform moves reach halves 0-63 only (higher uniforms: not
+ * decoded) */
+#define XD_TEXINFO 64
+
 enum xd_ref_kind {
    XD_REF_NONE = 0,
    XD_REF_SSA,     /* virtual register, before allocation */
@@ -87,7 +93,9 @@ enum xd_op {
                     * (16-bit) for modes 5/6; slot = texture, count = sampler,
                     * format = dimension (1D 0, 2D 1, 3D 2, cube 3) | layered
                     * << 2 | integer coordinates << 3, mode = LOD mode, mask,
-                    * last = the program's last (kill helper invocations) */
+                    * tt = gather bits, cc = extra operand kind (src[2]), inv =
+                    * coordinates shared (no last-use hint), last = the
+                    * program's last (kill helper invocations) */
 };
 
 enum xd_mask_kind {

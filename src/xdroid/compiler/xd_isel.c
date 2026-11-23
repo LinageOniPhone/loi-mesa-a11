@@ -1457,9 +1457,56 @@ tex_binding(nir_tex_instr *tex, nir_tex_src_type type)
    return var ? (int)var->data.binding : -1;
 }
 
-/* Texture sample/read (docs/G10-ISA.md "Textures"): the coordinates in a
- * vector of their own, the LOD as a 16-bit register, the components read
- * come back packed */
+/* A 16-bit register holding v (an fp16 LOD, an integer LOD, an offset): the
+ * low half of a 32-bit value, so that it starts at an even half (the extra
+ * operand's field is half | 1; Apple's LOD registers are even too) */
+static unsigned
+tex_reg16(struct isel *c, struct val *v, bool to_fp16, nir_instr *user)
+{
+   unsigned r = new_ssa(c, 32);
+   struct xd_ins m = {.nr_srcs = 1};
+   if (v->kind == VAL_CONST) {
+      m.op = XD_OP_MOV_IMM;
+      m.src[0] = xd_imm(to_fp16 ? _mesa_float_to_half(uif((uint32_t)v->value))
+                                : (uint32_t)v->value & 0xffff, 16);
+   } else if (to_fp16) {
+      m.op = XD_OP_FADD; /* fp32 -> fp16 */
+      m.nr_srcs = 2;
+      m.src[0] = fp_operand(c, v, false, user);
+      m.src[1] = xd_imm(0x80, 32);
+   } else {
+      m.op = XD_OP_MOV;
+      xd_ref x = reg_of(c, v, user);
+      x.bits = 16;
+      m.src[0] = x;
+   }
+   m.dst = xd_ssa_part(r, 16, 0);
+   push(c, &m);
+   return r;
+}
+
+/* copy v into part `part` (halves) of vector `vec` */
+static void
+tex_put(struct isel *c, unsigned vec, unsigned part, unsigned bits, struct val *v,
+        nir_instr *user)
+{
+   struct xd_ins m = {.nr_srcs = 1};
+   if (v->kind == VAL_CONST) {
+      m.op = XD_OP_MOV_IMM;
+      m.src[0] = xd_imm((uint32_t)v->value, bits);
+   } else {
+      m.op = XD_OP_MOV;
+      m.src[0] = reg_of(c, v, user);
+   }
+   m.dst = xd_ssa_part(vec, bits, part);
+   push(c, &m);
+}
+
+/* Texture sample/read/gather (docs/G10-ISA.md "Textures"): the coordinates
+ * (and a 2D array's 16-bit layer) in a vector of their own; LOD, offset and
+ * compare reference in registers; only the components read come back,
+ * packed. Levels are always given in a register (mode 6), never mode 2,
+ * whose argument is a uniform the driver would have to provide. */
 static void
 select_tex(struct isel *c, nir_tex_instr *tex)
 {
@@ -1472,98 +1519,157 @@ select_tex(struct isel *c, nir_tex_instr *tex)
       fail(c, user, "texture binding");
       return;
    }
-   unsigned dim, layer = tex->is_array;
+   unsigned dim, flag = 0;
    switch (tex->sampler_dim) {
    case GLSL_SAMPLER_DIM_1D: dim = 0; break;
    case GLSL_SAMPLER_DIM_2D: dim = 1; break;
-   case GLSL_SAMPLER_DIM_3D: dim = 2; layer = 1; break; /* Apple: a1 02 */
+   case GLSL_SAMPLER_DIM_3D: dim = 2; flag = 1; break; /* Apple: a1 02 */
    case GLSL_SAMPLER_DIM_CUBE: dim = 3; break;
    default: fail(c, user, "texture dimension"); return;
    }
-   if (tex->is_array && dim != 1) {
-      fail(c, user, "texture array dimension");
-      return;
+   if (tex->is_array) {
+      if (dim != 1) {
+         fail(c, user, "texture array dimension");
+         return;
+      }
+      flag = 1; /* 2D array: a1 01 */
    }
    bool icoord = tex->op == nir_texop_txf;
+   bool gather = tex->op == nir_texop_tg4;
    if (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb &&
-       !icoord) {
+       tex->op != nir_texop_txd && !icoord && !gather) {
       fail(c, user, "texture operation");
       return;
    }
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
    int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
-   if (ci < 0 || nir_src_bit_size(tex->src[ci].src) != 32 || tex->is_shadow ||
-       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
-       nir_tex_instr_src_index(tex, nir_tex_src_ddx) >= 0) {
-      fail(c, user, "texture sources");
+   int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   int ri = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   int dxi = nir_tex_instr_src_index(tex, nir_tex_src_ddx);
+   int dyi = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
+   if (ci < 0 || nir_src_bit_size(tex->src[ci].src) != 32) {
+      fail(c, user, "texture coordinates");
       return;
    }
-   unsigned nc = nir_src_num_components(tex->src[ci].src);
 
    unsigned mask = nir_def_components_read(&tex->def) & 0xf;
    if (!mask)
       return;
+   if (gather)
+      mask = 0xf;
    unsigned rbits = tex->def.bit_size == 16 ? 16 : 32;
    if (tex->def.bit_size != rbits) {
       fail(c, user, "texture result size");
       return;
    }
 
-   /* coordinates */
-   unsigned cv = new_ssa(c, 32 * nc);
-   for (unsigned i = 0; i < nc; ++i) {
-      struct val *v = get_val(c, val_of(c, tex->src[ci].src.ssa, i), user);
-      struct xd_ins m = {.nr_srcs = 1};
-      if (v->kind == VAL_CONST) {
-         m.op = XD_OP_MOV_IMM;
-         m.src[0] = xd_imm((uint32_t)v->value, 32);
+   /* coordinates: 32-bit each; a 2D array's layer as a 16-bit integer
+    * after them (rounded for samples: floor(layer + 0.5), convert mode 4,
+    * as Apple's code) */
+   unsigned nc = nir_src_num_components(tex->src[ci].src) - (tex->is_array ? 1 : 0);
+   /* coordinates already in consecutive registers (a varying read whole,
+    * a vector load): used in place, without the last-use hint */
+   bool shared = !tex->is_array;
+   struct val *c0 = get_val(c, val_of(c, tex->src[ci].src.ssa, 0), user);
+   shared &= c0->kind == VAL_SSA && c0->bits == 32 && !(c0->offset & 1);
+   for (unsigned i = 1; i < nc && shared; ++i) {
+      struct val *v = val_of(c, tex->src[ci].src.ssa, i);
+      shared = v->kind == VAL_SSA && v->bits == 32 && v->index == c0->index &&
+               v->offset == c0->offset + 2 * i;
+   }
+   unsigned cv = 0, cvoff = 0;
+   if (shared) {
+      cv = c0->index;
+      cvoff = c0->offset;
+   } else {
+      cv = new_ssa(c, 32 * nc + (tex->is_array ? 16 : 0));
+      for (unsigned i = 0; i < nc; ++i)
+         tex_put(c, cv, 2 * i, 32, get_val(c, val_of(c, tex->src[ci].src.ssa, i), user), user);
+   }
+   if (tex->is_array) {
+      struct val *l = get_val(c, val_of(c, tex->src[ci].src.ssa, nc), user);
+      if (icoord) {
+         xd_ref x = reg_of(c, l, user);
+         x.bits = 16;
+         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
+         m.src[0] = x;
+         m.dst = xd_ssa_part(cv, 16, 2 * nc);
+         push(c, &m);
       } else {
-         m.op = XD_OP_MOV;
-         m.src[0] = reg_of(c, v, user);
+         struct xd_ins a = {.op = XD_OP_FADD, .nr_srcs = 2};
+         a.src[0] = fp_operand(c, l, false, user);
+         a.src[1] = xd_imm(0x20, 32); /* 0.5 */
+         unsigned h = push_def(c, &a, 32);
+         struct xd_ins cvt = {.op = XD_OP_CONVERT, .nr_srcs = 1, .mode = 4};
+         cvt.src[0] = xd_ssa(h, 32);
+         cvt.dst = xd_ssa_part(cv, 16, 2 * nc);
+         push(c, &cvt);
       }
-      m.dst = xd_ssa_part(cv, 32, 2 * i);
-      push(c, &m);
    }
 
-   /* LOD: implicit (0), level 0 (2), bias (5) or level (6) in a 16-bit
-    * register (an fp16 value; integer for txf) */
+   /* LOD: implicit (0, fragment only), bias (5), level (6), gradients (4) */
    unsigned mode = 0;
    int lodv = -1;
-   int src = li >= 0 ? li : bi;
-   if (c->stage != MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex)
-      mode = 2;
-   if (src >= 0) {
-      struct val *v = get_val(c, val_of(c, tex->src[src].src.ssa, 0), user);
-      if (li >= 0 && v->kind == VAL_CONST && v->value == 0) {
-         mode = 2;
-      } else {
-         mode = li >= 0 ? 6 : 5;
-         lodv = new_ssa(c, 16);
-         struct xd_ins m = {.nr_srcs = 2};
-         if (icoord) {
-            m.op = XD_OP_MOV;
-            m.nr_srcs = 1;
-            xd_ref r = reg_of(c, v, user);
-            r.bits = 16;
-            m.src[0] = r;
-         } else {
-            m.op = XD_OP_FADD; /* fp32 -> fp16 */
-            m.src[0] = fp_operand(c, v, false, user);
-            m.src[1] = xd_imm(0x80, 32);
-         }
-         m.dst = xd_ssa(lodv, 16);
-         push(c, &m);
+   if (dxi >= 0 || dyi >= 0) {
+      if (dxi < 0 || dyi < 0 || dim != 1 || nir_src_num_components(tex->src[dxi].src) != 2) {
+         fail(c, user, "texture gradients");
+         return;
       }
-   } else if (icoord) {
-      mode = 2;
+      /* 4 x 32-bit, interleaved as Apple's: dx.x, dy.x, dx.y, dy.y */
+      mode = 4;
+      lodv = new_ssa(c, 128);
+      for (unsigned i = 0; i < 4; ++i) {
+         int src = (i & 1) ? dyi : dxi;
+         tex_put(c, lodv, 2 * i, 32, get_val(c, val_of(c, tex->src[src].src.ssa, i >> 1), user),
+                 user);
+      }
+   } else if (bi >= 0) {
+      mode = 5;
+      lodv = tex_reg16(c, get_val(c, val_of(c, tex->src[bi].src.ssa, 0), user), true, user);
+   } else if (li >= 0) {
+      mode = 6;
+      lodv = tex_reg16(c, get_val(c, val_of(c, tex->src[li].src.ssa, 0), user), !icoord, user);
+   } else if (icoord || c->stage != MESA_SHADER_FRAGMENT) {
+      struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
+      mode = 6;
+      lodv = tex_reg16(c, &zero, false, user);
    }
 
-   struct xd_ins t = {.op = XD_OP_TEX, .nr_srcs = lodv >= 0 ? 2 : 1, .slot = T, .count = S,
-                      .format = dim | (layer << 2) | (icoord << 3), .mode = mode, .mask = mask};
-   t.src[0] = xd_ssa(cv, 32 * nc);
-   if (lodv >= 0)
-      t.src[1] = xd_ssa(lodv, 16);
+   /* the extra operand: a constant offset (4 bits per coordinate, packed)
+    * or the compare reference */
+   unsigned extra_kind = 0;
+   int extra = -1;
+   if (oi >= 0) {
+      if (!nir_src_is_const(tex->src[oi].src)) {
+         fail(c, user, "texture offset not constant");
+         return;
+      }
+      uint32_t packed = 0;
+      for (unsigned i = 0; i < nir_src_num_components(tex->src[oi].src); ++i)
+         packed |= (nir_src_comp_as_int(tex->src[oi].src, i) & 0xf) << (4 * i);
+      struct val pv = {.kind = VAL_CONST, .bits = 16, .value = packed, .moved = -1};
+      extra = tex_reg16(c, &pv, false, user);
+      extra_kind = 0x40;
+   }
+   if (ri >= 0) {
+      if (extra >= 0 || (mode != 0)) {
+         fail(c, user, "texture compare with an offset or an explicit LOD");
+         return;
+      }
+      struct val *r = get_val(c, val_of(c, tex->src[ri].src.ssa, 0), user);
+      extra = new_ssa(c, 32);
+      tex_put(c, extra, 0, 32, r, user);
+      extra_kind = 0x80;
+   }
+
+   struct xd_ins t = {.op = XD_OP_TEX, .nr_srcs = 3, .slot = T, .count = S,
+                      .format = dim | (flag << 2) | (icoord << 3), .mode = mode, .mask = mask,
+                      .tt = gather ? 0x40 | (tex->component << 4) : 0, .cc = extra_kind,
+                      .inv = shared};
+   t.src[0] = xd_ssa_part(cv, 32 * nc + (tex->is_array ? 16 : 0), cvoff);
+   t.src[1] = lodv >= 0 ? xd_ssa_part(lodv, mode == 4 ? 128 : 16, 0) : xd_imm(0, 16);
+   t.src[2] = extra >= 0 ? xd_ssa_part(extra, extra_kind == 0x80 ? 32 : 16, 0) : xd_imm(0, 16);
    unsigned d = push_def(c, &t, rbits * util_bitcount(mask));
    unsigned k = 0;
    for (unsigned i = 0; i < 4; ++i) {
@@ -1716,9 +1822,25 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          if (c.color[i] && c.color[i]->bits == 16)
             cbits = 16;
       unsigned step = cbits / 16;
-      unsigned col = new_ssa(&c, 4 * cbits);
-      s->ssa_fixed[col] = 0;
-      for (unsigned i = 0; i < 4; ++i) {
+      /* the colour already one whole vector (a texture result) in a program
+       * without control flow or discard (nothing else needs r0 meanwhile):
+       * pin that vector to r0 instead of copying it there */
+      bool whole = exec_list_length(&impl->body) == 1 && c.keep < 0;
+      for (unsigned i = 0; i < 4 && whole; ++i) {
+         struct val *v = c.color[i];
+         whole = v && v->kind == VAL_SSA && v->bits == cbits && v->offset == step * i &&
+                 v->index == c.color[0]->index && s->ssa_bits[v->index] == 4 * cbits &&
+                 s->ssa_fixed[v->index] < 0;
+      }
+      unsigned col;
+      if (whole) {
+         col = c.color[0]->index;
+         s->ssa_fixed[col] = 0;
+      } else {
+         col = new_ssa(&c, 4 * cbits);
+         s->ssa_fixed[col] = 0;
+      }
+      for (unsigned i = 0; i < 4 && !whole; ++i) {
          struct val *v = c.color[i];
          struct xd_ins t = {.nr_srcs = 1};
          if (!v || v->kind == VAL_CONST) {

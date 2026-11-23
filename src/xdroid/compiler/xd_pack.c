@@ -280,36 +280,43 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
 
       case XD_OP_TEX: {
          /* docs/G10-ISA.md "Textures": 21 (sample) / 61 (integer
-          * coordinates) | 80 (3D, layered); D << 2 | dimension; T | S << 4;
+          * coordinates) | 80 (3D, 2D array); D << 2 | dimension; T | S << 4;
           * coordinates' register << 1 | 32-bit result, 40 = last use of
-          * the coordinates; mask; LOD mode | 08 kill helpers | 40, 80 =
-          * long form: LOD register, 80, 00, LOD kind (20 none, 10 fp16, 30
-          * integer). The long form for 2D and explicit LODs, the short one
-          * otherwise, as Apple's code. */
-         xd_ref D = I->dst, C = I->src[0];
-         unsigned dim = I->format & 3, layer = (I->format >> 2) & 1, icoord = (I->format >> 3) & 1;
+          * the coordinates (not when they are shared: inv); gather (40 | component << 4) | mask; LOD mode |
+          * 08 kill helpers | 40, 80 = long form: LOD register (half), 80,
+          * extra operand (half | 1), kind (offset 40, compare 80 | LOD:
+          * none 20, fp16 or gradients 10, integer 30; 0 with compare). The
+          * long form for 2D, explicit LODs and extra operands, as Apple. */
+         xd_ref D = I->dst, C = I->src[0], L = I->src[1], X = I->src[2];
+         unsigned dim = I->format & 3, flag = (I->format >> 2) & 1, icoord = (I->format >> 3) & 1;
          check(D.kind == XD_REF_REG && D.index < 64);
          check(C.kind == XD_REF_REG && C.index < 64 && !(C.index & 1));
          check(I->slot < 16 && I->count < 16 && I->mask && I->mask < 16);
-         bool lod_reg = I->mode == 5 || I->mode == 6;
-         bool longf = (dim == 1 && !layer) || I->mode != 0;
-         uint64_t raw = (0x21 | (icoord ? 0x40 : 0) | (layer ? 0x80 : 0)) |
+         bool lod_reg = L.kind == XD_REF_REG, extra = X.kind == XD_REF_REG;
+         bool longf = (dim == 1 && !flag) || I->mode != 0 || extra;
+         uint64_t raw = (0x21 | (icoord ? 0x40 : 0) | (flag ? 0x80 : 0)) |
                         ((uint64_t)((D.index << 2) | dim) << 8) |
                         ((uint64_t)(I->slot | (I->count << 4)) << 16) |
-                        ((uint64_t)(0x40 | ((C.index / 2) << 1) | (D.bits >= 32 ? 1 : 0)) << 24) |
-                        ((uint64_t)I->mask << 32) |
+                        ((uint64_t)((I->inv ? 0 : 0x40) | ((C.index / 2) << 1) |
+                                    (D.bits >= 32 ? 1 : 0)) << 24) |
+                        ((uint64_t)(I->mask | I->tt) << 32) |
                         ((uint64_t)(I->mode | (I->last ? 0x08 : 0) | 0x40 | (longf ? 0x80 : 0))
                          << 40);
          if (longf) {
-            unsigned lod = 0;
-            if (lod_reg) {
-               check(I->src[1].kind == XD_REF_REG && I->src[1].bits == 16 &&
-                     I->src[1].index < 256);
-               lod = I->src[1].index;
-            }
+            unsigned lod = lod_reg ? L.index : 0, kind;
+            check(lod < 256);
+            if (I->cc & 0x80)
+               kind = 0;
+            else if (I->mode == 4 || (lod_reg && !icoord))
+               kind = 0x10;
+            else if (lod_reg)
+               kind = 0x30;
+            else
+               kind = 0x20;
+            check(!extra || (X.index < 255 && !(X.index & 1)));
             raw |= ((uint64_t)lod << 48) | (0x80ull << 56);
             put(out, raw, 8);
-            put(out, (uint64_t)(lod_reg ? (icoord ? 0x30 : 0x10) : 0x20) << 8, 2);
+            put(out, (extra ? (X.index | 1) : 0) | ((uint64_t)(kind | I->cc) << 8), 2);
          } else {
             put(out, raw, 6);
          }
