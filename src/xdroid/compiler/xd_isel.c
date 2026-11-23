@@ -33,6 +33,9 @@ enum val_kind {
                   * users */
    VAL_FRAGC,    /* a component (sr) of the fragment position, computed on
                   * first use in a region */
+   VAL_MUL64,    /* (ssa 32-bit, extended) * constant as 64 bits: folded into
+                  * the 64-bit add that uses it (an array address: Apple's
+                  * imad D64 = index * stride + base), an imad otherwise */
 };
 
 struct val {
@@ -312,6 +315,17 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
          }
       }
       return xd_ssa(v->moved, 32);
+   }
+   case VAL_MUL64: {
+      if (!cached(c, v)) {
+         struct xd_ins t = {.op = XD_OP_IMAD, .nr_srcs = 3};
+         t.src[0] = xd_ssa_part(v->index, 32, v->offset);
+         t.src[1] = v->value < 0x100 ? xd_imm((uint32_t)v->value, 32)
+                                     : xd_ssa(mov_imm(c, (uint32_t)v->value, 32), 32);
+         t.src[2] = xd_imm(0, 0);
+         set_cached(c, v, push_def(c, &t, 64));
+      }
+      return xd_ssa(v->moved, 64);
    }
    case VAL_CMP: {
       if (!cached(c, v)) {
@@ -686,6 +700,11 @@ select_alu(struct isel *c, nir_alu_instr *alu)
             dstv->shift = k;
             return;
          }
+         if (k < 31) { /* index << k = index * 2^k: the deferred imad */
+            *dstv = (struct val){.kind = VAL_MUL64, .bits = 64, .index = srcv->index,
+                                 .offset = srcv->offset, .value = 1u << k, .moved = -1};
+            return;
+         }
       }
       if (bits == 64 && nir_src_is_const(alu->src[1].src) &&
           (srcv->kind == VAL_SSA || srcv->kind == VAL_UNIFORM)) {
@@ -736,8 +755,18 @@ select_alu(struct isel *c, nir_alu_instr *alu)
       struct val *va = alu->op == nir_op_ineg ? &zero : srcv;
       struct val *vb = alu->op == nir_op_ineg ? srcv : get(c, &alu->src[1], user);
       bool sub = alu->op != nir_op_iadd;
-      if (!sub && (va->kind == VAL_EXTENDED || va->kind == VAL_CONST)) { /* commute */
-         struct val *tv = va; va = vb; vb = tv;
+      if (!sub && (va->kind == VAL_EXTENDED || va->kind == VAL_CONST || va->kind == VAL_MUL64)) {
+         struct val *tv = va; va = vb; vb = tv; /* commute */
+      }
+      if (!sub && bits == 64 && vb->kind == VAL_MUL64 && !cached(c, vb)) {
+         /* base + index * stride: one imad, as Apple's code */
+         struct xd_ins t = {.op = XD_OP_IMAD, .nr_srcs = 3};
+         t.src[0] = xd_ssa_part(vb->index, 32, vb->offset);
+         t.src[1] = vb->value < 0x100 ? xd_imm((uint32_t)vb->value, 32)
+                                      : xd_ssa(mov_imm(c, (uint32_t)vb->value, 32), 32);
+         t.src[2] = reg_of(c, va, user);
+         set_ssa(c, def, push_def(c, &t, 64));
+         return;
       }
       xd_ref A = va->kind == VAL_CONST && va->value == 0 ? xd_imm(0, reg_bits(bits))
                                                          : reg_of(c, va, user);
@@ -767,6 +796,22 @@ select_alu(struct isel *c, nir_alu_instr *alu)
    }
 
    case nir_op_imul:
+      if (bits == 64) {
+         /* an index (32 bits extended) times a stride: deferred */
+         struct val *a = srcv, *b = get(c, &alu->src[1], user);
+         if (a->kind == VAL_CONST) {
+            struct val *t = a;
+            a = b;
+            b = t;
+         }
+         if (a->kind == VAL_EXTENDED && a->shift == 0 && b->kind == VAL_CONST &&
+             b->value < (1ull << 31)) {
+            *dstv = (struct val){.kind = VAL_MUL64, .bits = 64, .index = a->index,
+                                 .offset = a->offset, .value = b->value, .moved = -1};
+            return;
+         }
+         break;
+      }
       if (bits == 32) {
          /* x * (2^k + 1) = x + (x << k), k <= 4: one add, as Apple's
           * compiler does for x * 3 */

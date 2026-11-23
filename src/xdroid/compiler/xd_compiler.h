@@ -88,6 +88,8 @@ enum xd_op {
    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
+   XD_OP_IMAD,     /* dst (32/64-bit) = src[0] (32-bit) * src[1] + src[2] (none: imm
+                    * 0 of 0 bits, or 32/64-bit) - the 8-byte multiply-add */
    XD_OP_TEX,      /* texture sample/read: dst = the masked components packed,
                     * src[0] coordinates (consecutive 32-bit), src[1] the LOD
                     * (16-bit) for modes 5/6; slot = texture, count = sampler,

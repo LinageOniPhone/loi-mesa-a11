@@ -399,6 +399,28 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          pack_iadd(out, I->src[1].neg, I->dst, I->src[0], I->src[1], I->shift, I->b_sext);
          break;
 
+      case XD_OP_IMAD: {
+         /* 8 bytes: A byte 2, B byte 3, sizes byte 4 (D bits 1:0: 1 32-bit,
+          * 2 64-bit; A 32-bit 2, B 32-bit 3; C bits 5:4: 0 none, 1 32-bit, 2
+          * 64-bit), long flag 47, C byte 6, extensions byte 7 (D, A, B, C).
+          * Apple: r4_r5 = r5 * #24 + r0_r1 = 8e 20 ca 18 26 80 c0 00 */
+         unsigned ahi, bhi, chi;
+         unsigned a = src_byte(I->src[0], &ahi), b = src_byte(I->src[1], &bhi);
+         unsigned cc = src_byte(I->src[2], &chi);
+         xd_ref C = I->src[2];
+         unsigned csz = C.kind == XD_REF_IMM ? 0 : C.bits >= 64 ? 2 : 1;
+         check(I->src[0].kind == XD_REF_REG && I->src[0].bits == 32);
+         uint64_t raw = header_ext(0x8e, I->dst, false) | ((uint64_t)a << 16) |
+                        ((uint64_t)b << 24);
+         raw |= (uint64_t)((I->dst.bits >= 64 ? 2 : 1) | 4 | (reg32(I->src[1]) ? 8 : 0) |
+                           (csz << 4))
+                << 32;
+         raw |= (1ull << 47) | ((uint64_t)cc << 48) |
+                ((uint64_t)(reg_ext(I->dst) | (ahi << 2) | (bhi << 4) | (chi << 6)) << 56);
+         put(out, raw, 8);
+         break;
+      }
+
       case XD_OP_IMUL: {
          /* 6 bytes, or with an operand above r31 the 8-byte multiply-add
           * with C = #0 and the extensions in byte 7 (D 1:0, A 3:2, B 5:4;

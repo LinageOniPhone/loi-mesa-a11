@@ -91,6 +91,7 @@ high_ok(const struct xd_ins *I)
    case XD_OP_BFEIL:
    case XD_OP_CONVERT:
    case XD_OP_IMUL:
+   case XD_OP_IMAD:
    case XD_OP_MOV:
    case XD_OP_LOAD:
    case XD_OP_STORE:
