@@ -14,6 +14,7 @@
  * compiler's uniform operands reach half 255) */
 #define XD_CB0_MAX     512
 #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
+#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 2 + 8 words in 0x80 bytes */
 
 struct xd_cb {
    uint8_t data[XD_CB0_MAX];

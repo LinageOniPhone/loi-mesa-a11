@@ -66,6 +66,8 @@ struct xd_gfx_shader {
    struct xd_bo *code;
    unsigned size, chunks;
    unsigned nvary; /* f32 varying components written (vertex) or read (fragment) */
+   unsigned nvarys;              /* varyings, in location order ... */
+   uint8_t vary_comps[XD_MAX_VARYINGS]; /* ... and their components */
    unsigned ntex;  /* textures sampled (fragment) */
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
    nir_shader *gl_nir;
@@ -89,31 +91,72 @@ struct xd_draw {
 
 #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
 
-/* iOS's varying blocks (G10's counterpart of the A10's DOUTI program) */
-static const uint8_t VARYING_VEC4[36] = {
-   0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00,
-   0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00,
-   0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00,
-};
-static const uint8_t VARYING_VEC2[36] = {
-   0x03, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x01, 0x01, 0x00,
-   0x03, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x01, 0x01, 0x00,
-   0x03, 0x03, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x01, 0x01, 0x00,
-};
+/*
+ * The varying table (USC memory; G10's counterpart of the A10's DOUTI
+ * program), as iOS's ProgramVaryingTable::updateVaryingTable
+ * (0x209ef3e3c) builds it: a header, then one word per iteration:
+ *
+ *   header   bits 0-6 and 8-14: 1 + the varyings' components (both start
+ *            at 1; the w entry adds to bits 8-14 only)
+ *   w        0x0c (slot 0: the position's w, for perspective division)
+ *   varying  components - 1 (bits 0-1) | shade model (bits 2-3: 3 =
+ *            smooth; a flat varying's provoking vertex 0-2 instead) |
+ *            perspective (bit 4) | coefficient register (bits 8-14: 1 +
+ *            the components before it) | slot (bits 16-22: likewise
+ *            when the fragment shader reads no z)
+ *
+ * Three copies, one per provoking vertex (fillVITBuffer); iOS's one-vec4
+ * block {0x0505, 0x0c, 0x1011f} x 3 and one-vec2 block {0x0303, 0x0c,
+ * 0x1011d} x 3 come out of it. The PDS-state chunk points at the first
+ * copy and gives the entries (words after the header). Returns the words
+ * per copy.
+ */
+static unsigned
+put_varying_table(uint8_t *out, const struct xd_gfx_shader *vs)
+{
+   uint32_t w[2 + XD_MAX_VARYINGS];
+   unsigned n = 0, off = 0;
+
+   w[n++] = (1 + vs->nvary) | (1 + vs->nvary) << 8;
+   w[n++] = 0x0c;
+   for (unsigned i = 0; i < vs->nvarys; ++i) {
+      w[n++] = (vs->vary_comps[i] - 1) | 0x0c | 0x10 | (1 + off) << 8 | (1 + off) << 16;
+      off += vs->vary_comps[i];
+   }
+   for (unsigned c = 0; c < 3; ++c)
+      memcpy(out + 4 * n * c, w, 4 * n);
+   return n;
+}
 static const uint8_t FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
 
 /* ---- shaders ---- */
 
-static unsigned
-count_varyings(nir_shader *nir, nir_variable_mode mode)
+/*
+ * The varyings in location order (the compiler packs them so on both
+ * sides): smooth float scalars and vectors, at most XD_MAX_VARYINGS.
+ * False (logged) for anything else.
+ */
+static bool
+collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *sh)
 {
-   unsigned n = 0;
-
-   nir_foreach_variable_with_modes(var, nir, mode) {
-      if (var->data.location >= VARYING_SLOT_VAR0)
-         n += glsl_get_components(var->type);
+   sh->nvary = sh->nvarys = 0;
+   for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; ++loc) {
+      nir_foreach_variable_with_modes(var, nir, mode) {
+         if (var->data.location != (int)loc)
+            continue;
+         if (!glsl_type_is_vector_or_scalar(var->type) || sh->nvarys == XD_MAX_VARYINGS ||
+             (var->data.interpolation != INTERP_MODE_NONE &&
+              var->data.interpolation != INTERP_MODE_SMOOTH) ||
+             var->data.sample || var->data.centroid) {
+            mesa_loge("xdroid: varying %s: only up to %u smooth scalars and vectors so far",
+                      var->name ? var->name : "?", XD_MAX_VARYINGS);
+            return false;
+         }
+         sh->vary_comps[sh->nvarys++] = glsl_get_components(var->type);
+         sh->nvary += glsl_get_components(var->type);
+      }
    }
-   return n;
+   return true;
 }
 
 static unsigned
@@ -202,8 +245,8 @@ static void *
 xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
 {
    struct xd_gfx_shader *sh;
+   struct xd_gfx_shader vary = {0};
    nir_shader *nir;
-   unsigned nvary;
 
    if (cso->type != PIPE_SHADER_IR_NIR)
       return NULL;
@@ -238,11 +281,9 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
             all4.format[a] = PIPE_FORMAT_R32G32B32A32_FLOAT;
          probe = nir_shader_clone(NULL, nir);
          xd_gl_prepare(probe, &all4);
-         sh->nvary = count_varyings(probe, nir_var_shader_out);
+         bool vary_ok = collect_varyings(probe, nir_var_shader_out, sh);
          ralloc_free(probe);
-         if (sh->nvary != 0 && sh->nvary != 2 && sh->nvary != 4) {
-            mesa_loge("xdroid: %u varying components: only 0, 2 or 4 (one varying) so far",
-                      sh->nvary);
+         if (!vary_ok) {
             ralloc_free(nir);
             FREE(sh);
             return NULL;
@@ -256,8 +297,11 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
       }
       xd_gl_prepare(nir, NULL);
    }
-   nvary = count_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
-                                                                     : nir_var_shader_in);
+   if (!collect_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
+                                                                    : nir_var_shader_in, &vary)) {
+      ralloc_free(nir);
+      return NULL;
+   }
    unsigned ntex = count_textures(nir);
    if (ntex > 1 || (ntex && nir->info.stage != MESA_SHADER_FRAGMENT)) {
       mesa_loge("xdroid: %u textures in a %s shader: one fragment texture so far", ntex,
@@ -265,14 +309,11 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
       ralloc_free(nir);
       return NULL;
    }
-   if (nvary != 0 && nvary != 2 && nvary != 4) {
-      mesa_loge("xdroid: %u varying components: only 0, 2 or 4 (one varying) so far", nvary);
-      ralloc_free(nir);
-      return NULL;
-   }
    sh = CALLOC_STRUCT(xd_gfx_shader);
    sh->stage = nir->info.stage;
-   sh->nvary = nvary;
+   sh->nvary = vary.nvary;
+   sh->nvarys = vary.nvarys;
+   memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
    sh->ntex = ntex;
    if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
       FREE(sh);
@@ -462,9 +503,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                 info->mode, info->instance_count, info->primitive_restart, info->index_size);
       return;
    }
-   if (ctx->vs->nvary != ctx->fs->nvary) {
-      mesa_loge("xdroid: vertex shader writes %u varying components, fragment shader reads %u",
-                ctx->vs->nvary, ctx->fs->nvary);
+   if (ctx->vs->nvarys != ctx->fs->nvarys ||
+       memcmp(ctx->vs->vary_comps, ctx->fs->vary_comps, ctx->vs->nvarys)) {
+      mesa_loge("xdroid: the vertex shader's %u varyings (%u components) differ from the "
+                "fragment shader's %u (%u)", ctx->vs->nvarys, ctx->vs->nvary, ctx->fs->nvarys,
+                ctx->fs->nvary);
       return;
    }
    if (ctx->fs->ntex && !ctx->fs_view) {
@@ -717,8 +760,9 @@ xd_draw_flush(struct xd_context *ctx)
             fprintf(stderr, " %02x", u[i]);
          fprintf(stderr, "\n");
       }
-      if (nv)
-         memcpy(u + 0x80, nv == 4 ? VARYING_VEC4 : VARYING_VEC2, 36);
+      /* the varying table; the PDS-state chunk's last word counts its
+       * entries (iOS's 2 with one varying; a fixed 2 fails with eight) */
+      unsigned vt_words = nv ? put_varying_table(u + 0x80, dr->vs) : 0;
 
       /* the PPP chunks */
       const uint32_t chunks[7][9] = {
@@ -726,7 +770,7 @@ xd_draw_flush(struct xd_context *ctx)
          /* resource counts: uniform registers / 32 (at least 1), textures / 8, samplers / 4 */
          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
                           (dr->tex ? 1 << 4 | 1 << 9 : 0),
-           fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
+           fs_prog | 1 << 2, nv ? varying : 0, nv ? vt_words - 1 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
          { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
