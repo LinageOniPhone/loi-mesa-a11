@@ -9,6 +9,10 @@
  * loop when it is live around the loop's back edge. Registers are 16-bit
  * halves; 32-bit and larger values start at an even half (Apple's code uses
  * odd register pairs too, r5_r6), and everything stays below XD_NUM_HALVES.
+ * Registers r32 and up (halves 64-255) are reachable only through operand
+ * extension bits, which some forms have and others do not: a value goes
+ * there only if every instruction that touches it can encode that, and only
+ * when the low registers do not suffice.
  */
 
 #include "xd_compiler.h"
@@ -71,9 +75,31 @@ halves(unsigned bits)
    return bits <= 16 ? 1 : bits / 16;
 }
 
+/* Instructions whose operands (all of them) can be r32 and up:
+ * docs/G10-ISA.md "Registers above r31" */
+static bool
+high_ok(const struct xd_ins *I)
+{
+   switch (I->op) {
+   case XD_OP_FADD:
+   case XD_OP_FMUL:
+   case XD_OP_FFMA:
+   case XD_OP_BITOP:
+   case XD_OP_MOV:
+   case XD_OP_LOAD:
+   case XD_OP_STORE:
+      return true;
+   case XD_OP_IADD:
+      return !I->b_sext;
+   default:
+      return false;
+   }
+}
+
 struct interval {
    int start, end;
    bool multi; /* written more than once */
+   bool low;   /* touched by an instruction without extension bits */
 };
 
 bool
@@ -100,11 +126,15 @@ xd_allocate(struct xd_shader *s)
          loop_start[nr_loops] = label_at[I->label];
          loop_end[nr_loops++] = idx;
       }
+      bool hi = high_ok(I);
       for (unsigned i = 0; i < I->nr_srcs; ++i)
-         if (I->src[i].kind == XD_REF_SSA)
+         if (I->src[i].kind == XD_REF_SSA) {
             iv[I->src[i].index].end = idx;
+            iv[I->src[i].index].low |= !hi;
+         }
       if (I->dst.kind == XD_REF_SSA) {
          struct interval *v = &iv[I->dst.index];
+         v->low |= !hi;
          if (v->start < 0)
             v->start = idx;
          else
@@ -165,40 +195,60 @@ xd_allocate(struct xd_shader *s)
       order[b] = v;
    }
 
+   /* Pass 0: everything in the low registers. Pass 1, if that runs out:
+    * values that may live high search r32 and up first. */
    unsigned max_half = s->reserved;
    int owner_end[XD_NUM_HALVES];
    bool owner_multi[XD_NUM_HALVES];
-   for (unsigned h = 0; h < XD_NUM_HALVES; ++h)
-      owner_end[h] = -2;
+   for (unsigned pass = 0; pass < 2 && ok; ++pass) {
+      bool done = true;
+      max_half = s->reserved;
+      for (unsigned h = 0; h < XD_NUM_HALVES; ++h)
+         owner_end[h] = -2;
 
-   for (unsigned k = 0; k < nr && ok; ++k) {
-      unsigned v = order[k], need = halves(s->ssa_bits[v]);
-      unsigned align = need >= 2 ? 2 : 1;
-      unsigned found = ~0u;
-      /* a half is free if its owner's interval ended before this one
-       * starts, or ends where it starts (read before the write, as the
-       * hardware does) unless either is a variable */
-      for (unsigned h = ALIGN_POT(s->reserved, align); h + need <= XD_NUM_HALVES; h += align) {
-         bool free_ = true;
-         for (unsigned j = 0; j < need && free_; ++j)
-            free_ = owner_end[h + j] < iv[v].start ||
-                    (owner_end[h + j] == iv[v].start && !owner_multi[h + j] && !iv[v].multi);
-         if (free_) {
-            found = h;
+      for (unsigned k = 0; k < nr; ++k) {
+         unsigned v = order[k], need = halves(s->ssa_bits[v]);
+         unsigned align = need >= 2 ? 2 : 1;
+         unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
+         unsigned first = ALIGN_POT(s->reserved, align);
+         unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
+         unsigned found = ~0u;
+         /* a half is free if its owner's interval ended before this one
+          * starts, or ends where it starts (read before the write, as the
+          * hardware does) unless either is a variable */
+         for (unsigned n = 0, h = start; n < 2 && found == ~0u; ++n, h = first) {
+            unsigned end = n == 0 ? limit : start;
+            for (; h + need <= end; h += align) {
+               bool free_ = true;
+               for (unsigned j = 0; j < need && free_; ++j)
+                  free_ = owner_end[h + j] < iv[v].start ||
+                          (owner_end[h + j] == iv[v].start && !owner_multi[h + j] &&
+                           !iv[v].multi);
+               if (free_) {
+                  found = h;
+                  break;
+               }
+            }
+            if (start == first)
+               break;
+         }
+         if (found == ~0u) {
+            done = false;
             break;
          }
+         s->ssa_reg[v] = found;
+         for (unsigned j = 0; j < need; ++j) {
+            owner_end[found + j] = iv[v].end;
+            owner_multi[found + j] = iv[v].multi;
+         }
+         max_half = MAX2(max_half, found + need);
       }
-      if (found == ~0u) {
+      if (done)
+         break;
+      if (pass == 1) {
          fprintf(stderr, "xd: out of registers (spilling not implemented)\n");
          ok = false;
-         break;
       }
-      s->ssa_reg[v] = found;
-      for (unsigned j = 0; j < need; ++j) {
-         owner_end[found + j] = iv[v].end;
-         owner_multi[found + j] = iv[v].multi;
-      }
-      max_half = MAX2(max_half, found + need);
    }
 
    /* rewrite SSA references to registers */

@@ -26,7 +26,10 @@ static bool ok;
    } while (0)
 
 /* One-byte source: register (halves) in 5:0 with the hint "register" (1) in
- * 7:6, or an 8-bit immediate's low 6 bits with hint 0 (*hi gets 7:6). */
+ * 7:6, or an 8-bit immediate's low 6 bits with hint 0. *hi gets the other
+ * two bits: an immediate's bits 7:6, or a register's half index bits 7:6
+ * (r32 and up). Instructions keep them apart from the operand byte, in the
+ * same place for both (docs/G10-ISA.md "Registers above r31"). */
 static unsigned
 src_byte(xd_ref r, unsigned *hi)
 {
@@ -37,17 +40,29 @@ src_byte(xd_ref r, unsigned *hi)
       return r.imm & 0x3f;
    }
    check(r.kind == XD_REF_REG && r.index < XD_NUM_HALVES);
+   *hi = (r.index >> 6) & 3;
    return (r.index & 0x3f) | (1 << 6);
 }
 
+/* A source whose operand has no extension field: below r32 and no
+ * immediate above 63 */
 static unsigned
-src_small(xd_ref r)
+src_low(xd_ref r)
 {
    unsigned hi;
    unsigned b = src_byte(r, &hi);
    check(hi == 0);
    return b;
 }
+
+/* A register-only extension (2 bits) of a destination or source */
+static unsigned
+reg_ext(xd_ref r)
+{
+   return r.kind == XD_REF_REG ? (r.index >> 6) & 3 : 0;
+}
+
+#define src_small src_low
 
 static bool
 reg32(xd_ref r)
@@ -88,10 +103,18 @@ isize(xd_ref r)
 /* ALU header: class/operation byte, bit 8 = 32-bit result (fp), the
  * destination in bits 15:10 */
 static uint64_t
-header(unsigned op, xd_ref d, bool size_bit)
+header_ext(unsigned op, xd_ref d, bool size_bit)
 {
    check(d.kind == XD_REF_REG && d.index < XD_NUM_HALVES);
    return op | ((size_bit && d.bits >= 32) ? 0x100 : 0) | ((d.index & 0x3f) << 10);
+}
+
+/* header for instructions without a destination extension: below r32 */
+static uint64_t
+header(unsigned op, xd_ref d, bool size_bit)
+{
+   check(d.kind != XD_REF_REG || d.index < 64);
+   return header_ext(op, d, size_bit);
 }
 
 static void
@@ -120,6 +143,36 @@ pack_mem(struct util_dynarray *out, struct xd_ins *I)
    put(out, raw, 8);
 }
 
+/* iadd/isub D = A + (B << shift): 6 bytes when every operand is below r32
+ * and an immediate B below 64; otherwise the long form (bit 47) with the
+ * extensions in byte 7: D 57:56, A 59:58, B 61:60 (B: also an immediate's
+ * bits 7:6). The short form has no such bits: bit 44 sign-extends a
+ * register B, and the GPU reads a short-form immediate 64 as 0. Apple: 0e
+ * 10 c4 3a 05 82 00 30 = + 250 << 2; iadd r4, r18, r27 with byte 7 = 01
+ * writes r36. */
+static void
+pack_iadd(struct util_dynarray *out, bool sub, xd_ref D, xd_ref A, xd_ref B, unsigned shift,
+          bool b_sext)
+{
+   unsigned ahi, bhi;
+   unsigned a = src_byte(A, &ahi);
+   unsigned b = src_byte(B, &bhi);
+   unsigned dhi = reg_ext(D);
+   check(shift <= 4);
+   uint64_t raw = header_ext(sub ? 0x4e : 0x0e, D, false) | ((uint64_t)a << 16) |
+                  ((uint64_t)b << 24);
+   raw |= (uint64_t)(isize(D) | (isize(A) << 2) | (isize(B) << 4)) << 32;
+   raw |= ((uint64_t)shift << 40) | ((uint64_t)(b_sext ? 1 : 0) << 44);
+   if (dhi | ahi | bhi) {
+      check(!b_sext); /* not seen in the long form */
+      raw |= (1ull << 47) | ((uint64_t)dhi << 56) | ((uint64_t)ahi << 58) |
+             ((uint64_t)bhi << 60);
+      put(out, raw, 8);
+   } else {
+      put(out, raw, 6);
+   }
+}
+
 /* Execution-mask instructions (6 bytes), docs/G10-ISA.md "Control flow":
  *  integer (if 1e, while 9e, pop de): A byte 2, B byte 3, byte 4 = sizes
  *  (A 32-bit 1, B 32-bit 2) | condition << 3 | n << 6;
@@ -141,6 +194,7 @@ pack_mask(struct util_dynarray *out, struct xd_ins *I)
       unsigned bhi;
       unsigned a = src_small(I->src[0]);
       unsigned b = src_byte(I->src[1], &bhi);
+      check(reg_ext(I->src[1]) == 0); /* not verified for masks */
       raw = ((((I->cc & 3) << 2) | 2) << 4) | fp_class(I, false) | (I->inv ? 0x400 : 0) |
             ((uint64_t)a << 16) | ((uint64_t)b << 24) |
             ((uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) | (I->mask_kind << 6))
@@ -190,10 +244,13 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
       case XD_OP_FADD:
       case XD_OP_FMUL:
       case XD_OP_FFMA: {
+         /* extensions (r32 and up; B: also an immediate's bits 7:6): 6 bytes
+          * D 41:40, A 43:42, B 45:44; fmadd D 57:56, A 59:58, B 61:60, C 63:62 */
          unsigned sel = I->op == XD_OP_FADD ? 0x8 : I->op == XD_OP_FMUL ? 0x4 : 0xc;
-         unsigned a = src_small(I->src[0]);
+         unsigned ahi, dhi = reg_ext(I->dst);
+         unsigned a = src_byte(I->src[0], &ahi);
          unsigned b = src_byte(I->src[1], &hi);
-         uint64_t raw = header((sel << 4) | fp_class(I, true), I->dst, true) |
+         uint64_t raw = header_ext((sel << 4) | fp_class(I, true), I->dst, true) |
                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
          raw |= (uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) |
                            (I->sat ? 0x40 : 0))
@@ -205,9 +262,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
             raw |= (uint64_t)src_byte(I->src[2], &chi) << 40;
             raw |= (uint64_t)fmods(I->src[2]) << 48;
             raw |= ((uint64_t)hi << 60) | ((uint64_t)chi << 62); /* C: 7:6 in 63:62 */
+            raw |= ((uint64_t)dhi << 56) | ((uint64_t)ahi << 58);
             put(out, raw, 8);
          } else {
-            raw |= (uint64_t)hi << 44;
+            raw |= ((uint64_t)dhi << 40) | ((uint64_t)ahi << 42) | ((uint64_t)hi << 44);
             put(out, raw, 6);
          }
          break;
@@ -223,30 +281,9 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          break;
       }
 
-      case XD_OP_IADD: {
-         xd_ref B = I->src[1];
-         bool sub = B.neg;
-         unsigned a = src_small(I->src[0]);
-         unsigned b = src_byte(B, &hi);
-         check(!(I->b_sext && hi));
-         check(I->shift <= 4);
-         uint64_t raw = header(sub ? 0x4e : 0x0e, I->dst, false) |
-                        ((uint64_t)a << 16) | ((uint64_t)b << 24);
-         raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2) | (isize(B) << 4))
-                << 32;
-         raw |= ((uint64_t)I->shift << 40) | ((uint64_t)(I->b_sext ? 1 : 0) << 44);
-         /* The short form has no immediate high bits (bit 44 sign-extends a
-          * register B; the GPU reads an immediate 64 as 0): an immediate
-          * above 63 takes the long form, bit 47, with its bits 7:6 in 61:60
-          * (Apple: 0e 10 c4 3a 05 82 00 30 = +1000 as 250 << 2). */
-         if (hi) {
-            raw |= (1ull << 47) | ((uint64_t)hi << 60);
-            put(out, raw, 8);
-         } else {
-            put(out, raw, 6);
-         }
+      case XD_OP_IADD:
+         pack_iadd(out, I->src[1].neg, I->dst, I->src[0], I->src[1], I->shift, I->b_sext);
          break;
-      }
 
       case XD_OP_IMUL: {
          check(I->dst.bits == 32);
@@ -259,14 +296,17 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
       }
 
       case XD_OP_BITOP: {
-         unsigned a = src_small(I->src[0]);
+         /* extensions (r32 and up; B: also an immediate's bits 7:6): D 41:40,
+          * A 43:42, B 45:44, as Apple's code above r31 */
+         unsigned ahi;
+         unsigned a = src_byte(I->src[0], &ahi);
          unsigned b = src_byte(I->src[1], &hi);
-         uint64_t raw = header(0x7e, I->dst, false) | ((uint64_t)a << 16) |
+         uint64_t raw = header_ext(0x7e, I->dst, false) | ((uint64_t)a << 16) |
                         ((uint64_t)b << 24);
          raw |= (uint64_t)((I->dst.bits >= 32 ? 1 : 0) | (reg32(I->src[0]) ? 2 : 0) |
                            (reg32(I->src[1]) ? 4 : 0) | ((I->tt & 0xf) << 4))
                 << 32;
-         raw |= (uint64_t)hi << 44;
+         raw |= ((uint64_t)reg_ext(I->dst) << 40) | ((uint64_t)ahi << 42) | ((uint64_t)hi << 44);
          put(out, raw, 6);
          break;
       }
@@ -284,6 +324,9 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          unsigned b = src_byte(I->src[1], &bhi);
          unsigned x = src_byte(I->src[2], &xhi);
          unsigned y = src_byte(I->src[3], &yhi);
+         /* registers above r31: not verified for compare-selects */
+         for (unsigned i = 1; i < 4; ++i)
+            check(reg_ext(I->src[i]) == 0);
          /* header bit 8: 32-bit result and X/Y; fp16 when all are 16-bit */
          check(I->dst.bits == 32 || (fp && I->dst.bits == 16));
          uint64_t raw = header(fp ? ((I->cc & 0xf) << 4) | fp_class(I, true) : 0x1e, I->dst,
@@ -341,20 +384,15 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
 
       /* the 4/6-byte x2 class: opcode bit 6 = 32-bit destination, the
        * destination in byte 1 */
-      case XD_OP_MOV: {
-         /* A register copy is iadd d, s, #0 (6 bytes, any size up to 64
-          * bits in one instruction, bit-exact). The x2 class's register-
-          * source form (42 dd 4s 00) is not a copy on the GPU (the phone,
-          * 2026-11-23): Apple's code only uses it with byte 3 bit 4, a
-          * register -> uniform store, and never copies registers. */
-         check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
+      case XD_OP_MOV:
+         /* A register copy is iadd d, s, #0 (any size up to 64 bits in one
+          * instruction, bit-exact). The x2 class's register-source form
+          * (42 dd 4s 00) is not a copy on the GPU (the phone, 2026-11-23):
+          * Apple's code only uses it with byte 3 bit 4, a register ->
+          * uniform store, and never copies registers. */
          check(I->src[0].kind == XD_REF_REG && !I->src[0].neg && !I->src[0].abs);
-         uint64_t raw = header(0x0e, I->dst, false) |
-                        ((uint64_t)src_small(I->src[0]) << 16) | (0ull << 24);
-         raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2)) << 32;
-         put(out, raw, 6);
+         pack_iadd(out, false, I->dst, I->src[0], xd_imm(0, I->dst.bits), 0, false);
          break;
-      }
 
       case XD_OP_MOV_IMM: {
          check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);

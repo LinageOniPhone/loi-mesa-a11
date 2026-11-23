@@ -20,7 +20,11 @@
 /* Registers are counted in 16-bit halves. A source field addresses halves
  * 0-63 (32 full registers) without the long forms' extension bits, which
  * this compiler does not use yet. */
-#define XD_NUM_HALVES 64
+/* 256 halves = 128 registers, the launch word's maximum (16 chunks of 16).
+ * Operands reach r32 and up through 2 extension bits per operand, which
+ * only some forms have (xd_ra.c: xd_high_ok). */
+#define XD_NUM_HALVES 256
+#define XD_LOW_HALVES 64
 
 enum xd_ref_kind {
    XD_REF_NONE = 0,
