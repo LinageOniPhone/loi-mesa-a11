@@ -391,6 +391,29 @@ DRM_DRIVER_DESCRIPTOR(tegra, NULL, 0)
 DRM_DRIVER_DESCRIPTOR_STUB(tegra)
 #endif
 
+#ifdef GALLIUM_XDROID
+/*
+ * x-droid's driver for the Apple A11: the kernel exposes it through
+ * powervr's UAPI (x-droid's Apple variant of drivers/gpu/drm/imagination),
+ * so the render node's driver name is "powervr"; xd_screen_create() checks
+ * for the A11's heaps and refuses any other powervr device.
+ */
+#include "xdroid/xd_public.h"
+
+static struct pipe_screen *
+pipe_powervr_create_screen(int fd, const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen;
+
+   screen = xd_screen_create(fd);
+   return screen ? debug_screen_wrap(screen) : NULL;
+}
+DRM_DRIVER_DESCRIPTOR(powervr, NULL, 0)
+
+#else
+DRM_DRIVER_DESCRIPTOR_STUB(powervr)
+#endif
+
 #ifdef GALLIUM_LIMA
 #include "lima/drm/lima_drm_public.h"
 

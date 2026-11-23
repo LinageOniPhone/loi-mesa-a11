@@ -12,6 +12,8 @@
 #include "compiler/glsl_types.h"
 
 const nir_shader_compiler_options xd_nir_options = {
+   /* st/mesa hands lowered IO; x-droid's gallium driver unlowers it (xd_gl.c) */
+   .io_options = nir_io_has_intrinsics,
    .fuse_ffma32 = true,
    .lower_fdiv = true,
    .lower_ffract = true,

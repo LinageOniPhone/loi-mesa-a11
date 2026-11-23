@@ -145,7 +145,7 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return false;
    if (target == PIPE_BUFFER)
       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
-                        PIPE_BIND_VERTEX_BUFFER));
+                        PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER));
    if (target != PIPE_TEXTURE_2D)
       return false;
    if (bind & PIPE_BIND_SAMPLER_VIEW)
@@ -184,6 +184,33 @@ xd_init_caps(struct xd_screen *screen)
       (struct pipe_shader_caps *)&screen->base.shader_caps[MESA_SHADER_COMPUTE];
 
    caps->compute = true;
+   caps->graphics = true;
+   /* only triangle lists are native so far: Mesa converts other modes into them */
+   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+   caps->supported_prim_modes_with_restart = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+   caps->max_vertex_buffers = 16;
+   caps->max_vertex_element_src_offset = 2047;
+   caps->packed_uniforms = true; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
+   /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
+   caps->npot_textures = true;
+   caps->blend_equation_separate = true;
+   caps->glsl_feature_level = 120;
+   caps->glsl_feature_level_compatibility = 120;
+   caps->essl_feature_level = 100;
+   caps->max_texture_2d_size = 4096;
+   caps->max_texture_cube_levels = 1;
+   caps->max_render_targets = 1;
+   caps->max_viewports = 1;
+   caps->max_vertex_attrib_stride = 2048;
+   caps->max_varyings = 8;
+   caps->accelerated = 1;
+   caps->uma = true;
+   caps->max_line_width = 1;
+   caps->max_line_width_aa = 1;
+   caps->max_point_size = 1;
+   caps->max_point_size_aa = 1;
+   caps->max_texture_anisotropy = 1;
+   caps->max_texture_lod_bias = 0;
    caps->max_constant_buffer_size = 128;   /* the uniform block one load brings in */
    caps->constant_buffer_offset_alignment = 4;
    caps->min_map_buffer_alignment = 64;
@@ -211,6 +238,26 @@ xd_init_caps(struct xd_screen *screen)
    sc->integers = true;
    sc->fp16 = true;
    sc->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+
+   /* vertex and fragment shaders for OpenGL ES 2.0 */
+   for (unsigned st = 0; st < 2; ++st) {
+      struct pipe_shader_caps *g = (struct pipe_shader_caps *)
+         &screen->base.shader_caps[st ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX];
+
+      g->max_instructions = g->max_alu_instructions = 16384;
+      g->max_tex_instructions = g->max_tex_indirections = st ? 16384 : 0;
+      g->max_control_flow_depth = 32;
+      g->max_inputs = st ? 8 : 16;
+      g->max_outputs = st ? 1 : 9;
+      g->max_const_buffer0_size = 4096;
+      g->max_const_buffers = 1;
+      g->max_temps = 128;
+      g->cont_supported = true;
+      g->integers = true;
+      g->fp16 = true;
+      g->max_texture_samplers = g->max_sampler_views = st ? 1 : 0;
+      g->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   }
 }
 
 struct pipe_screen *

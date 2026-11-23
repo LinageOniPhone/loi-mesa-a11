@@ -35,6 +35,12 @@ struct xd_context {
    unsigned cull;                   /* PPP_CTRL cull mode */
    struct pipe_sampler_view *fs_view; /* fragment texture 0 */
    uint64_t fs_sampler;             /* fragment sampler 0's words */
+
+   /* GL state (xd_state.c): kept for the draw path, much of it not used yet */
+   struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
+   unsigned num_vb;
+   struct xd_vertex_elements *ve;
+   struct pipe_viewport_state viewport;
    struct pipe_resource *target;    /* colour buffer 0 */
    bool clear;
    uint32_t clear_rgba[4];
@@ -53,6 +59,13 @@ xd_dev(struct pipe_context *pctx)
    return &xd_screen(pctx->screen)->dev;
 }
 
+struct xd_vertex_elements {
+   unsigned count;
+   struct pipe_vertex_element e[PIPE_MAX_ATTRIBS];
+};
+
+void xd_state_init(struct xd_context *ctx);
+void xd_state_fini(struct xd_context *ctx);
 void xd_draw_init(struct xd_context *ctx);
 void xd_draw_fini(struct xd_context *ctx);
 /* submit the recorded pass (draws and clear) as one render job */

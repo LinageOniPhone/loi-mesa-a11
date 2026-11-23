@@ -32,6 +32,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_transfer.h"
+#include "util/u_upload_mgr.h"
 #include "xd_compiler.h"
 #include "xd_screen.h"
 
@@ -410,6 +411,9 @@ xd_context_destroy(struct pipe_context *pctx)
    struct xd_device *dev = xd_dev(pctx);
 
    xd_draw_fini(ctx);
+   xd_state_fini(ctx);
+   if (pctx->stream_uploader)
+      u_upload_destroy(pctx->stream_uploader);
    for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
       pipe_resource_reference(&ctx->globals[i], NULL);
    xd_bo_destroy(dev, ctx->usc);
@@ -435,6 +439,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->texture_map = xd_texture_map;
    p->texture_unmap = xd_texture_unmap;
    p->texture_subdata = u_default_texture_subdata;
+   p->resource_release = u_default_resource_release;
    p->buffer_subdata = u_default_buffer_subdata;
    p->transfer_flush_region = u_default_transfer_flush_region;
    p->memory_barrier = xd_memory_barrier;
@@ -446,5 +451,9 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->set_global_binding = xd_set_global_binding;
    p->launch_grid = xd_launch_grid;
    xd_draw_init(ctx);
+   xd_state_init(ctx);
+   /* frontends and u_vbuf upload vertices and constants through these */
+   p->stream_uploader = u_upload_create_default(p);
+   p->const_uploader = p->stream_uploader;
    return p;
 }
