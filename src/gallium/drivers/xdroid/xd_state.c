@@ -77,8 +77,10 @@ static void
 xd_set_viewport_states(struct pipe_context *pctx, unsigned start, unsigned num,
                        const struct pipe_viewport_state *vp)
 {
-   if (start == 0 && num)
+   if (start == 0 && num) {
       xd_context(pctx)->viewport = vp[0];
+      xd_context(pctx)->has_viewport = true;
+   }
 }
 
 static void

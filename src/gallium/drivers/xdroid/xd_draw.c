@@ -81,6 +81,8 @@ struct xd_draw {
    unsigned count, cull;
    struct pipe_resource *tex; /* referenced until the pass is submitted */
    uint64_t sampler;
+   bool has_viewport;
+   float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
 };
 
 #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
@@ -515,6 +517,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .vcb = vcb, .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
          .count = draws[i].count, .cull = ctx->cull,
          .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
+         .has_viewport = ctx->has_viewport,
+         .vp = { ctx->viewport.translate[0], ctx->viewport.scale[0],
+                 ctx->viewport.translate[1], ctx->viewport.scale[1] },
       };
 
       if (draws[i].start || draws[i].count < 3)
@@ -650,8 +655,11 @@ xd_draw_flush(struct xd_context *ctx)
            fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
          { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
-         { 0x00000c00, 0x80000000 | (tx - 1), ty - 1, fui(W / 2.0f), fui(W / 2.0f),
-           fui(H / 2.0f), fui(-(H / 2.0f)), 0, fui(1.0f) },
+         /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
+         { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
+           fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
+           fui(dr->has_viewport ? dr->vp[2] : H / 2.0f),
+           fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), 0, fui(1.0f) },
          { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
          { 0x00000020, 0 },
       };

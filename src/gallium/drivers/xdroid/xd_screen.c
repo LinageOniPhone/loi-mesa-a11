@@ -11,6 +11,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
+#include "drm-uapi/drm.h"
 #include "frontend/winsys_handle.h"
 #include "xd_compiler.h"
 #include "xd_public.h"
@@ -190,7 +191,9 @@ xd_init_caps(struct xd_screen *screen)
    caps->supported_prim_modes_with_restart = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
    caps->max_vertex_buffers = 16;
    caps->max_vertex_element_src_offset = 2047;
-   caps->packed_uniforms = true; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
+   caps->packed_uniforms = true;
+   /* EGL_EXT_image_dma_buf_import: render into other drivers' buffers (resource_from_handle) */
+   caps->dmabuf = DRM_PRIME_CAP_IMPORT; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
    /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
    caps->npot_textures = true;
    caps->blend_equation_separate = true;

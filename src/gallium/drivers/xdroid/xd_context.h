@@ -41,6 +41,7 @@ struct xd_context {
    unsigned num_vb;
    struct xd_vertex_elements *ve;
    struct pipe_viewport_state viewport;
+   bool has_viewport;               /* set by the frontend (GL); else the whole target */
    struct pipe_resource *target;    /* colour buffer 0 */
    bool clear;
    uint32_t clear_rgba[4];
