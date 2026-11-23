@@ -219,9 +219,17 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
          raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2) | (isize(B) << 4))
                 << 32;
-         raw |= ((uint64_t)I->shift << 40) |
-                ((uint64_t)(I->b_sext ? 1 : hi) << 44);
-         put(out, raw, 6);
+         raw |= ((uint64_t)I->shift << 40) | ((uint64_t)(I->b_sext ? 1 : 0) << 44);
+         /* The short form has no immediate high bits (bit 44 sign-extends a
+          * register B; the GPU reads an immediate 64 as 0): an immediate
+          * above 63 takes the long form, bit 47, with its bits 7:6 in 61:60
+          * (Apple: 0e 10 c4 3a 05 82 00 30 = +1000 as 250 << 2). */
+         if (hi) {
+            raw |= (1ull << 47) | ((uint64_t)hi << 60);
+            put(out, raw, 8);
+         } else {
+            put(out, raw, 6);
+         }
          break;
       }
 

@@ -1235,11 +1235,14 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    c.parent = calloc(1, sizeof(uint32_t));
 
    if (exec_list_length(&impl->body) != 1) {
-      /* control flow: r0l is the execution-mask counter, 0 = on */
+      /* control flow: r0 is the execution-mask counter, 0 = on. Zeroed as
+       * 32 bits, as Apple's compiler does: the hardware reads all of r0,
+       * and with only r0l zeroed the junk in r0h leaves every thread off
+       * after the first mask instruction (the job never ends). */
       s->reserved = 2;
       struct xd_ins t = {.op = XD_OP_MOV_IMM, .nr_srcs = 1};
-      t.dst = (xd_ref){.kind = XD_REF_REG, .bits = 16, .index = 0};
-      t.src[0] = xd_imm(0, 16);
+      t.dst = (xd_ref){.kind = XD_REF_REG, .bits = 32, .index = 0};
+      t.src[0] = xd_imm(0, 32);
       push(&c, &t);
    }
 
