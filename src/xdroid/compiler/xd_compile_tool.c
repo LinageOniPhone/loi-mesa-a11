@@ -25,10 +25,25 @@ int
 main(int argc, char **argv)
 {
    if (argc < 4) {
-      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v]\n", argv[0]);
+      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v] [--stage vert|frag]\n",
+              argv[0]);
       return 1;
    }
-   bool verbose = argc > 4 && !strcmp(argv[4], "-v");
+   bool verbose = false;
+   mesa_shader_stage stage = MESA_SHADER_KERNEL;
+   for (int i = 4; i < argc; ++i) {
+      if (!strcmp(argv[i], "-v"))
+         verbose = true;
+      else if (!strcmp(argv[i], "--stage") && i + 1 < argc) {
+         const char *st = argv[++i];
+         stage = !strcmp(st, "vert") ? MESA_SHADER_VERTEX
+                 : !strcmp(st, "frag") ? MESA_SHADER_FRAGMENT : MESA_SHADER_NONE;
+         if (stage == MESA_SHADER_NONE) {
+            fprintf(stderr, "unknown stage %s\n", st);
+            return 1;
+         }
+      }
+   }
 
    int fd = open(argv[1], O_RDONLY);
    if (fd < 0) {
@@ -42,16 +57,22 @@ main(int argc, char **argv)
 
    glsl_type_singleton_init_or_ref();
 
+   /* OpenCL kernels, or Vulkan-style vertex/fragment shaders (GLSL through
+    * glslang): push constants (buffer addresses) and buffer references */
    struct spirv_to_nir_options opts = {
-      .environment = NIR_SPIRV_OPENCL,
-      .shared_addr_format = nir_address_format_32bit_offset_as_64bit,
+      .environment = stage == MESA_SHADER_KERNEL ? NIR_SPIRV_OPENCL : NIR_SPIRV_VULKAN,
+      .shared_addr_format = stage == MESA_SHADER_KERNEL ? nir_address_format_32bit_offset_as_64bit
+                                                       : nir_address_format_32bit_offset,
       .global_addr_format = nir_address_format_64bit_global,
-      .temp_addr_format = nir_address_format_32bit_offset_as_64bit,
+      .temp_addr_format = stage == MESA_SHADER_KERNEL ? nir_address_format_32bit_offset_as_64bit
+                                                     : nir_address_format_32bit_offset,
       .constant_addr_format = nir_address_format_64bit_global,
+      .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .push_const_addr_format = nir_address_format_32bit_offset,
    };
 
-   nir_shader *nir = spirv_to_nir(spirv, st.st_size / 4, NULL, 0, MESA_SHADER_KERNEL,
-                                  argv[2], &opts, &xd_nir_options);
+   nir_shader *nir = spirv_to_nir(spirv, st.st_size / 4, NULL, 0, stage, argv[2], &opts,
+                                  &xd_nir_options);
    if (!nir) {
       fprintf(stderr, "spirv_to_nir failed\n");
       return 1;

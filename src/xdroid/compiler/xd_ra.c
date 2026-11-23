@@ -102,6 +102,27 @@ struct interval {
    bool low;   /* touched by an instruction without extension bits */
 };
 
+/* Does putting v at halves h..h+need-1 collide with a pinned value whose
+ * interval overlaps v's (touching ends allowed, as for other values)? */
+static bool
+pinned_conflict(struct xd_shader *s, const struct interval *iv, unsigned v, unsigned h,
+                unsigned need)
+{
+   for (unsigned w = 0; w < s->nr_ssa; ++w) {
+      if (w == v || s->ssa_fixed[w] < 0 || iv[w].start < 0)
+         continue;
+      unsigned f = s->ssa_fixed[w], fn = halves(s->ssa_bits[w]);
+      if (f + fn <= h || h + need <= f)
+         continue;
+      bool simple = !iv[w].multi && !iv[v].multi;
+      bool apart = iv[w].end < iv[v].start || iv[v].end < iv[w].start ||
+                   (simple && (iv[w].end == iv[v].start || iv[v].end == iv[w].start));
+      if (!apart)
+         return true;
+   }
+   return false;
+}
+
 bool
 xd_allocate(struct xd_shader *s)
 {
@@ -209,6 +230,17 @@ xd_allocate(struct xd_shader *s)
       for (unsigned k = 0; k < nr; ++k) {
          unsigned v = order[k], need = halves(s->ssa_bits[v]);
          unsigned align = need >= 2 ? 2 : 1;
+         if (s->ssa_fixed[v] >= 0) {
+            /* pinned (vertex_id in r5, the fragment colour in r0-r3) */
+            unsigned f = s->ssa_fixed[v];
+            s->ssa_reg[v] = f;
+            for (unsigned j = 0; j < need; ++j) {
+               owner_end[f + j] = MAX2(owner_end[f + j], iv[v].end);
+               owner_multi[f + j] = iv[v].multi;
+            }
+            max_half = MAX2(max_half, f + need);
+            continue;
+         }
          unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
          unsigned first = ALIGN_POT(s->reserved, align);
          unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
@@ -219,7 +251,7 @@ xd_allocate(struct xd_shader *s)
          for (unsigned n = 0, h = start; n < 2 && found == ~0u; ++n, h = first) {
             unsigned end = n == 0 ? limit : start;
             for (; h + need <= end; h += align) {
-               bool free_ = true;
+               bool free_ = !pinned_conflict(s, iv, v, h, need);
                for (unsigned j = 0; j < need && free_; ++j)
                   free_ = owner_end[h + j] < iv[v].start ||
                           (owner_end[h + j] == iv[v].start && !owner_multi[h + j] &&

@@ -15,6 +15,8 @@ static const char *const names[] = {
    [XD_OP_BFEIL] = "bfeil",   [XD_OP_ASR] = "asr",         [XD_OP_CONVERT] = "convert",
    [XD_OP_MOV] = "mov",       [XD_OP_MASK] = "mask",       [XD_OP_JMP_ANY] = "jmp_any",
    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
+   [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_LD_VAR] = "ld_var",
+   [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile",
    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
 };

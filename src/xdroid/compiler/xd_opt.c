@@ -43,6 +43,25 @@ writes(const struct xd_ins *I, unsigned v)
    return I->dst.kind == XD_REF_SSA && I->dst.index == v;
 }
 
+/* does a reference touch halves [off, off + n) of value v? */
+static bool
+touches(const xd_ref *r, unsigned v, unsigned off, unsigned n)
+{
+   if (r->kind != XD_REF_SSA || r->index != v)
+      return false;
+   unsigned rn = r->bits <= 16 ? 1 : r->bits / 16;
+   return r->offset < off + n && off < r->offset + rn;
+}
+
+static bool
+reads_part(const struct xd_ins *I, unsigned v, unsigned off, unsigned n)
+{
+   for (unsigned i = 0; i < I->nr_srcs; ++i)
+      if (touches(&I->src[i], v, off, n))
+         return true;
+   return false;
+}
+
 /* a plain copy of a whole value into another of the same size */
 static bool
 whole_copy(const struct xd_ins *I)
@@ -51,6 +70,16 @@ whole_copy(const struct xd_ins *I)
           I->src[0].kind == XD_REF_SSA && I->dst.offset == 0 && I->src[0].offset == 0 &&
           !I->src[0].neg && !I->src[0].abs && I->dst.bits == I->src[0].bits &&
           I->dst.index != I->src[0].index;
+}
+
+/* a copy of a whole value into a value or one part of a vector */
+static bool
+part_copy(const struct xd_ins *I, const struct xd_shader *s)
+{
+   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
+          I->src[0].kind == XD_REF_SSA && I->src[0].offset == 0 && !I->src[0].neg &&
+          !I->src[0].abs && I->dst.bits == I->src[0].bits &&
+          s->ssa_bits[I->src[0].index] == I->src[0].bits && I->dst.index != I->src[0].index;
 }
 
 static void
@@ -108,12 +137,14 @@ xd_coalesce(struct xd_shader *s)
       uses[x]--; /* the move's own read */
    }
 
-   /* write copies: x = mov v, v's instruction writes x */
+   /* write copies: x = mov v (or one component of a vector x: the fragment
+    * colour), v's instruction writes x */
    for (unsigned k = 0; k < n; ++k) {
       struct xd_ins *I = &ins[k];
-      if (dead[k] || !whole_copy(I))
+      if (dead[k] || !part_copy(I, s))
          continue;
       unsigned x = I->dst.index, v = I->src[0].index;
+      unsigned xo = I->dst.offset, xn = I->dst.bits <= 16 ? 1 : I->dst.bits / 16;
       if (defs[v] != 1 || uses[v] != 1)
          continue;
       int d = -1;
@@ -125,13 +156,15 @@ xd_coalesce(struct xd_shader *s)
             d = j;
             break;
          }
-         ok = !is_cf(&ins[j]) && !reads(&ins[j], x) && !writes(&ins[j], x);
+         ok = !is_cf(&ins[j]) && !reads_part(&ins[j], x, xo, xn) &&
+              !touches(&ins[j].dst, x, xo, xn);
       }
       /* the defining instruction must write all of v (not one component of
        * a vector); it may read x itself */
       if (!ok || d < 0 || ins[d].dst.offset != 0 || ins[d].dst.bits != I->dst.bits)
          continue;
       ins[d].dst.index = x;
+      ins[d].dst.offset = xo;
       defs[x]++;
       defs[v] = 0;
       uses[v] = 0;

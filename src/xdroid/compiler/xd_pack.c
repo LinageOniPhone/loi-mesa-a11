@@ -221,6 +221,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
    struct util_dynarray jumps; /* (byte offset, label) */
    util_dynarray_init(&jumps, NULL);
 
+   bool first_var = true;
    xd_foreach_ins(s, I) {
       unsigned hi;
       switch (I->op) {
@@ -230,6 +231,47 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
 
       case XD_OP_LABEL:
          label_off[I->label] = out->size;
+         break;
+
+      case XD_OP_PRELOAD:
+         break;
+
+      case XD_OP_ST_VAR: {
+         /* 01 RR SS 80: the register (32-bit), slot | 0x40, bit 7 of byte 0
+          * on the last output (Apple: 81 09 45 80) */
+         xd_ref r = I->src[0];
+         check(r.kind == XD_REF_REG && r.index < 64 && r.bits == 32 && I->slot < 64);
+         put(out, (I->last ? 0x81 : 0x01) | 0x100 | ((uint64_t)(r.index & 0x3f) << 10) |
+                     ((uint64_t)(0x40 | I->slot) << 16) | (0x80ull << 24), 4);
+         break;
+      }
+
+      case XD_OP_LD_VAR: {
+         /* 51 DD SS FF: destination (bit 9 = 32-bit components), byte 2 =
+          * count << 6 (4 = 0) | slot; the first one in the program in the
+          * 8-byte form, as Apple's (51 02 01 80 00 00 10 00) */
+         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
+               I->count >= 1 && I->count <= 4);
+         uint64_t raw = 0x51 | 0x200 | ((uint64_t)(I->dst.index & 0x3f) << 10) |
+                        ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
+         if (first_var) {
+            raw |= (0x80ull << 24) | (0x10ull << 48);
+            put(out, raw, 8);
+            first_var = false;
+         } else {
+            put(out, raw, 4);
+         }
+         break;
+      }
+
+      case XD_OP_WAIT_PIX:
+         put(out, I->label, 4);
+         break;
+
+      case XD_OP_ST_TILE:
+         /* the fp32 colour in r0-r3 to a BGRA8Unorm tile, Apple's bytes */
+         check(I->src[0].kind == XD_REF_REG && I->src[0].index == 0);
+         put(out, 0xfff2000000000209ull, 8);
          break;
 
       case XD_OP_JMP_ANY:

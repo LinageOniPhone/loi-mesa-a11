@@ -67,13 +67,19 @@ enum xd_op {
    XD_OP_WAIT,
    XD_OP_STOP,
 
-   /* control flow: the execution-mask stack in r0l (one counter per
+   /* control flow: the execution-mask stack in r0 (one counter per
     * thread, active = 0), as on the M1 (applegpu) */
    XD_OP_MASK,     /* if/else/while: compare A, B (fp or int, cc, inv), push n;
                     * pop: n */
    XD_OP_JMP_ANY,  /* to label if any thread is active */
    XD_OP_JMP_NONE, /* to label if no thread is active */
    XD_OP_LABEL,    /* a jump target (no code) */
+   /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
+   XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
+   XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
+   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32-bit each) */
+   XD_OP_WAIT_PIX, /* raw 4 bytes in label */
+   XD_OP_ST_TILE,  /* the colour in r0-r3 (fp32) to the tile */
 };
 
 enum xd_mask_kind {
@@ -111,12 +117,17 @@ struct xd_ins {
    /* memory: base = src[mem_base], offset = src[mem_base + 1] (scaled by
     * the format's size << shift), data = dst (load) or src[0] (store) */
    uint8_t format, mask;
+
+   /* graphics I/O: varying slot, components, the last vertex output */
+   uint8_t slot, count;
+   bool last;
 };
 
 struct xd_shader {
    struct util_dynarray ins; /* struct xd_ins */
    unsigned nr_ssa;
    uint8_t *ssa_bits;  /* size of each SSA value */
+   int16_t *ssa_fixed; /* its register (first half) if fixed, else -1 */
    uint32_t *ssa_reg;  /* after allocation: its first half */
    unsigned max_half;  /* registers used, in halves */
    unsigned reserved;  /* halves 0..reserved-1 not allocated (r0: the
@@ -145,6 +156,8 @@ bool xd_select(nir_shader *nir, struct xd_shader *s);
 /* xd_ra.c */
 bool xd_allocate(struct xd_shader *s);
 void xd_insert_waits(struct xd_shader *s);
+
+int xd_io_type_size(const struct glsl_type *type, bool bindless);
 
 /* xd_opt.c */
 void xd_coalesce(struct xd_shader *s);

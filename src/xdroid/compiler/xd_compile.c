@@ -50,6 +50,13 @@ optimize(nir_shader *nir)
    } while (progress);
 }
 
+/* I/O sizes in vec4 slots (locations) for nir_lower_io */
+int
+xd_io_type_size(const struct glsl_type *type, bool bindless)
+{
+   return glsl_count_attribute_slots(type, false);
+}
+
 /* OpenCL's global offset: not supported by this driver, always 0 */
 static bool
 lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -79,14 +86,36 @@ xd_preprocess_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_global_id,
             nir_metadata_control_flow, NULL);
 
+   bool kernel = nir->info.stage == MESA_SHADER_KERNEL;
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
-            nir_var_uniform | nir_var_function_temp | nir_var_shader_temp |
+            (kernel ? nir_var_uniform : 0) | nir_var_function_temp | nir_var_shader_temp |
                nir_var_mem_shared | nir_var_mem_global,
             glsl_get_cl_type_size_align);
-   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
-            nir_address_format_32bit_offset_as_64bit);
+   if (kernel)
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
+               nir_address_format_32bit_offset_as_64bit);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+
+   if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* push constants: load_push_constant (byte offsets, uniforms); outputs
+       * written once at the end (vertex outputs, the fragment colour);
+       * inputs and outputs as scalar load_input/store_output by location */
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir),
+               true, false);
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_split_var_copies);
+      NIR_PASS(_, nir, nir_lower_var_copies);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
+      nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
+      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+               xd_io_type_size, (nir_lower_io_options)0);
+      NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_shader_out, NULL,
+               NULL);
+   }
 
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
