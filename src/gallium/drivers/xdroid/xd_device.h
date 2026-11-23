@@ -80,6 +80,9 @@ struct xd_apple_render {
 /* the depth buffer holds 16-bit unorm depth, no stencil plane (x-droid
  * kernel patch 0038): the same tiles at 2 KiB, XD_DEPTH16_SIZE */
 #define XD_RENDER_DEPTH_16 (1u << 5)
+/* the target is a twiddled texture level, stride_px 0 (x-droid kernel
+ * patch 0039); format 2: RGBA8 */
+#define XD_RENDER_TWIDDLED (1u << 6)
 /* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
  * render job stores them, measured), up to the last tile's index */
 static inline uint64_t

@@ -620,15 +620,22 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    struct xd_context *ctx = xd_context(pctx);
    struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
 
-   /* twiddled textures: the render job stores linear images only so far */
-   if (t && xd_resource(t)->twiddled) {
-      mesa_loge("xdroid: rendering into a sampled (twiddled) texture is not supported yet: "
-                "its draws are dropped");
+   unsigned level = fb->nr_cbufs ? fb->cbufs[0].level : 0;
+   unsigned layer = fb->nr_cbufs ? fb->cbufs[0].first_layer : 0;
+
+   /* a twiddled texture: a level (and cube face) the render job stores into
+    * twiddled (kernel patch 0039), in its 8-bit RGBA formats */
+   if (t && xd_resource(t)->twiddled && !xd_format_rt_twiddled(t->format)) {
+      mesa_loge("xdroid: rendering into a %s texture is not supported yet: its draws are dropped",
+                util_format_name(t->format));
       t = NULL;
    }
-   if (t != ctx->target || fb->zsbuf.texture != ctx->zs)
+   if (t != ctx->target || fb->zsbuf.texture != ctx->zs || level != ctx->target_level ||
+       layer != ctx->target_layer)
       xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, t);
+   ctx->target_level = level;
+   ctx->target_layer = layer;
    pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
    ctx->has_zs = fb->zsbuf.texture != NULL;
 }
@@ -946,8 +953,8 @@ xd_draw_flush(struct xd_context *ctx)
    if (!ctx->target)
       goto out;
    rt = xd_resource(ctx->target);
-   W = ctx->target->width0;
-   H = ctx->target->height0;
+   W = u_minify(ctx->target->width0, ctx->target_level);
+   H = u_minify(ctx->target->height0, ctx->target_level);
    if (W > XD_RENDER_MAX_W || H > XD_RENDER_MAX_H) {
       mesa_loge("xdroid: render target %ux%u larger than the kernel's %ux%u", W, H,
                 XD_RENDER_MAX_W, XD_RENDER_MAX_H);
@@ -1114,6 +1121,17 @@ xd_draw_flush(struct xd_context *ctx)
          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
       else
          r.flags = XD_RENDER_LOAD;
+      /* a twiddled texture: its level (and cube face), RGBA8 or BGRA8 */
+      if (rt->twiddled) {
+         r.target_va = rt->bo->va + rt->level_offset[ctx->target_level] +
+                       (uint64_t)ctx->target_layer * rt->layer_stride;
+         r.stride_px = 0;
+         r.flags |= XD_RENDER_TWIDDLED;
+      }
+      /* the byte order: RGBA8 (kernel patch 0039) or BGRA8 */
+      if (ctx->target->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+          ctx->target->format == PIPE_FORMAT_R8G8B8X8_UNORM)
+         r.format = 2;
       /* the depth buffer: loaded unless cleared since, stored for the next
        * pass */
       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;

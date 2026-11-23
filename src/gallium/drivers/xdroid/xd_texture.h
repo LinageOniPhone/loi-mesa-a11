@@ -60,6 +60,14 @@ xd_tex_layers(const struct xd_resource *res)
    return res->base.target == PIPE_TEXTURE_CUBE ? 6 : 1;
 }
 
+/* the twiddled textures the render job can draw into (kernel patch 0039) */
+static inline bool
+xd_format_rt_twiddled(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
+          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
+}
+
 struct xd_sampler_view {
    struct pipe_sampler_view base;
    uint8_t swizzle[4]; /* the image state's: 0-3 a channel, 4 one, 5 zero */

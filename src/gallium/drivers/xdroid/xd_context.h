@@ -55,6 +55,7 @@ struct xd_context {
    bool has_zs;                     /* a depth buffer is bound */
    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
    struct pipe_resource *target;    /* colour buffer 0 */
+   unsigned target_level, target_layer; /* a texture's level and cube face */
    bool clear;
    uint32_t clear_rgba[4];
    struct util_dynarray draws;      /* struct xd_draw */

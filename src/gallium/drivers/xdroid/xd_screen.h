@@ -42,7 +42,8 @@ struct xd_resource {
 static inline bool
 xd_format_renderable(enum pipe_format f)
 {
-   return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
+   return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
+          f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM;
 }
 
 /* every submission is synchronous so far: a fence is always signalled */

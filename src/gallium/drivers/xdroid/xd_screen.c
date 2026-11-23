@@ -59,16 +59,15 @@ xd_format_depth(enum pipe_format f)
 
 /*
  * Sampled textures are twiddled, also those that may become render targets
- * (st/mesa asks for both for GLES's renderable 565, 4444, 5551 and RGBA8;
- * rendering into them is not supported yet). Linear instead: what the
- * render job can draw into (BGRA8 render targets, the EGL pbuffer among
- * them, which is also a sampler view).
+ * (st/mesa asks for both, the EGL pbuffer too): the render job draws into
+ * twiddled RGBA8 and BGRA8 levels (kernel patch 0039); other formats it
+ * cannot draw into yet. Render targets alone (renderbuffers) and imported
+ * buffers are linear.
  */
 static bool
 xd_twiddled_texture(const struct pipe_resource *t)
 {
-   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format) &&
-          !((t->bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(t->format));
+   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format);
 }
 
 static struct pipe_resource *
@@ -221,16 +220,14 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
               util_format_name(format), target, bind);
    if (target == PIPE_TEXTURE_CUBE)
       return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
-             !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) &&
-             !((bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(format));
+             !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
    if (target != PIPE_TEXTURE_2D)
       return false;
-   /* sampled: twiddled (xd_twiddled_texture); a texture that may become a
-    * render target only in the formats the render job cannot draw into
-    * linearly (st/mesa then asks for BGRA8 textures as sampler views alone) */
+   /* sampled: twiddled (xd_twiddled_texture), render targets too (st/mesa
+    * needs GLES's renderable formats so; drawing into those other than
+    * RGBA8 and BGRA8 is refused at the draw) */
    if (bind & PIPE_BIND_SAMPLER_VIEW)
-      return xd_format_sampled(format) &&
-             !((bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(format));
+      return xd_format_sampled(format);
    if (bind & PIPE_BIND_DEPTH_STENCIL)
       return xd_format_depth(format) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR));
    return xd_format_renderable(format) &&

@@ -130,7 +130,10 @@ xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *
 
    if (!col)
       return;
-   xd_twiddle_masks(xd_tex_level_pw(res, level), xd_tex_level_ph(res, level), &mx, &my);
+   /* the level's own size padded (iOS hands the twiddle and the PBE the
+    * level's size); the offsets pad level 0 and halve it */
+   xd_twiddle_masks(util_next_power_of_two(u_minify(res->base.width0, level)),
+                    util_next_power_of_two(u_minify(res->base.height0, level)), &mx, &my);
    for (int x = 0; x < box->width; ++x)
       col[x] = xd_pdep(box->x + x, mx) * bpp;
    for (int y = 0; y < box->height; ++y) {
