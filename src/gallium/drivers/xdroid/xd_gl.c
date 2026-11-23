@@ -255,4 +255,22 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl)
       nir_print_shader(nir, stderr);
    NIR_PASS(_, nir, nir_unlower_io_to_vars, false);
    nir->info.io_lowered = false;
+
+   /* vertex outputs: the fragment shader's interpolation (the compiler
+    * groups the outputs by it) */
+   if (nir->info.stage == MESA_SHADER_VERTEX && vl) {
+      unsigned i = 0;
+
+      for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; ++loc) {
+         nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+            if (var->data.location != (int)loc)
+               continue;
+            if (i < XD_GL_MAX_VARYINGS)
+               var->data.interpolation = vl->vary_kind[i] == 1 ? INTERP_MODE_FLAT
+                                         : vl->vary_kind[i] == 2 ? INTERP_MODE_NOPERSPECTIVE
+                                         : INTERP_MODE_SMOOTH;
+            ++i;
+         }
+      }
+   }
 }

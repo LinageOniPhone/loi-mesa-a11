@@ -12,11 +12,16 @@
 
 struct nir_shader;
 
+#define XD_GL_MAX_VARYINGS 8
+
 /* the vertex layout a vertex shader variant is compiled for (compared whole) */
 struct xd_vertex_layout {
    unsigned count;                /* attributes */
    enum pipe_format format[16];   /* per attribute */
    unsigned index_size;           /* 0 (not indexed), 1, 2 or 4 bytes */
+   /* the varyings' interpolation, in location order (0 perspective, 1 flat,
+    * 2 noperspective): the fragment shader's, which GL vertex outputs lack */
+   unsigned char vary_kind[XD_GL_MAX_VARYINGS];
 };
 
 /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */

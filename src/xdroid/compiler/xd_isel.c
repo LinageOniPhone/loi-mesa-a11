@@ -1154,16 +1154,31 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       }
       unsigned mode = c->io_mode[loc];
       if (mode == 2) {
-         /* flat: one component per read, as Apple's code (91) */
+         /* flat: one component per read, as Apple's code (91). A read
+          * writes three 32-bit registers from its destination, the value in
+          * the third (the first two zero: plane gradients, presumably), so
+          * Apple reads the components into descending registers; ascending
+          * ones lost all but the last on the GPU. 16-bit flat varyings
+          * travel as 32-bit (fp16 values widened): read 32, take 16 */
          struct val *v = &c->vary_c[loc][comp];
          if (!cached(c, v)) {
             struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->io_slot[loc] + comp,
-                               .mode = 2, .format = bits};
-            unsigned d = push_def(c, &t, bits);
-            c->s->ssa_min[d] = 4; /* the field is the destination - 4 halves */
-            set_cached(c, v, d);
+                               .mode = 2, .format = 32};
+            set_cached(c, v, push_def(c, &t, 96));
          }
-         *val_of(c, &intr->def, 0) = ssa_val(v->moved, bits);
+         struct val r = ssa_val(v->moved, 32);
+         r.offset = 4;
+         if (bits == 16) {
+            if (nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) == nir_type_float) {
+               struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
+               t.src[0] = xd_ssa_part(v->moved, 32, 4);
+               t.src[1] = xd_imm(0x80, 32); /* -0.0: fp32 to fp16, exact here */
+               r = ssa_val(push_def(c, &t, 16), 16);
+            } else {
+               r.bits = 16; /* the low half */
+            }
+         }
+         *val_of(c, &intr->def, 0) = r;
          return;
       }
       /* the whole varying in one instruction (up to 4 components), as
@@ -1803,9 +1818,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    c.parent = calloc(1, sizeof(uint32_t));
 
    if (c.stage == MESA_SHADER_VERTEX || c.stage == MESA_SHADER_FRAGMENT) {
-      /* varyings packed in location order, as Apple's pipelines: vertex
-       * slot = 4 + offset (position 0-3), fragment slot = 1 + offset (slot 0
-       * is the vertex's slot 3, the position's w) */
+      /* varyings packed, as Apple's pipelines: vertex slot = 4 + offset
+       * (position 0-3), fragment slot = 1 + offset (slot 0 is the vertex's
+       * slot 3, the position's w) */
       nir_variable_mode mode =
          c.stage == MESA_SHADER_VERTEX ? nir_var_shader_out : nir_var_shader_in;
       unsigned next = 4;
@@ -1834,8 +1849,17 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          if (z)
             c.z_slot = next++;
       }
+      /* vertex outputs grouped as Apple's compiler groups them (and the
+       * PPP varying words count them): perspective, then flat, then
+       * noperspective, each in location order; fragment inputs in location
+       * order (the varying table maps one onto the other) */
+      for (unsigned pass = 0; pass < (c.stage == MESA_SHADER_VERTEX ? 3 : 1); ++pass)
       for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; ++loc) {
          nir_foreach_variable_with_modes(var, nir, mode) {
+            unsigned kind = var->data.interpolation == INTERP_MODE_FLAT ? 1
+                            : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ? 2 : 0;
+            if (c.stage == MESA_SHADER_VERTEX && kind != pass)
+               continue;
             if (var->data.location == (int)loc) {
                c.io_slot[loc] = next;
                c.io_count[loc] = glsl_get_components(var->type);

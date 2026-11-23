@@ -68,6 +68,8 @@ struct xd_gfx_shader {
    unsigned nvary; /* f32 varying components written (vertex) or read (fragment) */
    unsigned nvarys;              /* varyings, in location order ... */
    uint8_t vary_comps[XD_MAX_VARYINGS]; /* ... and their components */
+   uint8_t vary_kind[XD_MAX_VARYINGS];  /* ... and interpolation: 0 perspective, 1 flat,
+                                         * 2 noperspective (unknown: GL vertex shaders) */
    unsigned ntex;  /* textures sampled (fragment) */
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
    nir_shader *gl_nir;
@@ -82,6 +84,7 @@ struct xd_draw {
    unsigned vs_chunks;
    struct xd_cb vcb, fcb;
    unsigned count, cull;
+   bool flat_last;            /* flat varyings from the triangle's last vertex */
    struct pipe_resource *tex; /* referenced until the pass is submitted */
    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
    uint64_t sampler;
@@ -94,47 +97,81 @@ struct xd_draw {
 /*
  * The varying table (USC memory; G10's counterpart of the A10's DOUTI
  * program), as iOS's ProgramVaryingTable::updateVaryingTable
- * (0x209ef3e3c) builds it: a header, then one word per iteration:
+ * (0x209ef3e3c) builds it: a header, then one word per fragment iteration:
  *
- *   header   bits 0-6 and 8-14: 1 + the varyings' components (both start
- *            at 1; the w entry adds to bits 8-14 only)
- *   w        0x0c (slot 0: the position's w, for perspective division)
+ *   header   bits 0-6: 1 + the varyings' components; bits 8-14: the same
+ *            without the 1, plus 1 for the w entry
+ *   w        0x0c (slot 0: the position's w, for perspective division),
+ *            only with perspective varyings
  *   varying  components - 1 (bits 0-1) | shade model (bits 2-3: 3 =
- *            smooth; a flat varying's provoking vertex 0-2 instead) |
- *            perspective (bit 4) | coefficient register (bits 8-14: 1 +
- *            the components before it) | slot (bits 16-22: likewise
- *            when the fragment shader reads no z)
+ *            interpolated; flat: the provoking vertex 0-2) | perspective
+ *            (bit 4) | source (bits 8-14: 1 + its offset in the vertex's
+ *            varyings) | fragment slot (bits 16-22)
  *
- * Three copies, one per provoking vertex (fillVITBuffer); iOS's one-vec4
- * block {0x0505, 0x0c, 0x1011f} x 3 and one-vec2 block {0x0303, 0x0c,
- * 0x1011d} x 3 come out of it. The PDS-state chunk points at the first
- * copy and gives the entries (words after the header). Returns the words
- * per copy.
+ * The vertex's varyings are grouped (perspective, flat, noperspective, as
+ * Apple's compiler and ours lay them out); the fragment slots follow the
+ * locations, after w (Apple's iterations: w 0, then each varying). Three
+ * copies, one per provoking vertex (fillVITBuffer). iOS's one-vec4 block
+ * {0x0505, 0x0c, 0x1011f} x 3 and one-vec2 block {0x0303, 0x0c, 0x1011d} x 3
+ * come out of it. The PDS-state chunk points at the copy for the
+ * provoking vertex and gives the entries (words after the header). Returns
+ * the words per copy.
  */
 static unsigned
-put_varying_table(uint8_t *out, const struct xd_gfx_shader *vs)
+put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
 {
-   uint32_t w[2 + XD_MAX_VARYINGS];
-   unsigned n = 0, off = 0;
+   unsigned n = 0, total = fs->nvary, src[XD_MAX_VARYINGS], off = 0;
+   bool w = false;
 
-   w[n++] = (1 + vs->nvary) | (1 + vs->nvary) << 8;
-   w[n++] = 0x0c;
-   for (unsigned i = 0; i < vs->nvarys; ++i) {
-      w[n++] = (vs->vary_comps[i] - 1) | 0x0c | 0x10 | (1 + off) << 8 | (1 + off) << 16;
-      off += vs->vary_comps[i];
+   for (unsigned i = 0; i < fs->nvarys; ++i)
+      w |= fs->vary_kind[i] == 0;
+   for (unsigned k = 0; k < 3; ++k) {
+      for (unsigned i = 0; i < fs->nvarys; ++i) {
+         if (fs->vary_kind[i] == k) {
+            src[i] = 1 + off;
+            off += fs->vary_comps[i];
+         }
+      }
    }
-   for (unsigned c = 0; c < 3; ++c)
-      memcpy(out + 4 * n * c, w, 4 * n);
+   for (unsigned c = 0; c < 3; ++c) {
+      uint32_t *t = (uint32_t *)out + c * (1 + w + fs->nvarys);
+      unsigned slot = w;
+
+      n = 0;
+      t[n++] = (1 + total) | (w + total) << 8;
+      if (w)
+         t[n++] = 0x0c;
+      for (unsigned i = 0; i < fs->nvarys; ++i) {
+         unsigned kind = fs->vary_kind[i];
+
+         t[n++] = (fs->vary_comps[i] - 1) | (kind == 1 ? c : 3) << 2 | (kind == 0 ? 0x10 : 0) |
+                  src[i] << 8 | slot << 16;
+         slot += fs->vary_comps[i];
+      }
+   }
    return n;
 }
+
+/* the PPP varying words' counts (iOS's vertex variant: 32-bit perspective,
+ * flat and noperspective components in bits 0-7, 8-15 and 16-23) */
+static uint32_t
+varying_counts(const struct xd_gfx_shader *fs)
+{
+   unsigned n[3] = {0};
+
+   for (unsigned i = 0; i < fs->nvarys; ++i)
+      n[fs->vary_kind[i]] += fs->vary_comps[i];
+   return n[0] | n[1] << 8 | n[2] << 16;
+}
+
 static const uint8_t FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
 
 /* ---- shaders ---- */
 
 /*
  * The varyings in location order (the compiler packs them so on both
- * sides): smooth float scalars and vectors, at most XD_MAX_VARYINGS.
- * False (logged) for anything else.
+ * sides): 32-bit scalars and vectors, perspective, flat or noperspective,
+ * at most XD_MAX_VARYINGS. False (logged) for anything else.
  */
 static bool
 collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *sh)
@@ -145,15 +182,35 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
          if (var->data.location != (int)loc)
             continue;
          if (!glsl_type_is_vector_or_scalar(var->type) || sh->nvarys == XD_MAX_VARYINGS ||
-             (var->data.interpolation != INTERP_MODE_NONE &&
-              var->data.interpolation != INTERP_MODE_SMOOTH) ||
+             var->data.interpolation == INTERP_MODE_EXPLICIT ||
              var->data.sample || var->data.centroid) {
-            mesa_loge("xdroid: varying %s: only up to %u smooth scalars and vectors so far",
-                      var->name ? var->name : "?", XD_MAX_VARYINGS);
+            mesa_loge("xdroid: varying %s: only up to %u scalars and vectors (perspective, "
+                      "flat or noperspective) so far", var->name ? var->name : "?",
+                      XD_MAX_VARYINGS);
             return false;
          }
+         sh->vary_kind[sh->nvarys] = var->data.interpolation == INTERP_MODE_FLAT ? 1
+                                     : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ? 2
+                                     : 0;
          sh->vary_comps[sh->nvarys++] = glsl_get_components(var->type);
          sh->nvary += glsl_get_components(var->type);
+      }
+   }
+   /* a fragment shader that reads z gets a slot for it after w (the
+    * table's z entry is not built yet) */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && sh->nvarys) {
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord &&
+                   (nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4)) {
+                  mesa_loge("xdroid: a fragment shader with varyings that reads gl_FragCoord.z: "
+                            "not yet");
+                  return false;
+               }
+            }
+         }
       }
    }
    return true;
@@ -314,6 +371,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh->nvary = vary.nvary;
    sh->nvarys = vary.nvarys;
    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
+   memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
    sh->ntex = ntex;
    if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
       FREE(sh);
@@ -373,13 +431,18 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
       *cull = 3;
    else
       *cull = (rs->cull_face == PIPE_FACE_BACK) == cw_is_back ? 1 : 2;
+   /* the provoking vertex for flat varyings: GL's last unless asked */
+   *cull |= rs->flatshade_first ? 0 : 1 << 8;
    return cull;
 }
 
 static void
 xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
-   xd_context(pctx)->cull = cso ? *(unsigned *)cso : 0;
+   unsigned v = cso ? *(unsigned *)cso : 0;
+
+   xd_context(pctx)->cull = v & 3;
+   xd_context(pctx)->flat_last = v >> 8 & 1;
 }
 
 static void
@@ -504,7 +567,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       return;
    }
    if (ctx->vs->nvarys != ctx->fs->nvarys ||
-       memcmp(ctx->vs->vary_comps, ctx->fs->vary_comps, ctx->vs->nvarys)) {
+       memcmp(ctx->vs->vary_comps, ctx->fs->vary_comps, ctx->vs->nvarys) ||
+       (!ctx->vs->gl_nir && memcmp(ctx->vs->vary_kind, ctx->fs->vary_kind, ctx->vs->nvarys))) {
       mesa_loge("xdroid: the vertex shader's %u varyings (%u components) differ from the "
                 "fragment shader's %u (%u)", ctx->vs->nvarys, ctx->vs->nvary, ctx->fs->nvarys,
                 ctx->fs->nvary);
@@ -531,6 +595,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       memset(&vl, 0, sizeof(vl));
       vl.count = n;
       vl.index_size = info->index_size;
+      for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i)
+         vl.vary_kind[i] = ctx->fs->vary_kind[i];
       if (!ctx->ve || ctx->ve->count < n ||
           16 + 16 * n + ctx->cb[MESA_SHADER_VERTEX].size > XD_CB0_MAX) {
          mesa_loge("xdroid: vertex layout missing or push constants over %u bytes "
@@ -568,7 +634,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .vs = ctx->vs, .fs = ctx->fs,
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
          .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
-         .count = draws[i].count, .cull = ctx->cull,
+         .count = draws[i].count, .cull = ctx->cull, .flat_last = ctx->flat_last,
          .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
          .has_viewport = ctx->has_viewport,
          .vp = { ctx->viewport.translate[0], ctx->viewport.scale[0],
@@ -762,15 +828,23 @@ xd_draw_flush(struct xd_context *ctx)
       }
       /* the varying table; the PDS-state chunk's last word counts its
        * entries (iOS's 2 with one varying; a fixed 2 fails with eight) */
-      unsigned vt_words = nv ? put_varying_table(u + 0x80, dr->vs) : 0;
+      unsigned vt_words = nv ? put_varying_table(u + 0x80, dr->fs) : 0;
+      uint32_t vt = varying + (dr->flat_last ? 2 * 4 * vt_words : 0);
+      if (xd_trace() && nv) {
+         fprintf(stderr, "xdroid: varying table at %#x (copy at %#x), %u words, counts %#x:",
+                 varying, vt, vt_words, varying_counts(dr->fs));
+         for (unsigned i = 0; i < 3 * vt_words; ++i)
+            fprintf(stderr, " %08x", ((uint32_t *)(u + 0x80))[i]);
+         fprintf(stderr, "\n");
+      }
 
       /* the PPP chunks */
       const uint32_t chunks[7][9] = {
-         { 0x000c0000, nv, 0 },
+         { 0x000c0000, varying_counts(dr->fs), 0 },
          /* resource counts: uniform registers / 32 (at least 1), textures / 8, samplers / 4 */
          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
                           (dr->tex ? 1 << 4 | 1 << 9 : 0),
-           fs_prog | 1 << 2, nv ? varying : 0, nv ? vt_words - 1 : 0 },
+           fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
          { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */

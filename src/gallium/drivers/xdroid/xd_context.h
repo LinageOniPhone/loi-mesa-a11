@@ -37,6 +37,7 @@ struct xd_context {
    /* rendering (xd_draw.c): bound state, and the pass being recorded */
    struct xd_gfx_shader *vs, *fs;
    unsigned cull;                   /* PPP_CTRL cull mode */
+   bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
    struct pipe_sampler_view *fs_view; /* fragment texture 0 */
    uint64_t fs_sampler;             /* fragment sampler 0's words */
 

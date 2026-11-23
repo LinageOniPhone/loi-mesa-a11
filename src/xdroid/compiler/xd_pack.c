@@ -262,13 +262,11 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
                I->count >= 1 && I->count <= 4);
          static const uint8_t ops[] = {0x51, 0x11, 0x91};
-         /* flat reads (91) name their destination 4 halves lower: r2 is 0
-          * (Apple's flatfirst: 91 1a 41 00 writes r5) */
+         /* a flat read (91) writes three 32-bit registers from its
+          * destination, the value in the third (Apple's flatfirst: 91 1a 41
+          * 00, its value in r5): its definition is all three */
          unsigned dh = I->dst.index;
-         if (I->mode == 2) {
-            check(dh >= 4);
-            dh -= 4;
-         }
+         check(I->mode != 2 || I->dst.bits == 96);
          uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
                         ((uint64_t)(dh & 0x3f) << 10) |
                         ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
