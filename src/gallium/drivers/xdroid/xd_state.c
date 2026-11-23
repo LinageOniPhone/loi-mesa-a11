@@ -2,38 +2,53 @@
  * Copyright 2026 x-droid contributors
  * SPDX-License-Identifier: MIT
  *
- * The pipe state OpenGL (st/mesa) sets that the draw path does not use yet:
- * kept (vertex buffers and elements, the viewport) or accepted. Blending,
- * depth and stencil, scissors, sample masks and clip planes have no
- * hardware words in the driver so far: drawing is opaque, unclipped, with
- * no depth buffer (x-droid's docs/MESA-G10.md).
+ * The pipe state OpenGL (st/mesa) sets: kept for the draw path (vertex
+ * buffers and elements, the viewport, blending, the depth test) or
+ * accepted. Stencil, scissors, sample masks and clip planes have no
+ * hardware words in the driver so far (x-droid's docs/MESA-G10.md).
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/log.h"
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "xd_context.h"
 
-/* a CSO that only needs to exist */
-static void *
-xd_create_dummy(struct pipe_context *pctx, const void *templ)
-{
-   return MALLOC(1);
-}
-
-static void
-xd_bind_dummy(struct pipe_context *pctx, void *cso)
-{
-}
-
 static void
 xd_delete_cso(struct pipe_context *pctx, void *cso)
 {
    FREE(cso);
+}
+
+/* blend and depth-stencil-alpha state: copies, used per draw (xd_draw.c) */
+static void *
+xd_create_blend(struct pipe_context *pctx, const struct pipe_blend_state *s)
+{
+   return mem_dup(s, sizeof(*s));
+}
+
+static void
+xd_bind_blend(struct pipe_context *pctx, void *cso)
+{
+   xd_context(pctx)->blend = cso;
+}
+
+static void *
+xd_create_dsa(struct pipe_context *pctx, const struct pipe_depth_stencil_alpha_state *s)
+{
+   if (s->stencil[0].enabled)
+      mesa_logw("xdroid: stencil test not supported yet: ignored");
+   return mem_dup(s, sizeof(*s));
+}
+
+static void
+xd_bind_dsa(struct pipe_context *pctx, void *cso)
+{
+   xd_context(pctx)->dsa = cso;
 }
 
 static void *
@@ -92,6 +107,7 @@ xd_set_scissor_states(struct pipe_context *pctx, unsigned start, unsigned num,
 static void
 xd_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
 {
+   memcpy(xd_context(pctx)->blend_color, c->color, sizeof(c->color));
 }
 
 static void
@@ -129,11 +145,11 @@ xd_state_init(struct xd_context *ctx)
 {
    struct pipe_context *p = &ctx->base;
 
-   p->create_blend_state = (void *)xd_create_dummy;
-   p->bind_blend_state = xd_bind_dummy;
+   p->create_blend_state = xd_create_blend;
+   p->bind_blend_state = xd_bind_blend;
    p->delete_blend_state = xd_delete_cso;
-   p->create_depth_stencil_alpha_state = (void *)xd_create_dummy;
-   p->bind_depth_stencil_alpha_state = xd_bind_dummy;
+   p->create_depth_stencil_alpha_state = xd_create_dsa;
+   p->bind_depth_stencil_alpha_state = xd_bind_dsa;
    p->delete_depth_stencil_alpha_state = xd_delete_cso;
    p->create_vertex_elements_state = xd_create_vertex_elements;
    p->bind_vertex_elements_state = xd_bind_vertex_elements;

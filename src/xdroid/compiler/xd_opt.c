@@ -28,7 +28,7 @@ is_cf(const struct xd_ins *I)
     * must not start before it */
    return I->op == XD_OP_MASK || I->op == XD_OP_JMP_ANY || I->op == XD_OP_JMP_NONE ||
           I->op == XD_OP_LABEL || I->op == XD_OP_WAIT_PIX || I->op == XD_OP_SAMPLE_MASK ||
-          I->op == XD_OP_ST_TILE;
+          I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE;
 }
 
 static bool

@@ -24,6 +24,17 @@ struct xd_vertex_layout {
    unsigned char vary_kind[XD_GL_MAX_VARYINGS];
 };
 
+/* the blend state a fragment shader variant is compiled for (compared
+ * whole; zeroed when blending and the colour mask are off) */
+struct xd_blend_key {
+   bool on;
+   unsigned rgb_func, rgb_src, rgb_dst;       /* enum pipe_blend_func / pipe_blendfactor */
+   unsigned alpha_func, alpha_src, alpha_dst;
+   unsigned colormask;                         /* 4 bits, R first */
+   enum pipe_format format;                    /* colour buffer 0 */
+   float color[4];                             /* the blend constant */
+};
+
 /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
 void xd_gl_normalize(struct nir_shader *nir);
 /* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 + 16 * n */
@@ -31,6 +42,7 @@ unsigned xd_gl_vertex_inputs(const struct nir_shader *nir);
 /* vertex formats the pulling converts (others: u_vbuf translates them first) */
 bool xd_gl_vertex_format_supported(enum pipe_format f);
 /* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
-void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl);
+void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl,
+                   const struct xd_blend_key *bk);
 
 #endif

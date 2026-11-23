@@ -47,6 +47,10 @@ struct xd_context {
    struct xd_vertex_elements *ve;
    struct pipe_viewport_state viewport;
    bool has_viewport;               /* set by the frontend (GL); else the whole target */
+   struct pipe_blend_state *blend;  /* colour buffer 0's blending (fragment code) */
+   float blend_color[4];
+   struct pipe_depth_stencil_alpha_state *dsa; /* the depth test (ISP words) */
+   bool has_zs;                     /* a depth buffer is bound (kept in the tile) */
    struct pipe_resource *target;    /* colour buffer 0 */
    bool clear;
    uint32_t clear_rgba[4];

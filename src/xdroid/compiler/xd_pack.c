@@ -285,6 +285,14 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          put(out, I->label, 4);
          break;
 
+      case XD_OP_LD_TILE:
+         /* the tile's colour into r0-r3 as fp32 (Apple's [[color(0)]] read:
+          * 79 02 00 00 00 00 fa ff, the store's layout; f8 ff: halves) */
+         check(I->dst.kind == XD_REF_REG && I->dst.index == 0 &&
+               (I->dst.bits == 128 || I->dst.bits == 64));
+         put(out, I->dst.bits == 128 ? 0xfffa000000000279ull : 0xfff8000000000279ull, 8);
+         break;
+
       case XD_OP_ST_TILE:
          /* the colour from r0 to a BGRA8Unorm tile, Apple's bytes: fp32 in
           * r0-r3 (byte 6 = f2) or fp16 in r0l-r1h (f0, fs_half) */

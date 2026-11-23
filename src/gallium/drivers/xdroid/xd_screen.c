@@ -40,6 +40,19 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
  * one layer, one sample): rows of a multiple of 4 pixels, as the kernel's
  * render job needs them.
  */
+/*
+ * Depth buffers: the depth test runs in the tile (the render job clears
+ * each tile's depth to 1.0 and neither loads nor stores it), so a depth
+ * resource only gives GL its storage; its contents are not kept.
+ */
+static bool
+xd_format_depth(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
+          f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
+          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
+}
+
 static struct pipe_resource *
 xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
 {
@@ -54,7 +67,9 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
               xd_size_sampled(templ->width0, templ->height0) && templ->last_level == 0 &&
               templ->array_size <= 1 && templ->depth0 <= 1 && templ->nr_samples <= 1) {
       size = 0; /* below: twiddled RGBA8 */
-   } else if (templ->target == PIPE_TEXTURE_2D && xd_format_renderable(templ->format) &&
+   } else if (templ->target == PIPE_TEXTURE_2D &&
+              (xd_format_renderable(templ->format) ||
+               (xd_format_depth(templ->format) && (templ->bind & PIPE_BIND_DEPTH_STENCIL))) &&
               templ->last_level == 0 && templ->array_size <= 1 && templ->depth0 <= 1 &&
               templ->nr_samples <= 1) {
       size = 0; /* below */
@@ -157,6 +172,8 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return false;
    if (bind & PIPE_BIND_SAMPLER_VIEW)
       return xd_format_sampled(format) && !(bind & PIPE_BIND_RENDER_TARGET);
+   if (bind & PIPE_BIND_DEPTH_STENCIL)
+      return xd_format_depth(format) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR));
    return xd_format_renderable(format) &&
           !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR));
 }

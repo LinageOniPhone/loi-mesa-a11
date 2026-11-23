@@ -79,6 +79,9 @@ struct isel {
     * per component (flat) */
    struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
    struct val *color[4];
+   int tile;          /* the tile's colour read for blending (r0), or -1 */
+   unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
+   bool has_cf;       /* the program has control flow */
    int vertex_id;
    int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
    unsigned z_slot;
@@ -1104,6 +1107,44 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       set_ssa(c, &intr->def, c->vertex_id);
       return;
 
+   case nir_intrinsic_load_output: {
+      /* the framebuffer read nir_lower_blend makes: Apple's [[color(0)]]
+       * sequence, wait_pix 00c2 and 08, then the tile read into r0-r3
+       * (fp32); the colour store then waits with 04 only */
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      if (c->stage != MESA_SHADER_FRAGMENT || !sem.fb_fetch_output ||
+          (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) ||
+          (intr->def.bit_size != 32 && intr->def.bit_size != 16) ||
+          nir_src_as_uint(intr->src[0])) {
+         fail(c, user, "output read");
+         return;
+      }
+      if (c->has_cf) {
+         fail(c, user, "tile read with control flow (r0 is the mask counter)");
+         return;
+      }
+      if (c->tile >= 0 && c->tile_bits != intr->def.bit_size) {
+         fail(c, user, "tile read in two sizes");
+         return;
+      }
+      if (c->tile < 0) {
+         struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
+         struct xd_ins w08 = {.op = XD_OP_WAIT_PIX, .label = 0x00000848};
+         push(c, &w00);
+         push(c, &w08);
+         struct xd_ins t = {.op = XD_OP_LD_TILE};
+         c->tile_bits = intr->def.bit_size;
+         c->tile = push_def(c, &t, 4 * c->tile_bits);
+         c->s->ssa_fixed[c->tile] = 0;
+      }
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         struct val r = ssa_val(c->tile, c->tile_bits);
+         r.offset = c->tile_bits / 16 * (nir_intrinsic_component(intr) + i);
+         *val_of(c, &intr->def, i) = r;
+      }
+      return;
+   }
+
    case nir_intrinsic_store_output: {
       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
       unsigned comp = nir_intrinsic_component(intr);
@@ -1813,7 +1854,8 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    nir_index_ssa_defs(impl);
 
    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
-                    .keep = -1};
+                    .keep = -1, .tile = -1,
+                    .has_cf = exec_list_length(&impl->body) != 1};
    c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
    c.parent = calloc(1, sizeof(uint32_t));
 
@@ -1925,6 +1967,10 @@ xd_select(nir_shader *nir, struct xd_shader *s)
        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
        * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
+      if (c.keep >= 0 && c.tile >= 0) {
+         fail(&c, NULL, "discard with blending");
+         c.keep = -1;
+      }
       if (c.keep >= 0) {
          unsigned k = new_ssa(&c, 16);
          s->ssa_fixed[k] = 0;
@@ -1977,10 +2023,15 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          t.dst = xd_ssa_part(col, cbits, step * i);
          push(&c, &t);
       }
-      if (c.keep < 0)
-         push(&c, &w00);
-      struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
-      push(&c, &w1);
+      if (c.tile >= 0) {
+         struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
+         push(&c, &w04);
+      } else {
+         if (c.keep < 0)
+            push(&c, &w00);
+         struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
+         push(&c, &w1);
+      }
       struct xd_ins st = {.op = XD_OP_ST_TILE, .nr_srcs = 1};
       st.src[0] = xd_ssa(col, 4 * cbits);
       push(&c, &st);

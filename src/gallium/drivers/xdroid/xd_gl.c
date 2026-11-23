@@ -30,6 +30,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_lower_blend.h"
 #include "util/format/u_format.h"
 #include "xd_gl.h"
 
@@ -232,12 +233,63 @@ xd_gl_vertex_format_supported(enum pipe_format f)
    return true;
 }
 
+/* gl_FragColor is colour buffer 0 (one buffer): nir_lower_blend wants DATA0 */
+static bool
+color_to_data0(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != FRAG_RESULT_COLOR)
+      return false;
+   sem.location = FRAG_RESULT_DATA0;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
+/* the blend constant, part of the variant's key */
+static bool
+blend_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct xd_blend_key *bk = data;
+
+   if (intr->intrinsic != nir_intrinsic_load_blend_const_color_rgba)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_vec4(b, bk->color[0], bk->color[1], bk->color[2],
+                                            bk->color[3]));
+   return true;
+}
+
+/*
+ * Blending is fragment code on the A11, as on Orchard's A10 (no blender:
+ * Apple's compiler appends the blend, reading the tile's colour): Mesa's
+ * nir_lower_blend, its framebuffer read becoming the tile read
+ */
+static void
+lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
+{
+   nir_lower_blend_options o;
+
+   memset(&o, 0, sizeof(o));
+   o.format[0] = bk->format;
+   o.rt[0].rgb = (nir_lower_blend_channel){bk->rgb_func, bk->rgb_src, bk->rgb_dst};
+   o.rt[0].alpha = (nir_lower_blend_channel){bk->alpha_func, bk->alpha_src, bk->alpha_dst};
+   o.rt[0].colormask = bk->colormask;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, color_to_data0, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_lower_blend, &o);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, blend_constant, nir_metadata_control_flow,
+            (void *)bk);
+}
+
 void
-xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl)
+xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct xd_blend_key *bk)
 {
    struct uniform_lower ul = { 0 };
 
    xd_gl_normalize(nir);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on)
+      lower_blend(nir, bk);
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,

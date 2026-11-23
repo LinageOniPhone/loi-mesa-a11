@@ -76,6 +76,15 @@ struct xd_gfx_shader {
    unsigned gl_attribs;
    struct xd_variant variants[8];
    unsigned nvariants;
+   /* an OpenGL fragment shader: compiled per blend state (blending is
+    * fragment code) */
+   nir_shader *gl_fs;
+   struct {
+      struct xd_blend_key key;
+      struct xd_bo *code;
+      unsigned chunks;
+   } fs_variants[8];
+   unsigned nfs_variants;
 };
 
 struct xd_draw {
@@ -85,6 +94,10 @@ struct xd_draw {
    struct xd_cb vcb, fcb;
    unsigned count, cull;
    bool flat_last;            /* flat varyings from the triangle's last vertex */
+   uint64_t fs_code_va;
+   unsigned fs_chunks;
+   uint32_t ispa;             /* ISP word A (front and back): depth test, pass type */
+   float depth[2];            /* the viewport's z: translate, scale */
    struct pipe_resource *tex; /* referenced until the pass is submitted */
    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
    uint64_t sampler;
@@ -290,7 +303,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    struct xd_variant *v = &sh->variants[sh->nvariants];
    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
 
-   xd_gl_prepare(nir, vl);
+   xd_gl_prepare(nir, vl, NULL);
    if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
       return NULL;
    v->key = *vl;
@@ -298,12 +311,40 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    return v;
 }
 
+/* an OpenGL fragment shader's code for a blend state (false: refused) */
+static bool
+xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
+                 const struct xd_blend_key *bk, uint64_t *va, unsigned *chunks)
+{
+   unsigned size, i;
+
+   for (i = 0; i < sh->nfs_variants; ++i)
+      if (!memcmp(&sh->fs_variants[i].key, bk, sizeof(*bk)))
+         break;
+   if (i == sh->nfs_variants) {
+      if (i == ARRAY_SIZE(sh->fs_variants)) {
+         mesa_loge("xdroid: too many blend states for one fragment shader");
+         return false;
+      }
+      nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
+
+      xd_gl_prepare(nir, NULL, bk);
+      if (!xd_compile_gfx(pctx, nir, &sh->fs_variants[i].code, &size, &sh->fs_variants[i].chunks))
+         return false;
+      sh->fs_variants[i].key = *bk;
+      sh->nfs_variants++;
+   }
+   *va = sh->fs_variants[i].code->va;
+   *chunks = sh->fs_variants[i].chunks;
+   return true;
+}
+
 static void *
 xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
 {
    struct xd_gfx_shader *sh;
    struct xd_gfx_shader vary = {0};
-   nir_shader *nir;
+   nir_shader *nir, *gl_fs = NULL;
 
    if (cso->type != PIPE_SHADER_IR_NIR)
       return NULL;
@@ -337,7 +378,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
          for (unsigned a = 0; a < all4.count; ++a)
             all4.format[a] = PIPE_FORMAT_R32G32B32A32_FLOAT;
          probe = nir_shader_clone(NULL, nir);
-         xd_gl_prepare(probe, &all4);
+         xd_gl_prepare(probe, &all4, NULL);
          bool vary_ok = collect_varyings(probe, nir_var_shader_out, sh);
          ralloc_free(probe);
          if (!vary_ok) {
@@ -352,11 +393,13 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
          }
          return sh;
       }
-      xd_gl_prepare(nir, NULL);
+      gl_fs = nir_shader_clone(NULL, nir);
+      xd_gl_prepare(nir, NULL, NULL);
    }
    if (!collect_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
                                                                     : nir_var_shader_in, &vary)) {
       ralloc_free(nir);
+      ralloc_free(gl_fs);
       return NULL;
    }
    unsigned ntex = count_textures(nir);
@@ -364,6 +407,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
       mesa_loge("xdroid: %u textures in a %s shader: one fragment texture so far", ntex,
                 nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
       ralloc_free(nir);
+      ralloc_free(gl_fs);
       return NULL;
    }
    sh = CALLOC_STRUCT(xd_gfx_shader);
@@ -373,7 +417,9 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
    sh->ntex = ntex;
+   sh->gl_fs = gl_fs;
    if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
+      ralloc_free(gl_fs);
       FREE(sh);
       return NULL;
    }
@@ -395,7 +441,10 @@ xd_delete_gfx_state(struct pipe_context *pctx, void *cso)
    xd_bo_destroy(xd_dev(pctx), sh->code);
    for (unsigned i = 0; i < sh->nvariants; ++i)
       xd_bo_destroy(xd_dev(pctx), sh->variants[i].code);
+   for (unsigned i = 0; i < sh->nfs_variants; ++i)
+      xd_bo_destroy(xd_dev(pctx), sh->fs_variants[i].code);
    ralloc_free(sh->gl_nir);
+   ralloc_free(sh->gl_fs);
    FREE(sh);
 }
 
@@ -526,6 +575,7 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    if (t != ctx->target)
       xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, t);
+   ctx->has_zs = fb->zsbuf.texture != NULL;
 }
 
 static void
@@ -534,6 +584,11 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
 {
    struct xd_context *ctx = xd_context(pctx);
 
+   /* depth lives in the tile, cleared to 1.0 when each pass starts */
+   if ((buffers & PIPE_CLEAR_DEPTH) && depth != 1.0)
+      mesa_logw("xdroid: depth clears to %g not supported yet: 1.0", depth);
+   if ((buffers & PIPE_CLEAR_DEPTH) && !(buffers & PIPE_CLEAR_COLOR0) && ctx->draws.size)
+      mesa_logw("xdroid: a depth clear between draws is not supported yet: ignored");
    if (!(buffers & PIPE_CLEAR_COLOR0))
       return;
    if (scissor)
@@ -629,9 +684,58 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       vs_chunks = v->chunks;
    }
 
+   /*
+    * Blending is fragment code (xd_gl.c): a GL fragment shader's variant
+    * for colour buffer 0's blend state, its draws translucent (ISPA pass
+    * type 1, as Orchard found on the A10: they read the tile)
+    */
+   uint64_t fs_code_va = ctx->fs->code->va;
+   unsigned fs_chunks = ctx->fs->chunks;
+   struct xd_blend_key bk;
+   const struct pipe_rt_blend_state *rb = ctx->blend ? &ctx->blend->rt[0] : NULL;
+
+   memset(&bk, 0, sizeof(bk));
+   if (rb && (rb->blend_enable || rb->colormask != 0xf)) {
+      bk.on = true;
+      bk.rgb_func = rb->blend_enable ? rb->rgb_func : PIPE_BLEND_ADD;
+      bk.rgb_src = rb->blend_enable ? rb->rgb_src_factor : PIPE_BLENDFACTOR_ONE;
+      bk.rgb_dst = rb->blend_enable ? rb->rgb_dst_factor : PIPE_BLENDFACTOR_ZERO;
+      bk.alpha_func = rb->blend_enable ? rb->alpha_func : PIPE_BLEND_ADD;
+      bk.alpha_src = rb->blend_enable ? rb->alpha_src_factor : PIPE_BLENDFACTOR_ONE;
+      bk.alpha_dst = rb->blend_enable ? rb->alpha_dst_factor : PIPE_BLENDFACTOR_ZERO;
+      bk.colormask = rb->colormask;
+      bk.format = ctx->target->format;
+      unsigned f[4] = { bk.rgb_src, bk.rgb_dst, bk.alpha_src, bk.alpha_dst };
+      for (unsigned k = 0; k < 4; ++k)
+         if (f[k] == PIPE_BLENDFACTOR_CONST_COLOR || f[k] == PIPE_BLENDFACTOR_CONST_ALPHA ||
+             f[k] == PIPE_BLENDFACTOR_INV_CONST_COLOR || f[k] == PIPE_BLENDFACTOR_INV_CONST_ALPHA)
+            memcpy(bk.color, ctx->blend_color, sizeof(bk.color));
+      if (ctx->blend->logicop_enable)
+         mesa_logw("xdroid: logic ops not supported yet: ignored");
+   }
+   bool translucent = false;
+   if (bk.on && ctx->fs->gl_fs) {
+      if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks))
+         return;
+      translucent = true;
+   } else if (bk.on) {
+      mesa_logw("xdroid: blending: OpenGL fragment shaders only so far");
+   }
+
+   /* the depth test, in the tile (ISPA: compare mode bits 17-19 in
+    * gallium's PIPE_FUNC order, which is Rogue's; depth write disable
+    * bit 21; point/line width 0x0f as iOS's) */
+   const struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
+   bool dtest = ctx->has_zs && dsa && dsa->depth_enabled;
+   uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
+                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0);
+
    for (unsigned i = 0; i < num_draws; ++i) {
       struct xd_draw d = {
          .vs = ctx->vs, .fs = ctx->fs,
+         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks, .ispa = ispa,
+         .depth = { ctx->has_viewport ? ctx->viewport.translate[2] : 0.0f,
+                    ctx->has_viewport ? ctx->viewport.scale[2] : 1.0f },
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
          .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
          .count = draws[i].count, .cull = ctx->cull, .flat_last = ctx->flat_last,
@@ -780,7 +884,7 @@ xd_draw_flush(struct xd_context *ctx)
       uint32_t usc_off = (uint32_t)(usc->va - XD_USC_BASE) + d * USC_PER_DRAW;
       uint32_t vs_prog = usc_off, fs_prog = usc_off + 0x40, varying = usc_off + 0x80;
       uint32_t vmain = (uint32_t)(dr->vs_code_va - XD_USC_BASE);
-      uint32_t fmain = (uint32_t)(dr->fs->code->va - XD_USC_BASE);
+      uint32_t fmain = (uint32_t)(dr->fs_code_va - XD_USC_BASE);
       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
       uint8_t *pp = (uint8_t *)stream->map + pbase;
       uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
@@ -813,7 +917,7 @@ xd_draw_flush(struct xd_context *ctx)
       }
       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
-      put64(u + off, 0x9050f | (uint64_t)(dr->fs->chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
+      put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);
       off += 8;
       memcpy(u + off, FS58, 4); off += 4;
@@ -846,12 +950,13 @@ xd_draw_flush(struct xd_context *ctx)
                           (dr->tex ? 1 << 4 | 1 << 9 : 0),
            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
-         { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
+         /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
+         { 0x0000001f, 0x00040000, dr->ispa, 0x0e000000, dr->ispa, 0x0e000000 },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
          { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
            fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
            fui(dr->has_viewport ? dr->vp[2] : H / 2.0f),
-           fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), 0, fui(1.0f) },
+           fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), fui(dr->depth[0]), fui(dr->depth[1]) },
          { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
          { 0x00000020, 0 },
       };
