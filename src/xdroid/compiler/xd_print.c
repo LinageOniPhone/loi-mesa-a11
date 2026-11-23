@@ -13,7 +13,8 @@ static const char *const names[] = {
    [XD_OP_BITOP] = "bitop",   [XD_OP_MOV_IMM] = "mov_imm", [XD_OP_MOV_U] = "mov_u",
    [XD_OP_FCMPSEL] = "fcmpsel", [XD_OP_ICMPSEL] = "icmpsel", [XD_OP_BFI] = "bfi",
    [XD_OP_BFEIL] = "bfeil",   [XD_OP_ASR] = "asr",         [XD_OP_CONVERT] = "convert",
-   [XD_OP_MOV] = "mov",
+   [XD_OP_MOV] = "mov",       [XD_OP_MASK] = "mask",       [XD_OP_JMP_ANY] = "jmp_any",
+   [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
 };
@@ -80,6 +81,11 @@ xd_print(struct xd_shader *s, FILE *fp)
          fprintf(fp, " mode%x", I->mode);
       if (I->op == XD_OP_BITOP)
          fprintf(fp, " tt%x", I->tt);
+      if (I->op == XD_OP_MASK)
+         fprintf(fp, " %s%s%s n=%u cc%x", (const char *[]){"if", "else", "while", "pop"}[I->mask_kind],
+                 I->mask_fp ? "_f" : "_i", I->inv ? " inv" : "", I->n, I->cc);
+      if (I->op == XD_OP_JMP_ANY || I->op == XD_OP_JMP_NONE || I->op == XD_OP_LABEL)
+         fprintf(fp, " L%u", I->label);
       if (I->width)
          fprintf(fp, " width %u", I->width);
       if (I->op == XD_OP_LOAD || I->op == XD_OP_STORE)

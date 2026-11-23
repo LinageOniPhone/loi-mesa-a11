@@ -62,6 +62,21 @@ enum xd_op {
    XD_OP_STORE,    /* memory[A + O] = src 0 (device) */
    XD_OP_WAIT,
    XD_OP_STOP,
+
+   /* control flow: the execution-mask stack in r0l (one counter per
+    * thread, active = 0), as on the M1 (applegpu) */
+   XD_OP_MASK,     /* if/else/while: compare A, B (fp or int, cc, inv), push n;
+                    * pop: n */
+   XD_OP_JMP_ANY,  /* to label if any thread is active */
+   XD_OP_JMP_NONE, /* to label if no thread is active */
+   XD_OP_LABEL,    /* a jump target (no code) */
+};
+
+enum xd_mask_kind {
+   XD_MASK_IF = 0,
+   XD_MASK_ELSE = 1,
+   XD_MASK_WHILE = 2,
+   XD_MASK_POP = 3,
 };
 
 /* Memory formats (G13 numbering, which the A11 shares) */
@@ -80,6 +95,13 @@ struct xd_ins {
    bool sat;
    uint8_t fop, sr, tt, shift;
    uint8_t cc, mode, width; /* cmpsel condition, convert mode, bitfield width (0 = all) */
+
+   /* MASK: kind, fp or integer compare, inverted, push/pop count n; with
+    * nr_srcs = 0 an unconditional (always true) form. Jumps and labels:
+    * label. */
+   uint8_t mask_kind, n;
+   bool mask_fp, inv;
+   unsigned label;
    bool b_sext; /* iadd: B sign-extended to the destination's size */
 
    /* memory: base = src[mem_base], offset = src[mem_base + 1] (scaled by
@@ -93,6 +115,10 @@ struct xd_shader {
    uint8_t *ssa_bits;  /* size of each SSA value */
    uint32_t *ssa_reg;  /* after allocation: its first half */
    unsigned max_half;  /* registers used, in halves */
+   unsigned reserved;  /* halves 0..reserved-1 not allocated (r0l: the
+                        * execution-mask counter in shaders with control
+                        * flow) */
+   unsigned nr_labels;
    FILE *debug;
 };
 

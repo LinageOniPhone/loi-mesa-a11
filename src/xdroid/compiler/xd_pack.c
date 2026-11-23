@@ -105,14 +105,73 @@ pack_mem(struct util_dynarray *out, struct xd_ins *I)
    put(out, raw, 8);
 }
 
+/* Execution-mask instructions (6 bytes), docs/G10-ISA.md "Control flow":
+ *  integer (if 1e, while 9e, pop de): A byte 2, B byte 3, byte 4 = sizes
+ *  (A 32-bit 1, B 32-bit 2) | condition << 3 | n << 6;
+ *  fp (fp32 xa, fp16 x6, selector (M1 condition << 2) | 2): byte 4 = the A/B
+ *  modifiers | operation << 6 (if 0, else 1, while 2), byte 5 = B's
+ *  immediate bits 7:6 << 4 | n << 6;
+ *  header bit 10 inverts the condition. Unconditional forms are Apple's
+ *  fp16 "eq 0.0, 0.0" (push_exec 26 00 00 00 00 80, else 26 .. 40 40). */
+static void
+pack_mask(struct util_dynarray *out, struct xd_ins *I)
+{
+   uint64_t raw;
+   check(I->n <= 3);
+   if (I->mask_kind == XD_MASK_POP) {
+      raw = 0xde | ((uint64_t)I->n << 38);
+   } else if (I->nr_srcs == 0) {
+      raw = 0x26 | ((uint64_t)I->mask_kind << 38) | ((uint64_t)I->n << 46);
+   } else if (I->mask_fp) {
+      unsigned bhi;
+      unsigned a = src_small(I->src[0]);
+      unsigned b = src_byte(I->src[1], &bhi);
+      raw = ((((I->cc & 3) << 2) | 2) << 4) | 0xa | (I->inv ? 0x400 : 0) |
+            ((uint64_t)a << 16) | ((uint64_t)b << 24) |
+            ((uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) | (I->mask_kind << 6))
+             << 32) |
+            ((uint64_t)((bhi << 4) | (I->n << 6)) << 40);
+   } else {
+      check(I->mask_kind != XD_MASK_ELSE);
+      unsigned a = src_small(I->src[0]);
+      unsigned b = src_small(I->src[1]);
+      raw = (I->mask_kind == XD_MASK_WHILE ? 0x9e : 0x1e) | (I->inv ? 0x400 : 0) |
+            ((uint64_t)a << 16) | ((uint64_t)b << 24) |
+            ((uint64_t)((reg32(I->src[0]) ? 2 : 0) | (reg32(I->src[1]) ? 4 : 0) |
+                        ((I->cc & 7) << 3) | (I->n << 6))
+             << 32);
+   }
+   put(out, raw, 6);
+}
+
 bool
 xd_pack(struct xd_shader *s, struct util_dynarray *out)
 {
    ok = true;
+   unsigned *label_off = calloc(s->nr_labels + 1, sizeof(unsigned));
+   struct util_dynarray jumps; /* (byte offset, label) */
+   util_dynarray_init(&jumps, NULL);
 
    xd_foreach_ins(s, I) {
       unsigned hi;
       switch (I->op) {
+      case XD_OP_MASK:
+         pack_mask(out, I);
+         break;
+
+      case XD_OP_LABEL:
+         label_off[I->label] = out->size;
+         break;
+
+      case XD_OP_JMP_ANY:
+      case XD_OP_JMP_NONE:
+         /* as on the A12: 00 c0 / 20 c0, then the offset from this
+          * instruction (32-bit, signed) */
+         util_dynarray_append(&jumps, unsigned, out->size);
+         util_dynarray_append(&jumps, unsigned, I->label);
+         put(out, I->op == XD_OP_JMP_ANY ? 0xc000 : 0xc020, 6);
+         break;
+
       case XD_OP_FADD:
       case XD_OP_FMUL:
       case XD_OP_FFMA: {
@@ -260,9 +319,17 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
       case XD_OP_MOV: {
          check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
          check(I->src[0].kind == XD_REF_REG);
-         uint64_t raw = (I->dst.bits >= 32 ? 0x42 : 0x02) | ((uint64_t)I->dst.index << 8) |
-                        ((uint64_t)src_small(I->src[0]) << 16);
-         put(out, raw, 4);
+         /* 64-bit: two 32-bit moves */
+         unsigned parts = I->dst.bits == 64 ? 2 : 1;
+         for (unsigned p = 0; p < parts; ++p) {
+            xd_ref d = I->dst, a = I->src[0];
+            d.index += 2 * p;
+            a.index += 2 * p;
+            check(d.index < XD_NUM_HALVES && a.index < XD_NUM_HALVES);
+            uint64_t raw = (I->dst.bits >= 32 ? 0x42 : 0x02) | ((uint64_t)d.index << 8) |
+                           ((uint64_t)src_small(a) << 16);
+            put(out, raw, 4);
+         }
          break;
       }
 
@@ -309,5 +376,13 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          break;
       }
    }
+
+   unsigned *j = jumps.data;
+   for (unsigned i = 0; i + 1 < util_dynarray_num_elements(&jumps, unsigned); i += 2) {
+      int32_t off = (int32_t)label_off[j[i + 1]] - (int32_t)j[i];
+      memcpy((uint8_t *)out->data + j[i] + 2, &off, 4);
+   }
+   util_dynarray_fini(&jumps);
+   free(label_off);
    return ok;
 }

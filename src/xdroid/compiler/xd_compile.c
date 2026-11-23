@@ -93,6 +93,10 @@ xd_preprocess_nir(nir_shader *nir)
    optimize(nir);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    optimize(nir);
+
+   /* phis to registers (copied in and out by the instruction selection) */
+   NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
 }
 
 bool
