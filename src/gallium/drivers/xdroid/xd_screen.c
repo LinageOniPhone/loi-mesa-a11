@@ -6,6 +6,7 @@
 #include "util/format/u_format.h"
 #include "xd_screen.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,7 @@
 #include "xd_compiler.h"
 #include "xd_gl.h"
 #include "xd_public.h"
+#include "xd_texture.h"
 
 static const char *
 xd_get_name(struct pipe_screen *pscreen)
@@ -55,6 +57,20 @@ xd_format_depth(enum pipe_format f)
           f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
 }
 
+/*
+ * Sampled textures are twiddled, also those that may become render targets
+ * (st/mesa asks for both for GLES's renderable 565, 4444, 5551 and RGBA8;
+ * rendering into them is not supported yet). Linear instead: what the
+ * render job can draw into (BGRA8 render targets, the EGL pbuffer among
+ * them, which is also a sampler view).
+ */
+static bool
+xd_twiddled_texture(const struct pipe_resource *t)
+{
+   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format) &&
+          !((t->bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(t->format));
+}
+
 static struct pipe_resource *
 xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
 {
@@ -64,11 +80,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
 
    if (templ->target == PIPE_BUFFER) {
       size = templ->width0;
-   } else if (templ->target == PIPE_TEXTURE_2D && (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
-              !(templ->bind & PIPE_BIND_RENDER_TARGET) && xd_format_sampled(templ->format) &&
-              xd_size_sampled(templ->width0, templ->height0) && templ->last_level == 0 &&
-              templ->array_size <= 1 && templ->depth0 <= 1 && templ->nr_samples <= 1) {
-      size = 0; /* below: twiddled RGBA8 */
+   } else if (((templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1) ||
+               (templ->target == PIPE_TEXTURE_CUBE && templ->array_size == 6)) &&
+              xd_twiddled_texture(templ) && templ->width0 <= 4096 && templ->height0 <= 4096 &&
+              templ->depth0 <= 1 && templ->nr_samples <= 1) {
+      size = 0; /* below: twiddled */
    } else if (templ->target == PIPE_TEXTURE_2D &&
               (xd_format_renderable(templ->format) ||
                (xd_format_depth(templ->format) && (templ->bind & PIPE_BIND_DEPTH_STENCIL))) &&
@@ -84,10 +100,17 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    res->base = *templ;
    res->base.screen = pscreen;
    pipe_reference_init(&res->base.reference, 1);
-   if (templ->target != PIPE_BUFFER && (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
-       !(templ->bind & PIPE_BIND_RENDER_TARGET)) {
-      res->twiddled = true;
-      size = (uint64_t)templ->width0 * templ->height0 * 4;
+   if (templ->target != PIPE_BUFFER && xd_twiddled_texture(templ)) {
+      /* XD_TEX_LINEAR=1: one-level textures linear instead (testing the
+       * linear image state) */
+      if (getenv("XD_TEX_LINEAR") && templ->last_level == 0 &&
+          templ->target == PIPE_TEXTURE_2D) {
+         res->stride = ALIGN_POT(templ->width0 * xd_tex_format(templ->format)->bpp, 64);
+         size = (uint64_t)res->stride * templ->height0;
+      } else {
+         res->twiddled = true;
+         size = xd_tex_layout(res);
+      }
    } else if (xd_format_depth(templ->format)) {
       /* the render job loads and stores depth as 32-bit floats in iOS's
        * tiled layout (x-droid kernel patch 0036), Z16 as 16-bit unorm
@@ -193,10 +216,21 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
                         PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER));
    }
+   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "formats"))
+      fprintf(stderr, "xdroid: is_format_supported %s target %u bind %#x\n",
+              util_format_name(format), target, bind);
+   if (target == PIPE_TEXTURE_CUBE)
+      return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
+             !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) &&
+             !((bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(format));
    if (target != PIPE_TEXTURE_2D)
       return false;
+   /* sampled: twiddled (xd_twiddled_texture); a texture that may become a
+    * render target only in the formats the render job cannot draw into
+    * linearly (st/mesa then asks for BGRA8 textures as sampler views alone) */
    if (bind & PIPE_BIND_SAMPLER_VIEW)
-      return xd_format_sampled(format) && !(bind & PIPE_BIND_RENDER_TARGET);
+      return xd_format_sampled(format) &&
+             !((bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(format));
    if (bind & PIPE_BIND_DEPTH_STENCIL)
       return xd_format_depth(format) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR));
    return xd_format_renderable(format) &&
@@ -244,12 +278,13 @@ xd_init_caps(struct xd_screen *screen)
    caps->dmabuf = DRM_PRIME_CAP_IMPORT; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
    /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
    caps->npot_textures = true;
+   caps->generate_mipmap = true; /* on the CPU (xd_texture.c) */
    caps->blend_equation_separate = true;
    caps->glsl_feature_level = 120;
    caps->glsl_feature_level_compatibility = 120;
    caps->essl_feature_level = 100;
    caps->max_texture_2d_size = 4096;
-   caps->max_texture_cube_levels = 1;
+   caps->max_texture_cube_levels = 13;
    caps->max_render_targets = 1;
    caps->max_viewports = 1;
    caps->max_vertex_attrib_stride = 2048;
@@ -306,7 +341,7 @@ xd_init_caps(struct xd_screen *screen)
       g->cont_supported = true;
       g->integers = true;
       g->fp16 = true;
-      g->max_texture_samplers = g->max_sampler_views = st ? 1 : 0;
+      g->max_texture_samplers = g->max_sampler_views = st ? XD_MAX_TEXTURES : 0;
       g->supported_irs = 1 << PIPE_SHADER_IR_NIR;
    }
 }

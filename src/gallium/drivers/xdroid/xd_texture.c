@@ -1,0 +1,268 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * Textures and samplers, as iOS's A11 Metal driver (AGXMetalA11) builds
+ * them (docs/MESA-G10.md "Textures"):
+ *
+ * - formats: AGX::G10::TextureFormatTable records hold Asahi's channel
+ *   codes (R8G8B8A8 0x28, R5G6B5 0x0b, ...), channel 0 in the lowest bits,
+ *   and a type (unorm 0, snorm 1, float 4); the order of the components is
+ *   the image state's swizzle, here the format's composed with the view's;
+ * - the image state (ImageStateEncoderGen3<G10>): word 0 = dimension (2D 2)
+ *   | twiddled << 3 | channels << 5 | type << 12 | swizzle R, G, B, A << 15,
+ *   18, 21, 24 (0-3 a channel, 4 one, 5 zero) | width - 1 << 27 | height -
+ *   1 << 41 | levels - 1 << 59 | mipmapped << 63; word 1 = address >> 2 |
+ *   (linear: row pitch / 16 - 1 << 46, bit 63); word 2 (linear) = the layer
+ *   stride / 16;
+ * - twiddled levels (getLevelOffset): each the level-0 size padded to powers
+ *   of two and halved per level (at least 1), back to back at 128-byte
+ *   alignment; inside a level, the y and x address bits interleave, y
+ *   first, as long as both have bits, then the longer side's go on top
+ *   (agxsTwiddleAddressCommon's masks); a cube map's six faces each hold
+ *   the levels, a face aligned to 16 KiB from 16 KiB up (image state word 1
+ *   bit 62), else to 128 bytes (the layer size iOS's getPlaneSize
+ *   multiplies by 6); its image state has dimension 6;
+ * - the sampler (SamplerStateEncoderGen3<G10>): min and max LOD in 1/64
+ *   (bits 0-9, 10-19, up to 14), mag linear 23, min linear 25, mip nearest
+ *   27 / linear 28, wrap S, T, R at 29, 32, 35 (0 clamp to edge, 1 repeat,
+ *   2 mirrored repeat, 3 clamp to border), pixel coordinates 38, compare
+ *   function 39-41 (6 when unused) and enable 42.
+ */
+
+#include "xd_texture.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "util/format/u_format.h"
+#include "util/u_inlines.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
+#include "xd_context.h"
+
+static const struct xd_tex_format formats[] = {
+   { PIPE_FORMAT_R8G8B8A8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_R8G8B8X8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_B8G8R8A8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_B8G8R8X8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_A8B8G8R8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_X8B8G8R8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_A8R8G8B8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_X8R8G8B8_UNORM, 0x28, 0, 4 },
+   { PIPE_FORMAT_B5G6R5_UNORM, 0x0b, 0, 2 },
+   { PIPE_FORMAT_R5G6B5_UNORM, 0x0b, 0, 2 },
+   { PIPE_FORMAT_R4G4B4A4_UNORM, 0x0c, 0, 2 },
+   { PIPE_FORMAT_B4G4R4A4_UNORM, 0x0c, 0, 2 },
+   { PIPE_FORMAT_A4B4G4R4_UNORM, 0x0c, 0, 2 },
+   { PIPE_FORMAT_A4R4G4B4_UNORM, 0x0c, 0, 2 },
+   { PIPE_FORMAT_B4G4R4X4_UNORM, 0x0c, 0, 2 },
+   { PIPE_FORMAT_R5G5B5A1_UNORM, 0x0e, 0, 2 },
+   { PIPE_FORMAT_B5G5R5A1_UNORM, 0x0e, 0, 2 },
+   { PIPE_FORMAT_B5G5R5X1_UNORM, 0x0e, 0, 2 },
+   { PIPE_FORMAT_R8_UNORM, 0x00, 0, 1 },
+   { PIPE_FORMAT_A8_UNORM, 0x00, 0, 1 },
+   { PIPE_FORMAT_L8_UNORM, 0x00, 0, 1 },
+   { PIPE_FORMAT_I8_UNORM, 0x00, 0, 1 },
+   { PIPE_FORMAT_R8G8_UNORM, 0x0a, 0, 2 },
+   { PIPE_FORMAT_L8A8_UNORM, 0x0a, 0, 2 },
+};
+
+const struct xd_tex_format *
+xd_tex_format(enum pipe_format f)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); ++i)
+      if (formats[i].format == f)
+         return &formats[i];
+   return NULL;
+}
+
+uint64_t
+xd_tex_layout(struct xd_resource *res)
+{
+   const unsigned bpp = xd_tex_format(res->base.format)->bpp;
+   uint64_t off = 0;
+
+   for (unsigned l = 0; l <= res->base.last_level; ++l) {
+      res->level_offset[l] = off;
+      off += ALIGN_POT((uint64_t)bpp * xd_tex_level_pw(res, l) * xd_tex_level_ph(res, l), 128);
+   }
+   res->layer_stride = ALIGN_POT(off, off >= 16384 ? 16384 : 128);
+   return xd_tex_layers(res) > 1 ? res->layer_stride * xd_tex_layers(res) : off;
+}
+
+void
+xd_twiddle_masks(unsigned pw, unsigned ph, uint32_t *mx, uint32_t *my)
+{
+   const unsigned wl = util_logbase2(pw), hl = util_logbase2(ph);
+   unsigned pos = 0;
+
+   *mx = *my = 0;
+   for (unsigned i = 0; i < wl || i < hl; ++i) {
+      if (i < hl)
+         *my |= 1u << pos++;
+      if (i < wl)
+         *mx |= 1u << pos++;
+   }
+}
+
+uint32_t
+xd_pdep(uint32_t v, uint32_t m)
+{
+   uint32_t r = 0;
+
+   for (uint32_t b = 1; m; b <<= 1, m &= m - 1)
+      if (v & b)
+         r |= m & -m;
+   return r;
+}
+
+void
+xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *box,
+                uint8_t *lin, unsigned lin_stride, bool to_texture)
+{
+   const unsigned bpp = xd_tex_format(res->base.format)->bpp;
+   uint8_t *base = (uint8_t *)res->bo->map + res->level_offset[level] +
+                   (uint64_t)box->z * res->layer_stride;
+   uint32_t mx, my, *col = malloc(sizeof(uint32_t) * box->width);
+
+   if (!col)
+      return;
+   xd_twiddle_masks(xd_tex_level_pw(res, level), xd_tex_level_ph(res, level), &mx, &my);
+   for (int x = 0; x < box->width; ++x)
+      col[x] = xd_pdep(box->x + x, mx) * bpp;
+   for (int y = 0; y < box->height; ++y) {
+      uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp, *l = lin + (size_t)y * lin_stride;
+
+      for (int x = 0; x < box->width; ++x) {
+         if (to_texture)
+            memcpy(row + col[x], l + x * bpp, bpp);
+         else
+            memcpy(l + x * bpp, row + col[x], bpp);
+      }
+   }
+   free(col);
+}
+
+/* gallium's swizzle (X-W, 0, 1) to the image state's (0-3, 4 one, 5 zero) */
+static uint8_t
+hw_swizzle(unsigned s)
+{
+   return s == PIPE_SWIZZLE_0 ? 5 : s == PIPE_SWIZZLE_1 ? 4 : s;
+}
+
+void
+xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
+{
+   const struct xd_resource *res = xd_resource(v->base.texture);
+   const struct xd_tex_format *f = xd_tex_format(v->base.format);
+   const uint64_t levels = res->twiddled ? res->base.last_level + 1 : 1;
+   const uint64_t width = res->base.width0, height = res->base.height0;
+
+   const bool cube = res->base.target == PIPE_TEXTURE_CUBE;
+
+   w[0] = (cube ? 6 : 2) | (res->twiddled ? 1 << 3 : 0) | f->channels << 5 | f->type << 12 |
+          (uint64_t)v->swizzle[0] << 15 | (uint64_t)v->swizzle[1] << 18 |
+          (uint64_t)v->swizzle[2] << 21 | (uint64_t)v->swizzle[3] << 24 | (width - 1) << 27 |
+          (height - 1) << 41 | (levels - 1) << 59 | (uint64_t)(levels > 1) << 63;
+   w[1] = (res->bo->va >> 2) & 0x3ffffffffcull;
+   if (cube && res->layer_stride >= 16384)
+      w[1] |= 1ull << 62; /* faces 16 KiB aligned */
+   w[2] = 0;
+   if (!res->twiddled) {
+      w[1] |= (((uint64_t)res->stride << 42) + 0x3ffffc0000000000ull) & 0x3fffc00000000000ull;
+      w[1] |= 1ull << 63;
+      w[2] = ((uint64_t)res->stride * height) >> 4;
+   }
+}
+
+static uint64_t
+lod(float f)
+{
+   return f > 0 ? (uint64_t)MIN2(f * 64.0f, 896.0f) : 0;
+}
+
+static uint64_t
+wrap(unsigned m)
+{
+   switch (m) {
+   case PIPE_TEX_WRAP_REPEAT: return 1;
+   case PIPE_TEX_WRAP_MIRROR_REPEAT: return 2;
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return 3;
+   default: return 0; /* clamp to edge (GL's CLAMP and the mirror clamps too, so far) */
+   }
+}
+
+uint64_t
+xd_sampler_word(const struct pipe_sampler_state *ss)
+{
+   const bool mip = ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
+   /* without mipmaps the hardware samples level 0 whatever the LOD (as
+    * Metal's notMipmapped), which then only picks min or mag: iOS's 0-14 */
+   uint64_t w = lod(mip ? ss->min_lod : 0) | lod(mip ? ss->max_lod : 14) << 10;
+
+   if (ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR)
+      w |= 1 << 23;
+   if (ss->min_img_filter == PIPE_TEX_FILTER_LINEAR)
+      w |= 1 << 25;
+   if (ss->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST)
+      w |= 1 << 27;
+   else if (ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+      w |= 1 << 28;
+   w |= wrap(ss->wrap_s) << 29 | wrap(ss->wrap_t) << 32 | wrap(ss->wrap_r) << 35;
+   if (ss->unnormalized_coords)
+      w |= 1ull << 38;
+   return w | 0x300ull << 32; /* compare function 6, not enabled: iOS's default */
+}
+
+/*
+ * glGenerateMipmap: a box filter on the CPU (the textures are mapped
+ * coherently; iOS's driver has CPU downsamplers too), each level from the
+ * one above it.
+ */
+bool
+xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum pipe_format format,
+                   unsigned base_level, unsigned last_level, unsigned first_layer,
+                   unsigned last_layer)
+{
+   struct xd_resource *res = xd_resource(pres);
+
+   if (!res->twiddled || !res->bo->map || format != pres->format ||
+       last_layer >= xd_tex_layers(res))
+      return false;
+   if (xd_draw_uses(xd_context(pctx), pres))
+      xd_draw_flush(xd_context(pctx));
+   for (unsigned z = first_layer; z <= last_layer; ++z)
+   for (unsigned l = base_level + 1; l <= last_level; ++l) {
+      const unsigned sw = u_minify(pres->width0, l - 1), sh = u_minify(pres->height0, l - 1);
+      const unsigned dw = u_minify(pres->width0, l), dh = u_minify(pres->height0, l);
+      const unsigned bpp = xd_tex_format(format)->bpp;
+      uint8_t *src = malloc((size_t)sw * sh * bpp), *dst = malloc((size_t)dw * dh * bpp);
+      float *sf = malloc(sizeof(float) * 4 * sw * sh), *df = malloc(sizeof(float) * 4 * dw * dh);
+      struct pipe_box sbox = { .z = z, .width = sw, .height = sh, .depth = 1 };
+      struct pipe_box dbox = { .z = z, .width = dw, .height = dh, .depth = 1 };
+
+      if (!src || !dst || !sf || !df) {
+         free(src); free(dst); free(sf); free(df);
+         return false;
+      }
+      xd_tex_copy_box(res, l - 1, &sbox, src, sw * bpp, false);
+      util_format_unpack_rgba_rect(format, sf, sw * 16, src, sw * bpp, sw, sh);
+      for (unsigned y = 0; y < dh; ++y) {
+         const unsigned y0 = MIN2(2 * y, sh - 1), y1 = MIN2(2 * y + 1, sh - 1);
+         for (unsigned x = 0; x < dw; ++x) {
+            const unsigned x0 = MIN2(2 * x, sw - 1), x1 = MIN2(2 * x + 1, sw - 1);
+            for (unsigned c = 0; c < 4; ++c)
+               df[4 * (y * dw + x) + c] =
+                  (sf[4 * (y0 * sw + x0) + c] + sf[4 * (y0 * sw + x1) + c] +
+                   sf[4 * (y1 * sw + x0) + c] + sf[4 * (y1 * sw + x1) + c]) * 0.25f;
+         }
+         util_format_pack_rgba(format, dst + (size_t)y * dw * bpp, df + 4 * y * dw, dw);
+      }
+      xd_tex_copy_box(res, l, &dbox, dst, dw * bpp, true);
+      free(src); free(dst); free(sf); free(df);
+   }
+   return true;
+}

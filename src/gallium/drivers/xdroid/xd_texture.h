@@ -1,0 +1,78 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef XD_TEXTURE_H
+#define XD_TEXTURE_H
+
+#include "pipe/p_state.h"
+#include "xd_screen.h"
+
+#define XD_MAX_TEXTURES 16 /* per fragment shader */
+
+/* a sampled format: the image state's channels (bits 5-11, Asahi's codes)
+ * and type (bits 12-14), bytes per texel */
+struct xd_tex_format {
+   enum pipe_format format;
+   uint8_t channels, type, bpp;
+};
+
+const struct xd_tex_format *xd_tex_format(enum pipe_format f);
+
+static inline bool
+xd_format_sampled(enum pipe_format f)
+{
+   return xd_tex_format(f) != NULL;
+}
+
+/* a twiddled texture's levels (iOS's getLevelOffset): fills
+ * res->level_offset, returns the size */
+uint64_t xd_tex_layout(struct xd_resource *res);
+
+/* level l's padded (power of two) size */
+static inline unsigned
+xd_tex_level_pw(const struct xd_resource *res, unsigned l)
+{
+   unsigned p = util_next_power_of_two(res->base.width0) >> l;
+   return p ? p : 1;
+}
+
+static inline unsigned
+xd_tex_level_ph(const struct xd_resource *res, unsigned l)
+{
+   unsigned p = util_next_power_of_two(res->base.height0) >> l;
+   return p ? p : 1;
+}
+
+/* the address bits of x and y in a pw x ph twiddled level */
+void xd_twiddle_masks(unsigned pw, unsigned ph, uint32_t *mx, uint32_t *my);
+uint32_t xd_pdep(uint32_t v, uint32_t m);
+
+/* copy a box of level `level` between the texture and linear memory */
+void xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *box,
+                     uint8_t *lin, unsigned lin_stride, bool to_texture);
+
+/* a twiddled texture's layers: one per cube face */
+static inline unsigned
+xd_tex_layers(const struct xd_resource *res)
+{
+   return res->base.target == PIPE_TEXTURE_CUBE ? 6 : 1;
+}
+
+struct xd_sampler_view {
+   struct pipe_sampler_view base;
+   uint8_t swizzle[4]; /* the image state's: 0-3 a channel, 4 one, 5 zero */
+};
+
+/* the image state (24 bytes) of a view */
+void xd_image_state(const struct xd_sampler_view *v, uint64_t w[3]);
+
+/* the sampler word */
+uint64_t xd_sampler_word(const struct pipe_sampler_state *ss);
+
+bool xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres,
+                        enum pipe_format format, unsigned base_level, unsigned last_level,
+                        unsigned first_layer, unsigned last_layer);
+
+#endif

@@ -31,10 +31,13 @@
 #include "util/log.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "util/u_surface.h"
 #include "util/u_transfer.h"
 #include "util/u_upload_mgr.h"
 #include "xd_compiler.h"
+#include "util/format/u_format.h"
 #include "xd_screen.h"
+#include "xd_texture.h"
 
 #include "xd_context.h"
 
@@ -89,47 +92,35 @@ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned le
 
 /*
  * Twiddled textures go through a linear staging copy in the resource's own
- * format: read untwiddles (and converts from RGBA8), write converts and
- * twiddles at unmap.
+ * format: read untwiddles it, write twiddles it back at unmap.
  */
 struct xd_transfer {
    struct pipe_transfer base;
    uint8_t *staging;
 };
 
-static void
-xd_texel_convert(enum pipe_format f, uint8_t *dst, const uint8_t *src, bool to_storage)
-{
-   bool bgr = f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
-   bool x = f == PIPE_FORMAT_R8G8B8X8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
-
-   dst[0] = src[bgr ? 2 : 0];
-   dst[1] = src[1];
-   dst[2] = src[bgr ? 0 : 2];
-   dst[3] = x && to_storage ? 0xff : src[3];
-}
-
 static void *
-xd_twiddled_map(struct xd_resource *res, unsigned usage, const struct pipe_box *box,
-                struct pipe_transfer **out)
+xd_twiddled_map(struct xd_resource *res, unsigned level, unsigned usage,
+                const struct pipe_box *box, struct pipe_transfer **out)
 {
    struct xd_transfer *t = CALLOC_STRUCT(xd_transfer);
-   const uint8_t *bo = res->bo->map;
+   const unsigned bpp = xd_tex_format(res->base.format)->bpp;
 
    if (!t)
       return NULL;
-   t->staging = malloc((size_t)box->width * box->height * 4);
+   t->staging = malloc((size_t)box->width * box->height * bpp);
+   if (!t->staging) {
+      FREE(t);
+      return NULL;
+   }
    pipe_resource_reference(&t->base.resource, &res->base);
+   t->base.level = level;
    t->base.usage = usage;
    t->base.box = *box;
-   t->base.stride = box->width * 4;
+   t->base.stride = box->width * bpp;
    t->base.layer_stride = (uintptr_t)t->base.stride * box->height;
-   if (usage & PIPE_MAP_READ) {
-      for (int y = 0; y < box->height; ++y)
-         for (int x = 0; x < box->width; ++x)
-            xd_texel_convert(res->base.format, t->staging + 4 * (y * box->width + x),
-                             bo + 4 * xd_twiddle(box->x + x, box->y + y), false);
-   }
+   if (usage & PIPE_MAP_READ)
+      xd_tex_copy_box(res, level, box, t->staging, t->base.stride, false);
    *out = &t->base;
    return t->staging;
 }
@@ -137,16 +128,9 @@ xd_twiddled_map(struct xd_resource *res, unsigned usage, const struct pipe_box *
 static void
 xd_twiddled_unmap(struct xd_transfer *t)
 {
-   struct xd_resource *res = xd_resource(t->base.resource);
-   const struct pipe_box *box = &t->base.box;
-   uint8_t *bo = res->bo->map;
-
-   if (t->base.usage & PIPE_MAP_WRITE) {
-      for (int y = 0; y < box->height; ++y)
-         for (int x = 0; x < box->width; ++x)
-            xd_texel_convert(res->base.format, bo + 4 * xd_twiddle(box->x + x, box->y + y),
-                             t->staging + 4 * (y * box->width + x), true);
-   }
+   if (t->base.usage & PIPE_MAP_WRITE)
+      xd_tex_copy_box(xd_resource(t->base.resource), t->base.level, &t->base.box, t->staging,
+                      t->base.stride, true);
    free(t->staging);
 }
 
@@ -158,15 +142,19 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    struct xd_resource *res = xd_resource(pres);
    struct pipe_transfer *t;
 
-   if (level || box->z || box->depth > 1 || !res->bo->map)
+   if (box->depth > 1 || !res->bo->map)
       return NULL; /* imported buffers are not CPU-mapped */
    /* a recorded pass that samples a texture, or renders into a target,
     * runs first; other uploads leave the pass (and its tile depth) alone */
    if (res->twiddled) {
+      if (level > pres->last_level || box->z >= (int)xd_tex_layers(res))
+         return NULL;
       if ((usage & PIPE_MAP_WRITE) && xd_draw_uses(xd_context(pctx), pres))
          xd_draw_flush(xd_context(pctx));
-      return xd_twiddled_map(res, usage, box, out);
+      return xd_twiddled_map(res, level, usage, box, out);
    }
+   if (level || box->z)
+      return NULL;
    if (xd_draw_uses(xd_context(pctx), pres))
       xd_draw_flush(xd_context(pctx));
    t = CALLOC_STRUCT(pipe_transfer);
@@ -178,7 +166,8 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    t->stride = res->stride;
    t->layer_stride = (uintptr_t)res->stride * pres->height0;
    *out = t;
-   return (uint8_t *)res->bo->map + box->y * res->stride + box->x * 4;
+   return (uint8_t *)res->bo->map + box->y * res->stride +
+          box->x * util_format_get_blocksize(pres->format);
 }
 
 /* glBufferData on a buffer the pass reads: new storage, nothing to keep */
@@ -486,6 +475,10 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->buffer_unmap = xd_buffer_unmap;
    p->texture_map = xd_texture_map;
    p->texture_unmap = xd_texture_unmap;
+   p->generate_mipmap = xd_generate_mipmap;
+   /* st/mesa gathers a texture's levels with it: on the CPU, through the
+    * maps (twiddled levels untwiddled and twiddled again) */
+   p->resource_copy_region = util_resource_copy_region;
    p->texture_subdata = u_default_texture_subdata;
    p->resource_release = u_default_resource_release;
    p->buffer_subdata = u_default_buffer_subdata;

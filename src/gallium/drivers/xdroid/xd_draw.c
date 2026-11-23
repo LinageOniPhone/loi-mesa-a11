@@ -54,6 +54,7 @@
 #include "xd_compiler.h"
 #include "xd_context.h"
 #include "xd_gl.h"
+#include "xd_texture.h"
 
 struct xd_variant {
    struct xd_vertex_layout key;
@@ -100,13 +101,16 @@ struct xd_draw {
    uint32_t ispb[2];          /* stencil tests, pass type */
    uint32_t ispctl;
    float depth[2];            /* the viewport's z: translate, scale */
-   struct pipe_resource *tex; /* referenced until the pass is submitted */
+   unsigned ntex;             /* fragment textures and samplers */
+   struct pipe_resource *tex[XD_MAX_TEXTURES]; /* referenced until the pass is submitted */
+   uint64_t tex_state[XD_MAX_TEXTURES][3];
+   uint64_t sampler[XD_MAX_TEXTURES];
    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
-   uint64_t sampler;
    bool has_viewport;
    float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
 };
 
+/* iOS's sampler for the lab's textures (nearest, clamp) */
 #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
 
 /*
@@ -236,11 +240,25 @@ count_textures(nir_shader *nir)
 {
    unsigned n = 0;
 
+   /* the texture slots used: up to the last binding (compiler: the
+    * variable's binding is the texture and sampler index) */
    nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_image) {
       const struct glsl_type *t = glsl_without_array(var->type);
 
       if (glsl_type_is_sampler(t) || glsl_type_is_texture(t))
-         n += glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
+         n = MAX2(n, var->data.binding +
+                        (glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1));
+   }
+   /* OpenGL: the instructions' texture units */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               n = MAX3(n, tex->texture_index + 1, tex->sampler_index + 1);
+            }
+         }
+      }
    }
    return n;
 }
@@ -419,8 +437,8 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
       return NULL;
    }
    unsigned ntex = count_textures(nir);
-   if (ntex > 1 || (ntex && nir->info.stage != MESA_SHADER_FRAGMENT)) {
-      mesa_loge("xdroid: %u textures in a %s shader: one fragment texture so far", ntex,
+   if (ntex > XD_MAX_TEXTURES || (ntex && nir->info.stage != MESA_SHADER_FRAGMENT)) {
+      mesa_loge("xdroid: %u textures in a %s shader: up to 16, fragment shaders only so far", ntex,
                 nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
       ralloc_free(nir);
       ralloc_free(gl_fs);
@@ -516,27 +534,43 @@ xd_delete_state(struct pipe_context *pctx, void *cso)
    FREE(cso);
 }
 
-/* ---- textures and samplers (fragment slot 0) ---- */
+/* ---- textures and samplers (xd_texture.c) ---- */
 
 static struct pipe_sampler_view *
 xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
                        const struct pipe_sampler_view *templ)
 {
-   struct pipe_sampler_view *v;
+   struct xd_resource *res = xd_resource(tex);
+   const struct xd_tex_format *f = xd_tex_format(templ->format);
+   struct xd_sampler_view *v;
 
-   if (!xd_resource(tex)->twiddled) {
-      mesa_loge("xdroid: only sampled (twiddled RGBA8) textures can be viewed so far");
+   if (!f || tex->target != templ->target ||
+       (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE) ||
+       f->bpp != util_format_get_blocksize(tex->format) ||
+       (!res->twiddled && (res->stride & 15))) {
+      mesa_loge("xdroid: a view of %s as %s (target %u) is not supported yet",
+                util_format_name(tex->format), util_format_name(templ->format), templ->target);
       return NULL;
    }
-   v = CALLOC_STRUCT(pipe_sampler_view);
+   if (templ->u.tex.first_level)
+      mesa_logw("xdroid: views from level %u: level 0 used", templ->u.tex.first_level);
+   v = CALLOC_STRUCT(xd_sampler_view);
    if (!v)
       return NULL;
-   *v = *templ;
-   v->reference.count = 1;
-   v->texture = NULL;
-   pipe_resource_reference(&v->texture, tex);
-   v->context = pctx;
-   return v;
+   v->base = *templ;
+   v->base.reference.count = 1;
+   v->base.texture = NULL;
+   pipe_resource_reference(&v->base.texture, tex);
+   v->base.context = pctx;
+   /* the view's swizzle over the format's (the components' order in memory) */
+   const struct util_format_description *desc = util_format_description(templ->format);
+   const unsigned char vs[4] = { templ->swizzle_r, templ->swizzle_g, templ->swizzle_b,
+                                 templ->swizzle_a };
+   for (unsigned c = 0; c < 4; ++c) {
+      unsigned s = vs[c] <= PIPE_SWIZZLE_W ? desc->swizzle[vs[c]] : vs[c];
+      v->swizzle[c] = s == PIPE_SWIZZLE_0 ? 5 : s == PIPE_SWIZZLE_1 ? 4 : s;
+   }
+   return &v->base;
 }
 
 static void
@@ -554,23 +588,18 @@ xd_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader, unsign
 
    if (shader != MESA_SHADER_FRAGMENT)
       return;
-   if (start == 0 && num)
-      pipe_sampler_view_reference(&ctx->fs_view, views ? views[0] : NULL);
-   else if (start == 0 && unbind_trailing)
-      pipe_sampler_view_reference(&ctx->fs_view, NULL);
+   for (unsigned i = 0; i < num + unbind_trailing && start + i < XD_MAX_TEXTURES; ++i)
+      pipe_sampler_view_reference(&ctx->fs_views[start + i],
+                                  i < num && views ? views[i] : NULL);
 }
 
-/* nearest filtering and clamping only: the one sampler whose words are known */
 static void *
 xd_create_sampler_state(struct pipe_context *pctx, const struct pipe_sampler_state *ss)
 {
    uint64_t *w = MALLOC(sizeof(uint64_t));
 
-   if (ss->min_img_filter != PIPE_TEX_FILTER_NEAREST ||
-       ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST ||
-       ss->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE || ss->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE)
-      mesa_logw("xdroid: sampler with linear filtering or wrapping: nearest and clamp so far");
-   *w = XD_SAMPLER_NEAREST_CLAMP;
+   if (w)
+      *w = xd_sampler_word(ss);
    return w;
 }
 
@@ -578,8 +607,11 @@ static void
 xd_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader, unsigned start,
                        unsigned num, void **samplers)
 {
-   if (shader == MESA_SHADER_FRAGMENT && start == 0 && num)
-      xd_context(pctx)->fs_sampler = samplers && samplers[0] ? *(uint64_t *)samplers[0] : 0;
+   if (shader != MESA_SHADER_FRAGMENT)
+      return;
+   for (unsigned i = 0; i < num && start + i < XD_MAX_TEXTURES; ++i)
+      xd_context(pctx)->fs_samplers[start + i] =
+         samplers && samplers[i] ? *(uint64_t *)samplers[i] : 0;
 }
 
 static void
@@ -588,6 +620,12 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    struct xd_context *ctx = xd_context(pctx);
    struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
 
+   /* twiddled textures: the render job stores linear images only so far */
+   if (t && xd_resource(t)->twiddled) {
+      mesa_loge("xdroid: rendering into a sampled (twiddled) texture is not supported yet: "
+                "its draws are dropped");
+      t = NULL;
+   }
    if (t != ctx->target || fb->zsbuf.texture != ctx->zs)
       xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, t);
@@ -655,9 +693,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                 ctx->fs->nvary);
       return;
    }
-   if (ctx->fs->ntex && !ctx->fs_view) {
-      mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
-      return;
+   for (unsigned t = 0; t < ctx->fs->ntex; ++t) {
+      if (!ctx->fs_views[t]) {
+         mesa_loge("xdroid: the fragment shader samples texture %u, but none is bound", t);
+         return;
+      }
    }
 
    /*
@@ -788,7 +828,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
          .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
          .count = draws[i].count, .cull = ctx->cull, .flat_last = ctx->flat_last,
-         .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
+         .ntex = ctx->fs->ntex,
          .has_viewport = ctx->has_viewport,
          .vp = { ctx->viewport.translate[0], ctx->viewport.scale[0],
                  ctx->viewport.translate[1], ctx->viewport.scale[1] },
@@ -824,8 +864,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       } else if (draws[i].start) {
          continue; /* the hardware's index list counts from vertex 0 */
       }
-      if (ctx->fs->ntex)
-         pipe_resource_reference(&d.tex, ctx->fs_view->texture);
+      for (unsigned t = 0; t < d.ntex; ++t) {
+         pipe_resource_reference(&d.tex[t], ctx->fs_views[t]->texture);
+         xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
+         d.sampler[t] = ctx->fs_samplers[t] ? ctx->fs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP;
+      }
       util_dynarray_append(&ctx->draws, struct xd_draw, d);
    }
 }
@@ -845,11 +888,13 @@ put64(uint8_t *p, uint64_t v)
 }
 
 #define USC_PER_DRAW   0x100 /* vertex state program, fragment state program, varying block */
-#define PPP_PER_DRAW   0x600 /* PPP chunks (0x100), vertex (0x100) and fragment (0x300) constants,
-                              * texture state and sampler (0x500; the loads may read 128 bytes) */
+#define PPP_PER_DRAW   0x800 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
+                              * texture states (0x500, 24 bytes each) and samplers (0x680,
+                              * 8 bytes each) */
 #define PPP_VCB        0x100
 #define PPP_FCB        0x300
 #define PPP_TEX        0x500
+#define PPP_SAMPLER    0x680
 
 /*
  * A stage's constants into uniform registers: one load per 32 words
@@ -952,18 +997,28 @@ xd_draw_flush(struct xd_context *ctx)
 
       /* the fragment state program: texture state and sampler first */
       off = 0x40;
-      if (dr->tex) {
-         struct xd_resource *t = xd_resource(dr->tex);
-         uint64_t ts_va = stream->va + pbase + PPP_TEX, w = dr->tex->width0, h = dr->tex->height0;
+      /* iOS's loads (ESLStateLoadEncoder::addImageStateDMA and its sampler
+       * counterpart, whose count iOS derives from the size in 32-bit words
+       * halved): opcode | first << 8 | count << 20 | address >> 2 << 26,
+       * image states 24 bytes apart, samplers 8 (measured: with 16 the
+       * second sampler read the gap) */
+      if (dr->ntex) {
+         uint64_t ts_va = stream->va + pbase + PPP_TEX, ss_va = stream->va + pbase + PPP_SAMPLER;
 
-         put64(pp + PPP_TEX, 0x0344050aull | (w - 1) << 27 | (h - 1) << 41);
-         put64(pp + PPP_TEX + 0x08, t->bo->va >> 2);
-         put64(pp + PPP_TEX + 0x10, 0);
-         put64(pp + PPP_TEX + 0x18, dr->sampler);
-         put64(u + off, 0x00100017ull | (ts_va >> 2) << 26);
+         for (unsigned t = 0; t < dr->ntex; ++t) {
+            for (unsigned k = 0; k < 3; ++k)
+               put64(pp + PPP_TEX + 24 * t + 8 * k, dr->tex_state[t][k]);
+            put64(pp + PPP_SAMPLER + 8 * t, dr->sampler[t]);
+         }
+         put64(u + off, 0x17 | (uint64_t)dr->ntex << 20 | (ts_va >> 2) << 26);
          off += 8;
-         put64(u + off, 0x00100013ull | ((ts_va + 0x18) >> 2) << 26);
+         put64(u + off, 0x13 | (uint64_t)dr->ntex << 20 | (ss_va >> 2) << 26);
          off += 8;
+         if (xd_trace())
+            for (unsigned t = 0; t < dr->ntex; ++t)
+               fprintf(stderr, "xdroid: draw %u: texture %u state %016" PRIx64 " %016" PRIx64
+                       " %016" PRIx64 ", sampler %016" PRIx64 "\n", d, t, dr->tex_state[t][0],
+                       dr->tex_state[t][1], dr->tex_state[t][2], dr->sampler[t]);
       }
       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
@@ -1000,7 +1055,7 @@ xd_draw_flush(struct xd_context *ctx)
          { 0x000c0000, varying_counts(dr->fs), 0 },
          /* resource counts: uniform registers / 32 (at least 1), textures / 8, samplers / 4 */
          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
-                          (dr->tex ? 1 << 4 | 1 << 9 : 0),
+                          DIV_ROUND_UP(dr->ntex, 8) << 4 | DIV_ROUND_UP(dr->ntex, 4) << 9,
            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
@@ -1157,7 +1212,8 @@ out:
    xd_bo_destroy(dev, usc);
    xd_bo_destroy(dev, stream);
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
-      pipe_resource_reference(&dr->tex, NULL);
+      for (unsigned t = 0; t < dr->ntex; ++t)
+         pipe_resource_reference(&dr->tex[t], NULL);
       pipe_resource_reference(&dr->ib, NULL);
    }
    util_dynarray_clear(&ctx->draws);
@@ -1183,7 +1239,10 @@ xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
    if (pres == ctx->target && (ctx->draws.size || ctx->clear))
       return true;
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
-      if (dr->tex == pres || dr->ib == pres)
+      for (unsigned t = 0; t < dr->ntex; ++t)
+         if (dr->tex[t] == pres)
+            return true;
+      if (dr->ib == pres)
          return true;
    }
    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
@@ -1228,7 +1287,8 @@ xd_draw_fini(struct xd_context *ctx)
    xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, NULL);
    pipe_resource_reference(&ctx->zs, NULL);
-   pipe_sampler_view_reference(&ctx->fs_view, NULL);
+   for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t)
+      pipe_sampler_view_reference(&ctx->fs_views[t], NULL);
    util_dynarray_fini(&ctx->draws);
    util_dynarray_fini(&ctx->pass_bufs);
    util_dynarray_fini(&ctx->retired);

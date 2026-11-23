@@ -1648,6 +1648,12 @@ select_tex(struct isel *c, nir_tex_instr *tex)
    nir_instr *user = &tex->instr;
    int T = tex_binding(tex, nir_tex_src_texture_deref);
    int S = tex_binding(tex, nir_tex_src_sampler_deref);
+   /* OpenGL (st/mesa): the texture unit as the instruction's own index */
+   if (T < 0 && nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) < 0)
+      T = tex->texture_index;
+   if (S < 0 && nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) < 0 &&
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) < 0)
+      S = tex->sampler_index;
    if (S < 0)
       S = T;
    if (T < 0 || T > 15 || S > 15) {

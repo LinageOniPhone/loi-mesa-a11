@@ -39,8 +39,8 @@ struct xd_context {
    struct xd_gfx_shader *vs, *fs;
    unsigned cull;                   /* PPP_CTRL cull mode */
    bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
-   struct pipe_sampler_view *fs_view; /* fragment texture 0 */
-   uint64_t fs_sampler;             /* fragment sampler 0's words */
+   struct pipe_sampler_view *fs_views[16]; /* fragment textures */
+   uint64_t fs_samplers[16];        /* fragment samplers' words (0: none bound) */
 
    /* GL state (xd_state.c): kept for the draw path, much of it not used yet */
    struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];

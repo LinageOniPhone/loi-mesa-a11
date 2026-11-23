@@ -24,8 +24,11 @@ struct xd_screen {
 struct xd_resource {
    struct pipe_resource base;
    struct xd_bo *bo;
-   unsigned stride; /* render targets: bytes per row, rows of a multiple of 4 pixels */
-   bool twiddled;   /* sampled textures: RGBA8 texels in Morton order, y bit first */
+   unsigned stride; /* linear images: bytes per row (render targets: rows of a multiple of
+                     * 4 pixels) */
+   bool twiddled;   /* sampled textures: twiddled levels (xd_texture.c) */
+   uint64_t level_offset[16];
+   uint64_t layer_stride; /* twiddled cube maps: one face's levels */
    /* depth buffers (32-bit float, 32x32 tiles, whatever the format): */
    bool depth_valid;     /* the memory holds depth a pass stored */
    uint32_t depth_clear; /* else the depth a pass starts at (IEEE single; depth16: 0-0xffff) */
@@ -34,35 +37,6 @@ struct xd_resource {
    bool stencil_valid;
    uint8_t stencil_clear;
 };
-
-/*
- * Sampled textures: square, power of two, stored as RGBA8 (iOS's 0x44050a
- * texture state; other 8-bit RGBA orders are converted on upload). The
- * twiddling of other sizes and other texel formats is not known yet.
- */
-static inline bool
-xd_format_sampled(enum pipe_format f)
-{
-   return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
-          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
-}
-
-static inline bool
-xd_size_sampled(unsigned w, unsigned h)
-{
-   return w == h && util_is_power_of_two_nonzero(w) && w <= 4096;
-}
-
-/* Morton order, y bit first (iOS's texture upload, the lab's twiddled target) */
-static inline unsigned
-xd_twiddle(unsigned x, unsigned y)
-{
-   unsigned i = 0;
-
-   for (unsigned b = 0; b < 12; ++b)
-      i |= ((y >> b) & 1) << (2 * b) | ((x >> b) & 1) << (2 * b + 1);
-   return i;
-}
 
 /* the render-target formats the kernel's render job stores (its format 1: BGRA8) */
 static inline bool

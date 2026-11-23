@@ -13,6 +13,7 @@ libxdroidgallium = static_library(
     'xd_gl.c',
     'xd_screen.c',
     'xd_state.c',
+    'xd_texture.c',
   ),
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_xdroid],
   dependencies : [idep_nir, idep_mesautil],
