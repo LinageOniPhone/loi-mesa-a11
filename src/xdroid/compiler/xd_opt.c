@@ -166,6 +166,9 @@ xd_coalesce(struct xd_shader *s)
        * a vector); it may read x itself */
       if (!ok || d < 0 || ins[d].dst.offset != 0 || ins[d].dst.bits != I->dst.bits)
          continue;
+      /* a value with a lowest allowed half (flat varying reads) keeps it */
+      if (s->ssa_min[v])
+         continue;
       ins[d].dst.index = x;
       ins[d].dst.offset = xo;
       defs[x]++;

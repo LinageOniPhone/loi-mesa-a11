@@ -71,7 +71,10 @@ struct isel {
     * fragment colour's components, vertex_id */
    mesa_shader_stage stage;
    uint8_t io_slot[VARYING_SLOT_MAX], io_count[VARYING_SLOT_MAX];
-   struct val vary[VARYING_SLOT_MAX]; /* a fragment input read into registers */
+   uint8_t io_mode[VARYING_SLOT_MAX], io_flags[VARYING_SLOT_MAX]; /* LD_VAR mode, tt */
+   /* a fragment input read into registers: whole (32/16-bit components), or
+    * per component (flat) */
+   struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
    struct val *color[4];
    int vertex_id;
    int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
@@ -145,6 +148,8 @@ new_ssa(struct isel *c, unsigned bits)
    s->ssa_bits[i] = reg_bits(bits);
    s->ssa_fixed = realloc(s->ssa_fixed, s->nr_ssa * sizeof(int16_t));
    s->ssa_fixed[i] = -1;
+   s->ssa_min = realloc(s->ssa_min, s->nr_ssa);
+   s->ssa_min[i] = 0;
    return i;
 }
 
@@ -288,7 +293,8 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
       if (!cached(c, v)) {
          if (v->sr == 2) {
             /* z: a varying slot of its own, read without perspective */
-            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->z_slot, .mode = 1};
+            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->z_slot, .mode = 1,
+                               .format = 32};
             set_cached(c, v, push_def(c, &t, 32));
          } else if (v->sr < 2) {
             struct xd_ins g = {.op = XD_OP_GET_SR, .sr = 80 + v->sr};
@@ -1056,7 +1062,7 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       unsigned comp = nir_intrinsic_component(intr);
       struct val *v = get_val(c, val_of(c, intr->src[0].ssa, 0), user);
       unsigned obits = nir_src_bit_size(intr->src[0]);
-      if ((obits != 32 && !(obits == 16 && c->stage == MESA_SHADER_FRAGMENT)) ||
+      if ((obits != 32 && obits != 16) ||
           !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1])) {
          fail(c, user, "output layout");
          return;
@@ -1071,33 +1077,59 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       }
       struct xd_ins t = {.op = XD_OP_ST_VAR, .nr_srcs = 1,
                          .slot = c->io_slot[sem.location] + comp};
-      t.src[0] = reg_of(c, v, user);
+      if (obits == 16) {
+         /* half varyings travel as 32-bit floats, as Apple's (rounded to
+          * fp16 and widened) */
+         struct xd_ins w = {.op = XD_OP_FADD, .nr_srcs = 2};
+         w.src[0] = fp_operand(c, v, false, user);
+         w.src[1] = xd_imm(0x80, 32);
+         t.src[0] = xd_ssa(push_def(c, &w, 32), 32);
+      } else {
+         t.src[0] = reg_of(c, v, user);
+      }
       push(c, &t);
       return;
    }
 
    case nir_intrinsic_load_input: {
       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-      if (c->stage != MESA_SHADER_FRAGMENT || intr->def.bit_size != 32 ||
+      unsigned bits = intr->def.bit_size;
+      if (c->stage != MESA_SHADER_FRAGMENT || (bits != 32 && bits != 16) ||
           intr->def.num_components != 1 || !nir_src_is_const(intr->src[0]) ||
           nir_src_as_uint(intr->src[0])) {
          fail(c, user, "input");
          return;
       }
-      /* the whole varying in one instruction (up to 4 components), as
-       * Apple's code; reused in this region and the ones nested in it */
-      unsigned loc = sem.location, n = c->io_count[loc];
+      unsigned loc = sem.location, n = c->io_count[loc], comp = nir_intrinsic_component(intr);
       if (n < 1 || n > 4) {
          fail(c, user, "input size");
          return;
       }
-      struct val *v = &c->vary[loc];
-      if (!cached(c, v)) {
-         struct xd_ins t = {.op = XD_OP_LD_VAR, .count = n, .slot = c->io_slot[loc]};
-         set_cached(c, v, push_def(c, &t, 32 * n));
+      unsigned mode = c->io_mode[loc];
+      if (mode == 2) {
+         /* flat: one component per read, as Apple's code (91) */
+         struct val *v = &c->vary_c[loc][comp];
+         if (!cached(c, v)) {
+            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->io_slot[loc] + comp,
+                               .mode = 2, .format = bits};
+            unsigned d = push_def(c, &t, bits);
+            c->s->ssa_min[d] = 4; /* the field is the destination - 4 halves */
+            set_cached(c, v, d);
+         }
+         *val_of(c, &intr->def, 0) = ssa_val(v->moved, bits);
+         return;
       }
-      struct val r = ssa_val(v->moved, 32);
-      r.offset = 2 * nir_intrinsic_component(intr);
+      /* the whole varying in one instruction (up to 4 components), as
+       * Apple's code; 16-bit components (half varyings) are read converted;
+       * reused in this region and the ones nested in it */
+      struct val *v = &c->vary[loc][bits == 16];
+      if (!cached(c, v)) {
+         struct xd_ins t = {.op = XD_OP_LD_VAR, .count = n, .slot = c->io_slot[loc],
+                            .mode = mode, .tt = c->io_flags[loc], .format = bits};
+         set_cached(c, v, push_def(c, &t, bits * n));
+      }
+      struct val r = ssa_val(v->moved, bits);
+      r.offset = (bits / 16) * comp;
       *val_of(c, &intr->def, 0) = r;
       return;
    }
@@ -1741,9 +1773,16 @@ xd_select(nir_shader *nir, struct xd_shader *s)
                   z |= nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4;
             }
          }
-         s->frag_w = false;
-         nir_foreach_variable_with_modes(var, nir, nir_var_shader_in)
-            s->frag_w |= var->data.location >= VARYING_SLOT_VAR0;
+         /* w: only with perspective varyings (flat or noperspective alone:
+          * the varyings start at slot 0, Apple's flatonly/noperonly) */
+         s->frag_w = s->frag_vary = false;
+         nir_foreach_variable_with_modes(var, nir, nir_var_shader_in) {
+            if (var->data.location < VARYING_SLOT_VAR0)
+               continue;
+            s->frag_vary = true;
+            s->frag_w |= var->data.interpolation != INTERP_MODE_FLAT &&
+                         var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
+         }
          next = s->frag_w ? 1 : 0;
          if (z)
             c.z_slot = next++;
@@ -1753,7 +1792,13 @@ xd_select(nir_shader *nir, struct xd_shader *s)
             if (var->data.location == (int)loc) {
                c.io_slot[loc] = next;
                c.io_count[loc] = glsl_get_components(var->type);
-               c.vary[loc] = (struct val){.kind = VAL_NONE, .moved = -1};
+               c.io_mode[loc] = var->data.interpolation == INTERP_MODE_FLAT ? 2
+                                : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ? 1 : 0;
+               c.io_flags[loc] = var->data.sample ? 0x01 : var->data.centroid ? 0x02 : 0;
+               for (unsigned k = 0; k < 2; ++k)
+                  c.vary[loc][k] = (struct val){.kind = VAL_NONE, .moved = -1};
+               for (unsigned k = 0; k < 4; ++k)
+                  c.vary_c[loc][k] = (struct val){.kind = VAL_NONE, .moved = -1};
                next += c.io_count[loc];
             }
          }

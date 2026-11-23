@@ -251,15 +251,27 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
           * 32-bit components), byte 2 = count << 6 (4 = 0) | slot; with a w
           * slot the first read in the program is the 8-byte form, as
           * Apple's (51 02 01 80 00 00 10 00; without w: 11 12 40 00) */
+         /* the first read of a pipeline with varyings, and centroid or
+          * per-sample reads, in the long form: byte 6 = 10 (first) | 02
+          * centroid | 01 sample (Apple: 51 02 01 80 00 00 12 00) */
          check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
                I->count >= 1 && I->count <= 4);
-         uint64_t raw = (I->mode == 1 ? 0x11 : 0x51) | 0x200 |
-                        ((uint64_t)(I->dst.index & 0x3f) << 10) |
+         static const uint8_t ops[] = {0x51, 0x11, 0x91};
+         /* flat reads (91) name their destination 4 halves lower: r2 is 0
+          * (Apple's flatfirst: 91 1a 41 00 writes r5) */
+         unsigned dh = I->dst.index;
+         if (I->mode == 2) {
+            check(dh >= 4);
+            dh -= 4;
+         }
+         uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
+                        ((uint64_t)(dh & 0x3f) << 10) |
                         ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
-         if (first_var && s->frag_w) {
-            raw |= (0x80ull << 24) | (0x10ull << 48);
+         unsigned flags = I->tt | (first_var && s->frag_vary ? 0x10 : 0);
+         first_var = false;
+         if (flags) {
+            raw |= (0x80ull << 24) | ((uint64_t)flags << 48);
             put(out, raw, 8);
-            first_var = false;
          } else {
             put(out, raw, 4);
          }

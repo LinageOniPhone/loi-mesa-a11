@@ -82,8 +82,9 @@ enum xd_op {
    /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
    XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
    XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
-   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32-bit each);
-                    * mode 1: linear (z), else perspective */
+   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32- or 16-bit
+                    * components: format); mode 0 perspective (51), 1 linear
+                    * (11, z), 2 flat (91); tt = centroid 02 / sample 01 */
    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
@@ -143,13 +144,16 @@ struct xd_shader {
    unsigned nr_ssa;
    uint8_t *ssa_bits;  /* size of each SSA value */
    int16_t *ssa_fixed; /* its register (first half) if fixed, else -1 */
+   uint8_t *ssa_min;   /* its lowest allowed half (flat varying reads: 4) */
    uint32_t *ssa_reg;  /* after allocation: its first half */
    unsigned max_half;  /* registers used, in halves */
    unsigned reserved;  /* halves 0..reserved-1 not allocated (r0: the
                         * execution-mask counter in shaders with control
                         * flow) */
    unsigned nr_labels;
-   bool frag_w;        /* fragment: slot 0 is w (there are varyings) */
+   bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
+   bool frag_vary;     /* fragment: there are varyings (the first read is
+                        * marked) */
    FILE *debug;
 };
 

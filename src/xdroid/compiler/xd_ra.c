@@ -242,7 +242,7 @@ xd_allocate(struct xd_shader *s)
             continue;
          }
          unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
-         unsigned first = ALIGN_POT(s->reserved, align);
+         unsigned first = ALIGN_POT(MAX2(s->reserved, s->ssa_min[v]), align);
          unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
          unsigned found = ~0u;
          /* a half is free if its owner's interval ended before this one
