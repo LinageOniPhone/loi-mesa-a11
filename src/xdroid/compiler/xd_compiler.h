@@ -1,0 +1,133 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * x-droid's compiler for the Apple A11 GPU (G10): NIR in, A11 machine code
+ * out. The instruction set is documented in x-droid's docs/G10-ISA.md; the
+ * driver's design in docs/MESA-G10.md.
+ */
+
+#ifndef XD_COMPILER_H
+#define XD_COMPILER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "compiler/nir/nir.h"
+#include "util/u_dynarray.h"
+
+/* Registers are counted in 16-bit halves. A source field addresses halves
+ * 0-63 (32 full registers) without the long forms' extension bits, which
+ * this compiler does not use yet. */
+#define XD_NUM_HALVES 64
+
+enum xd_ref_kind {
+   XD_REF_NONE = 0,
+   XD_REF_SSA,     /* virtual register, before allocation */
+   XD_REF_REG,     /* physical register: index = half */
+   XD_REF_IMM,     /* immediate: imm */
+   XD_REF_UNIFORM, /* uniform register: index = half */
+};
+
+typedef struct {
+   uint8_t kind;
+   uint8_t bits; /* 16, 32 or 64 */
+   bool neg, abs;
+   uint32_t index;
+   uint32_t imm;
+} xd_ref;
+
+enum xd_op {
+   XD_OP_FADD,
+   XD_OP_FMUL,
+   XD_OP_FFMA,
+   XD_OP_FOP,      /* single-operand fp; fop = operation number */
+   XD_OP_IADD,     /* D = A + (B << shift), sizes from the operands */
+   XD_OP_IMUL,     /* D = A * B (32-bit) */
+   XD_OP_BITOP,    /* D = tt(A, B) */
+   XD_OP_MOV_IMM,  /* D = imm */
+   XD_OP_MOV_U,    /* D = uniform (32-bit) */
+   XD_OP_GET_SR,   /* D = special register sr */
+   XD_OP_LOAD,     /* D = memory[A + O] (device) */
+   XD_OP_STORE,    /* memory[A + O] = src 0 (device) */
+   XD_OP_WAIT,
+   XD_OP_STOP,
+};
+
+/* Memory formats (G13 numbering, which the A11 shares) */
+enum xd_format {
+   XD_FORMAT_I8 = 0,
+   XD_FORMAT_I16 = 1,
+   XD_FORMAT_I32 = 2,
+};
+
+struct xd_ins {
+   enum xd_op op;
+   xd_ref dst;
+   xd_ref src[4];
+   unsigned nr_srcs;
+
+   bool sat;
+   uint8_t fop, sr, tt, shift;
+   bool b_sext; /* iadd: B sign-extended to the destination's size */
+
+   /* memory: base = src[mem_base], offset = src[mem_base + 1] (scaled by
+    * the format's size << shift), data = dst (load) or src[0] (store) */
+   uint8_t format, mask;
+};
+
+struct xd_shader {
+   struct util_dynarray ins; /* struct xd_ins */
+   unsigned nr_ssa;
+   uint8_t *ssa_bits;  /* size of each SSA value */
+   uint32_t *ssa_reg;  /* after allocation: its first half */
+   unsigned max_half;  /* registers used, in halves */
+   FILE *debug;
+};
+
+#define xd_foreach_ins(s, I) util_dynarray_foreach(&(s)->ins, struct xd_ins, I)
+
+/* xd_compile.c */
+struct xd_binary {
+   uint8_t *code;
+   unsigned size;
+   unsigned nr_halves;
+};
+
+void xd_preprocess_nir(nir_shader *nir);
+bool xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug);
+extern const nir_shader_compiler_options xd_nir_options;
+
+/* xd_isel.c */
+bool xd_select(nir_shader *nir, struct xd_shader *s);
+
+/* xd_ra.c */
+bool xd_allocate(struct xd_shader *s);
+void xd_insert_waits(struct xd_shader *s);
+
+/* xd_pack.c */
+bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
+
+/* xd_print.c */
+void xd_print(struct xd_shader *s, FILE *fp);
+
+static inline xd_ref
+xd_ssa(unsigned index, unsigned bits)
+{
+   return (xd_ref){.kind = XD_REF_SSA, .bits = bits, .index = index};
+}
+
+static inline xd_ref
+xd_imm(uint32_t v, unsigned bits)
+{
+   return (xd_ref){.kind = XD_REF_IMM, .bits = bits, .imm = v};
+}
+
+static inline xd_ref
+xd_uniform(unsigned half, unsigned bits)
+{
+   return (xd_ref){.kind = XD_REF_UNIFORM, .bits = bits, .index = half};
+}
+
+#endif

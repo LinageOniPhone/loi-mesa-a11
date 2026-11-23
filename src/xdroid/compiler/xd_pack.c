@@ -1,0 +1,237 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Packing xd_ins (after register allocation) into A11 machine code. Field
+ * layouts: x-droid's docs/G10-ISA.md (reference implementation:
+ * tools/re/g10enc.py). Bit 0 is the first byte's lowest bit.
+ */
+
+#include "xd_compiler.h"
+
+static void
+put(struct util_dynarray *out, uint64_t raw, unsigned bytes)
+{
+   memcpy(util_dynarray_grow_bytes(out, 1, bytes), &raw, bytes);
+}
+
+static bool ok;
+
+#define check(cond)                                                            \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "xd: cannot pack (%s)\n", #cond);                     \
+         ok = false;                                                           \
+      }                                                                        \
+   } while (0)
+
+/* One-byte source: register (halves) in 5:0 with the hint "register" (1) in
+ * 7:6, or an 8-bit immediate's low 6 bits with hint 0 (*hi gets 7:6). */
+static unsigned
+src_byte(xd_ref r, unsigned *hi)
+{
+   *hi = 0;
+   if (r.kind == XD_REF_IMM) {
+      check(r.imm < 0x100);
+      *hi = (r.imm >> 6) & 3;
+      return r.imm & 0x3f;
+   }
+   check(r.kind == XD_REF_REG && r.index < XD_NUM_HALVES);
+   return (r.index & 0x3f) | (1 << 6);
+}
+
+static unsigned
+src_small(xd_ref r)
+{
+   unsigned hi;
+   unsigned b = src_byte(r, &hi);
+   check(hi == 0);
+   return b;
+}
+
+static bool
+reg32(xd_ref r)
+{
+   return r.kind == XD_REF_REG && r.bits >= 32;
+}
+
+/* fp modifier bits for one source: abs, neg, 32-bit register */
+static unsigned
+fmods(xd_ref r)
+{
+   return (r.abs ? 1 : 0) | (r.neg ? 2 : 0) | (reg32(r) ? 4 : 0);
+}
+
+static unsigned
+isize(xd_ref r)
+{
+   if (r.kind == XD_REF_IMM)
+      return 0;
+   return r.bits == 64 ? 2 : r.bits == 32 ? 1 : 0;
+}
+
+/* ALU header: class/operation byte, bit 8 = 32-bit result (fp), the
+ * destination in bits 15:10 */
+static uint64_t
+header(unsigned op, xd_ref d, bool size_bit)
+{
+   check(d.kind == XD_REF_REG && d.index < XD_NUM_HALVES);
+   return op | ((size_bit && d.bits >= 32) ? 0x100 : 0) | ((d.index & 0x3f) << 10);
+}
+
+static void
+pack_mem(struct util_dynarray *out, struct xd_ins *I)
+{
+   bool store = I->op == XD_OP_STORE;
+   xd_ref data = store ? I->src[0] : I->dst;
+   xd_ref base = store ? I->src[1] : I->src[0];
+   xd_ref off = store ? I->src[2] : I->src[1];
+
+   check(data.kind == XD_REF_REG);
+   check(base.bits == 64 && (base.kind == XD_REF_REG || base.kind == XD_REF_UNIFORM));
+   check(off.kind == XD_REF_IMM && off.imm < 0x10000);
+
+   uint64_t R = data.index, A = base.index, O = off.imm, F = I->format;
+   uint64_t raw = (store ? 0x45 : 0x05) | ((F & 7) << 7) | ((R & 0x3f) << 10) |
+                  ((A & 0xf) << 16) | ((O & 0xf) << 20) |
+                  (1ull << 24) |                     /* offset: immediate */
+                  ((store ? 0ull : 1ull) << 26) |    /* set on loads */
+                  ((base.kind == XD_REF_UNIFORM ? 1ull : 0ull) << 27) |
+                  (((O >> 4) & 0xf) << 32) | (((A >> 4) & 0xf) << 36) |
+                  (((R >> 6) & 3) << 40) | ((uint64_t)I->shift << 42) |
+                  (4ull << 44) | (1ull << 47) |      /* as Apple's A11 code */
+                  ((F >> 3) << 48) | ((data.bits >= 32 ? 1ull : 0ull) << 49) |
+                  ((uint64_t)(I->mask & 0xf) << 52) | ((O >> 8) << 56);
+   put(out, raw, 8);
+}
+
+bool
+xd_pack(struct xd_shader *s, struct util_dynarray *out)
+{
+   ok = true;
+
+   xd_foreach_ins(s, I) {
+      unsigned hi;
+      switch (I->op) {
+      case XD_OP_FADD:
+      case XD_OP_FMUL:
+      case XD_OP_FFMA: {
+         unsigned sel = I->op == XD_OP_FADD ? 0x8 : I->op == XD_OP_FMUL ? 0x4 : 0xc;
+         unsigned a = src_small(I->src[0]);
+         unsigned b = src_byte(I->src[1], &hi);
+         uint64_t raw = header((sel << 4) | 0xa, I->dst, true) |
+                        ((uint64_t)a << 16) | ((uint64_t)b << 24);
+         raw |= (uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) |
+                           (I->sat ? 0x40 : 0))
+                << 32;
+         if (I->op == XD_OP_FFMA) {
+            /* C at byte 5, its modifiers at byte 6; an immediate B keeps its
+             * bits 7:6 in 61:60 (Apple: ca 11 c4 0c 04 c6 04 10 = 3.5) */
+            raw |= (uint64_t)src_small(I->src[2]) << 40;
+            raw |= (uint64_t)fmods(I->src[2]) << 48;
+            raw |= (uint64_t)hi << 60;
+            put(out, raw, 8);
+         } else {
+            raw |= (uint64_t)hi << 44;
+            put(out, raw, 6);
+         }
+         break;
+      }
+
+      case XD_OP_FOP: {
+         check(!I->src[0].abs && !I->src[0].neg);
+         uint64_t raw = header(0x0a, I->dst, true) |
+                        ((uint64_t)src_small(I->src[0]) << 16) |
+                        ((reg32(I->src[0]) ? 1ull : 0ull) << 26) |
+                        ((uint64_t)(I->fop & 0xf) << 27);
+         put(out, raw, 4);
+         break;
+      }
+
+      case XD_OP_IADD: {
+         xd_ref B = I->src[1];
+         bool sub = B.neg;
+         unsigned a = src_small(I->src[0]);
+         unsigned b = src_byte(B, &hi);
+         check(!(I->b_sext && hi));
+         check(I->shift <= 4);
+         uint64_t raw = header(sub ? 0x4e : 0x0e, I->dst, false) |
+                        ((uint64_t)a << 16) | ((uint64_t)b << 24);
+         raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2) | (isize(B) << 4))
+                << 32;
+         raw |= ((uint64_t)I->shift << 40) |
+                ((uint64_t)(I->b_sext ? 1 : hi) << 44);
+         put(out, raw, 6);
+         break;
+      }
+
+      case XD_OP_IMUL: {
+         check(I->dst.bits == 32);
+         uint64_t raw = header(0x8e, I->dst, false) |
+                        ((uint64_t)src_small(I->src[0]) << 16) |
+                        ((uint64_t)src_small(I->src[1]) << 24) |
+                        (0x0dull << 32); /* 32-bit, as Apple's compiler emits */
+         put(out, raw, 6);
+         break;
+      }
+
+      case XD_OP_BITOP: {
+         unsigned a = src_small(I->src[0]);
+         unsigned b = src_byte(I->src[1], &hi);
+         uint64_t raw = header(0x7e, I->dst, false) | ((uint64_t)a << 16) |
+                        ((uint64_t)b << 24);
+         raw |= (uint64_t)((I->dst.bits >= 32 ? 1 : 0) | (reg32(I->src[0]) ? 2 : 0) |
+                           (reg32(I->src[1]) ? 4 : 0) | ((I->tt & 0xf) << 4))
+                << 32;
+         raw |= (uint64_t)hi << 44;
+         put(out, raw, 6);
+         break;
+      }
+
+      /* the 4/6-byte x2 class: opcode bit 6 = 32-bit destination, the
+       * destination in byte 1 */
+      case XD_OP_MOV_IMM: {
+         check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
+         bool wide = I->dst.bits >= 32;
+         uint64_t raw = (wide ? 0x52 : 0x12) | ((uint64_t)I->dst.index << 8) |
+                        ((uint64_t)(wide ? I->src[0].imm : (I->src[0].imm & 0xffff)) << 16);
+         put(out, raw, wide ? 6 : 4);
+         break;
+      }
+
+      case XD_OP_MOV_U: {
+         /* mov r, u: source type 0 = uniform; 64-bit as two moves */
+         unsigned parts = I->dst.bits == 64 ? 2 : 1;
+         check(I->src[0].kind == XD_REF_UNIFORM);
+         for (unsigned p = 0; p < parts; ++p) {
+            unsigned d = I->dst.index + 2 * p, u = I->src[0].index + 2 * p;
+            check(d < XD_NUM_HALVES && u < 64);
+            put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16), 4);
+         }
+         break;
+      }
+
+      case XD_OP_GET_SR: {
+         check(I->dst.index < XD_NUM_HALVES);
+         uint64_t raw = 0x62 | ((uint64_t)I->dst.index << 8) |
+                        ((uint64_t)(I->sr & 0x3f) << 16) | ((uint64_t)(I->sr >> 6) << 26);
+         put(out, raw, 4);
+         break;
+      }
+
+      case XD_OP_LOAD:
+      case XD_OP_STORE:
+         pack_mem(out, I);
+         break;
+
+      case XD_OP_WAIT:
+         put(out, 0x0038, 2);
+         break;
+
+      case XD_OP_STOP:
+         put(out, 0x0108, 2);
+         break;
+      }
+   }
+   return ok;
+}

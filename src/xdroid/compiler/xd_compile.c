@@ -1,0 +1,135 @@
+/*
+ * Copyright 2026 x-droid contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * NIR preparation and the compiler's pipeline: selection, waits, register
+ * allocation, packing.
+ */
+
+#include "xd_compiler.h"
+#include "compiler/nir/nir_builder.h"
+#include "compiler/glsl_types.h"
+
+const nir_shader_compiler_options xd_nir_options = {
+   .fuse_ffma32 = true,
+   .lower_fdiv = true,
+   .lower_ffract = true,
+   .lower_fpow = true,
+   .lower_flrp32 = true,
+   .lower_fmod = true,
+   .lower_isign = true,
+   .lower_fsign = true,
+   .lower_uadd_carry = true,
+   .lower_usub_borrow = true,
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_insert_byte = true,
+   .lower_insert_word = true,
+   .lower_fsqrt = true,
+   .lower_hadd = true,
+   .max_unroll_iterations = 32,
+};
+
+static void
+optimize(nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_peephole_select, &(nir_opt_peephole_select_options){
+                  .limit = 8, .indirect_load_ok = false, .expensive_alu_ok = true});
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_undef);
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+   } while (progress);
+}
+
+/* OpenCL's global offset: not supported by this driver, always 0 */
+static bool
+lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_base_global_invocation_id)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components,
+                                            intr->def.bit_size));
+   return true;
+}
+
+/* From spirv_to_nir's OpenCL kernel to the scalar, explicit-address NIR the
+ * instruction selection takes: kernel arguments are load_kernel_input (byte
+ * offsets), global memory 64-bit addresses. */
+void
+xd_preprocess_nir(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_returns);
+   NIR_PASS(_, nir, nir_inline_functions);
+   nir_remove_non_entrypoints(nir);
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_global_id,
+            nir_metadata_control_flow, NULL);
+
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+            nir_var_uniform | nir_var_function_temp | nir_var_shader_temp |
+               nir_var_mem_shared | nir_var_mem_global,
+            glsl_get_cl_type_size_align);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
+            nir_address_format_32bit_offset_as_64bit);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+            nir_address_format_64bit_global);
+
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   optimize(nir);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   optimize(nir);
+}
+
+bool
+xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+{
+   struct xd_shader s = {.debug = debug};
+   util_dynarray_init(&s.ins, NULL);
+   bool ok = xd_select(nir, &s);
+
+   if (ok) {
+      xd_insert_waits(&s);
+      if (debug) {
+         fprintf(debug, "-- selected\n");
+         xd_print(&s, debug);
+      }
+      ok = xd_allocate(&s);
+   }
+   if (ok && debug) {
+      fprintf(debug, "-- allocated (%u halves)\n", s.max_half);
+      xd_print(&s, debug);
+   }
+
+   struct util_dynarray code;
+   util_dynarray_init(&code, NULL);
+   if (ok)
+      ok = xd_pack(&s, &code);
+
+   if (ok) {
+      out->size = code.size;
+      out->code = malloc(code.size);
+      memcpy(out->code, code.data, code.size);
+      out->nr_halves = s.max_half;
+   }
+
+   util_dynarray_fini(&code);
+   util_dynarray_fini(&s.ins);
+   free(s.ssa_bits);
+   free(s.ssa_reg);
+   return ok;
+}

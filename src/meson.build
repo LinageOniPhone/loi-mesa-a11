@@ -53,6 +53,10 @@ if with_gallium_or_lvp or with_gbm or with_platform_wayland
   subdir('loader')
 endif
 subdir('compiler')
+if with_tools.contains('xdroid')
+  # x-droid's driver for the Apple A11 GPU (G10): its compiler and test tool
+  subdir('xdroid')
+endif
 if with_tools.contains('drm-shim')
   subdir('drm-shim')
 endif
