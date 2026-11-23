@@ -103,7 +103,12 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       res->stride = ALIGN_POT(templ->width0, 4) * 4;
       size = (uint64_t)res->stride * templ->height0;
    }
-   res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
+   /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
+    * finding faults: a whole marked buffer instead) */
+   if (xd_format_depth(templ->format) && !getenv("XD_DEPTH_PAD"))
+      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil);
+   else
+      res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
    if (!res->bo) {
       FREE(res);
       return NULL;

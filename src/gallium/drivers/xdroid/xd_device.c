@@ -189,11 +189,114 @@ xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap)
    return bo;
 }
 
+/* Morton index, the y bit first (the render job's tile order) */
+static uint64_t
+morton_y(unsigned x, unsigned y)
+{
+   uint64_t m = 0;
+
+   for (unsigned b = 0; b < 16; b++)
+      m |= (uint64_t)((y >> b) & 1) << (2 * b) | (uint64_t)((x >> b) & 1) << (2 * b + 1);
+   return m;
+}
+
+/*
+ * The render job stores depth as 32x32 tiles of 4 KiB in Morton order (y
+ * bit first) over a power of two square, the stencil plane likewise at
+ * 1 KiB per tile (x-droid kernel patches 0036, 0037). A 16 KiB GPU page
+ * then holds a 2x2 group of depth tiles (a 4x4 group of stencil tiles),
+ * at the group's own Morton index. iOS maps only the pages its image
+ * touches (its Depth32Float textures hold whole page groups row by row,
+ * 0xaf8000 bytes at 1125x2436, inside a GPU span of the Morton square):
+ * so does this, the pages in row order in one buffer, each mapped at its
+ * Morton place in a reserved span; the rest of the span stays unmapped.
+ */
+struct xd_bo *
+xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
+{
+   const unsigned tx = (w + 31) / 32, ty = (h + 31) / 32;
+   const unsigned dgw = (tx + 1) / 2, dgh = (ty + 1) / 2;   /* depth pages */
+   const unsigned sgw = (tx + 3) / 4, sgh = (ty + 3) / 4;   /* stencil pages */
+   const uint64_t dspan = (morton_y(dgw - 1, dgh - 1) + 1) * XD_PAGE;
+   const uint64_t sspan = stencil ? (morton_y(sgw - 1, sgh - 1) + 1) * XD_PAGE : 0;
+   const unsigned n = dgw * dgh + (stencil ? sgw * sgh : 0);
+   struct xd_bo *bo = calloc(1, sizeof(*bo));
+   struct drm_pvr_ioctl_create_bo_args c = {
+      .size = (uint64_t)n * XD_PAGE,
+      .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
+   };
+   struct drm_pvr_ioctl_get_bo_mmap_offset_args mo = {0};
+
+   assert(dspan == ((XD_DEPTH_SIZE(w, h) + XD_PAGE - 1) & ~(uint64_t)(XD_PAGE - 1)));
+   if (!bo)
+      return NULL;
+   bo->heap = XD_HEAP_GENERAL;
+   bo->size = c.size;
+   bo->va_size = dspan + sspan;
+   bo->pages = calloc(n, sizeof(uint64_t));
+   if (!bo->pages || xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_BO, &c)) {
+      free(bo->pages);
+      free(bo);
+      return NULL;
+   }
+   bo->handle = c.handle;
+   mo.handle = bo->handle;
+   if (!xd_ioctl(dev, DRM_IOCTL_PVR_GET_BO_MMAP_OFFSET, &mo))
+      bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, mo.offset);
+   if (bo->map == MAP_FAILED)
+      bo->map = NULL;
+   simple_mtx_lock(&dev->lock);
+   bo->va = util_vma_heap_alloc(&dev->heap[bo->heap], bo->va_size, XD_PAGE);
+   simple_mtx_unlock(&dev->lock);
+   if (!bo->va) {
+      xd_bo_destroy(dev, bo);
+      return NULL;
+   }
+   for (unsigned i = 0; i < n; ++i) {
+      bool s = i >= dgw * dgh;
+      unsigned k = s ? i - dgw * dgh : i, gw = s ? sgw : dgw;
+      struct drm_pvr_ioctl_vm_map_args m = {
+         .vm_context_handle = dev->vm,
+         .device_addr = bo->va + (s ? dspan : 0) + morton_y(k % gw, k / gw) * XD_PAGE,
+         .handle = bo->handle,
+         .offset = (uint64_t)i * XD_PAGE,
+         .size = XD_PAGE,
+      };
+
+      if (xd_ioctl(dev, DRM_IOCTL_PVR_VM_MAP, &m)) {
+         xd_bo_destroy(dev, bo);
+         return NULL;
+      }
+      bo->pages[bo->npages++] = m.device_addr;
+   }
+   return bo;
+}
+
 void
 xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
 {
    if (!bo)
       return;
+   if (bo->va_size) {   /* mapped page by page */
+      for (unsigned i = 0; i < bo->npages; ++i) {
+         struct drm_pvr_ioctl_vm_unmap_args pu = {
+            .vm_context_handle = dev->vm, .device_addr = bo->pages[i], .size = XD_PAGE,
+         };
+         xd_ioctl(dev, DRM_IOCTL_PVR_VM_UNMAP, &pu);
+      }
+      if (bo->va && !dev->fresh_va) {
+         simple_mtx_lock(&dev->lock);
+         util_vma_heap_free(&dev->heap[bo->heap], bo->va, bo->va_size);
+         simple_mtx_unlock(&dev->lock);
+      }
+      if (bo->map)
+         munmap(bo->map, bo->size);
+      struct drm_gem_close pcl = { .handle = bo->handle };
+      xd_ioctl(dev, DRM_IOCTL_GEM_CLOSE, &pcl);
+      free(bo->pages);
+      free(bo);
+      return;
+   }
 
    struct drm_pvr_ioctl_vm_unmap_args u = {
       .vm_context_handle = dev->vm,

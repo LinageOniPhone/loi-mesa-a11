@@ -123,6 +123,11 @@ struct xd_bo {
    uint64_t size; /* a multiple of XD_PAGE */
    uint64_t va;   /* GPU address in the device's VM */
    void *map;     /* CPU mapping (coherent) */
+   /* a depth buffer mapped page by page (xd_bo_create_zs): its GPU span
+    * and the addresses of the pages mapped in it */
+   uint64_t va_size;
+   uint64_t *pages;
+   unsigned npages;
 };
 
 bool xd_device_init(struct xd_device *dev, int fd);
@@ -142,5 +147,8 @@ int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
 
 /* Run a render (VDM stream, target) to completion (synchronous). 0 or -errno. */
 int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r);
+/* a depth (and stencil) buffer for a w x h render: the render job's tile
+ * layout, with only the pages the image touches backed (as iOS's) */
+struct xd_bo *xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil);
 
 #endif
