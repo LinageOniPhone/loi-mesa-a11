@@ -140,6 +140,38 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * Conversions from 8- and 16-bit integers through 32 bits: the instruction
+ * selection zero-extends (0 + x, as Apple's compiler does) and converts
+ * 32-bit integers to floats; sign-extension is a shift pair. Run after the
+ * last optimisation, which would fold them back (vertex attributes of
+ * normalized and scaled formats, xdroid's gallium driver).
+ */
+static bool
+lower_small_int_convert(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   unsigned n = alu->src[0].src.ssa->bit_size;
+   bool sign = alu->op == nir_op_i2f32 || alu->op == nir_op_i2i32;
+
+   if ((alu->op != nir_op_i2f32 && alu->op != nir_op_u2f32 && alu->op != nir_op_i2i32 &&
+        alu->op != nir_op_u2u32) || (n != 8 && n != 16) || alu->def.bit_size != 32)
+      return false;
+   if (alu->op == nir_op_u2u32 && n == 16)
+      return false; /* selected directly */
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
+   if (n == 8)
+      x = nir_iand_imm(b, x, 0xff);
+   if (sign)
+      x = nir_ishr_imm(b, nir_ishl_imm(b, x, 32 - n), 32 - n);
+   if (alu->op == nir_op_i2f32)
+      x = nir_i2f32(b, x);
+   else if (alu->op == nir_op_u2f32)
+      x = nir_u2f32(b, x);
+   nir_def_replace(&alu->def, x);
+   return true;
+}
+
 /* OpenCL's global offset: not supported by this driver, always 0 */
 static bool
 lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -207,6 +239,7 @@ xd_preprocess_nir(nir_shader *nir)
    optimize(nir);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    optimize(nir);
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,
                nir_metadata_control_flow, NULL);

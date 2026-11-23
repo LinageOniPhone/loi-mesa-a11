@@ -10,11 +10,15 @@
  *   load_push_constant (bytes), so they land in uniform registers as push
  *   constants do, after the vertex attributes' block in a vertex shader;
  * - vertex attributes: the A11's vertex shaders pull their vertices (as
- *   iOS's do): attribute i's buffer address (u64) and stride (u32) sit in
- *   the push constants at 16 * i, and each load_input becomes global loads
- *   at address + vertex_id * stride; 32-bit float formats so far, missing
- *   components (0, 0, 0, 1) as GL defines them. The shader then depends on
- *   the formats' component counts: one compiled variant per layout;
+ *   iOS's do). Push constants: a draw block (the index buffer's address,
+ *   the first vertex or index, the base vertex), then attribute i's buffer
+ *   address (u64) and stride (u32) at 16 + 16 * i. The vertex is vertex_id
+ *   plus the first vertex, or for an indexed draw the index the shader
+ *   reads from the index buffer plus the base vertex (no vertex reuse yet);
+ *   each channel is loaded at its size and converted (floats 16/32,
+ *   integers 8/16/32 normalized, scaled or pure, any channel order),
+ *   missing components (0, 0, 0, 1) as GL defines them. The shader then
+ *   depends on the formats and the index size: one variant per layout;
  * - inputs and outputs: st/mesa hands them lowered (nir_io_has_intrinsics);
  *   the rest are turned back into variables (nir_unlower_io_to_vars), which
  *   is what x-droid's compiler's preprocessing starts from.
@@ -50,6 +54,55 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* one channel of a vertex attribute, converted to 32 bits as the format says */
+static nir_def *
+load_channel(nir_builder *b, nir_def *addr, const struct util_format_channel_description *ch)
+{
+   nir_def *raw = nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8), ch->size / 8, 1,
+                                  ch->size);
+
+   switch (ch->type) {
+   case UTIL_FORMAT_TYPE_FLOAT:
+      return ch->size == 32 ? raw : nir_f2f32(b, raw);
+   case UTIL_FORMAT_TYPE_UNSIGNED: {
+      nir_def *v = nir_u2u32(b, raw);
+      if (ch->normalized)
+         return nir_fmul_imm(b, nir_u2f32(b, v), 1.0 / (double)((1ull << ch->size) - 1));
+      return ch->pure_integer ? v : nir_u2f32(b, v);
+   }
+   case UTIL_FORMAT_TYPE_SIGNED: {
+      nir_def *v = nir_i2i32(b, raw);
+      if (ch->normalized)
+         return nir_fmax(b, nir_fmul_imm(b, nir_i2f32(b, v),
+                                         1.0 / (double)((1ull << (ch->size - 1)) - 1)),
+                         nir_imm_float(b, -1.0f));
+      return ch->pure_integer ? v : nir_i2f32(b, v);
+   }
+   default:
+      UNREACHABLE("vertex format checked by xd_gl_vertex_format_supported");
+   }
+}
+
+/*
+ * The vertex this invocation stands for: vertex_id from the first vertex
+ * (push constants +8), or the index read from the index buffer (+0) at
+ * vertex_id from the first index, plus the base vertex (+12).
+ */
+static nir_def *
+pulled_vertex(nir_builder *b, unsigned index_size)
+{
+   nir_def *n = nir_iadd(b, nir_load_vertex_id(b),
+                         nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 8, .range = 4));
+
+   if (!index_size)
+      return n;
+   nir_def *ib = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 0, .range = 8);
+   nir_def *idx = nir_load_global(b, nir_iadd(b, ib, nir_u2u64(b, nir_imul_imm(b, n, index_size))),
+                                  index_size, 1, 8 * index_size);
+   return nir_iadd(b, nir_u2u32(b, idx),
+                   nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 12, .range = 4));
+}
+
 static bool
 lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -58,22 +111,28 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
    unsigned a = nir_intrinsic_base(intr), comp = nir_intrinsic_component(intr);
-   unsigned have = a < vl->count ? vl->comps[a] : 0;
+   enum pipe_format f = a < vl->count ? vl->format[a] : PIPE_FORMAT_NONE;
+   const struct util_format_description *d = util_format_description(f);
+   bool integer = f != PIPE_FORMAT_NONE && util_format_is_pure_integer(f);
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *base = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 16 * a, .range = 8);
-   nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 * a + 8,
+   nir_def *base = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 16 + 16 * a,
+                                          .range = 8);
+   nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 + 16 * a + 8,
                                             .range = 4);
-   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, nir_load_vertex_id(b), stride)));
+   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, pulled_vertex(b, vl->index_size),
+                                                           stride)));
    nir_def *c[4];
 
    assert(intr->def.bit_size == 32 && nir_src_as_uint(intr->src[0]) == 0);
    for (unsigned i = 0; i < intr->def.num_components; ++i) {
-      unsigned k = comp + i;
+      unsigned k = comp + i, sw = d ? d->swizzle[k] : PIPE_SWIZZLE_0;
 
-      if (k < have)
-         c[i] = nir_load_global(b, nir_iadd_imm(b, addr, 4 * k), 4, 1, 32);
+      if (sw <= PIPE_SWIZZLE_W)
+         c[i] = load_channel(b, addr, &d->channel[sw]);
+      else if (sw == PIPE_SWIZZLE_1 || (!d && k == 3))
+         c[i] = integer ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f);
       else
-         c[i] = nir_imm_float(b, k == 3 ? 1.0f : 0.0f);
+         c[i] = nir_imm_int(b, 0);
    }
    nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
    return true;
@@ -152,13 +211,24 @@ xd_gl_vertex_inputs(const nir_shader *nir)
 }
 
 bool
-xd_gl_layout_supported(enum pipe_format f, unsigned *comps)
+xd_gl_vertex_format_supported(enum pipe_format f)
 {
    const struct util_format_description *d = util_format_description(f);
 
-   if (!d || !util_format_is_float(f) || d->block.bits != 32 * d->nr_channels)
+   if (!d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->block.width != 1 ||
+       d->block.bits > 128 || d->nr_channels > 4)
       return false;
-   *comps = d->nr_channels;
+   for (unsigned c = 0; c < d->nr_channels; ++c) {
+      const struct util_format_channel_description *ch = &d->channel[c];
+
+      if (ch->type == UTIL_FORMAT_TYPE_VOID)
+         continue;
+      if (ch->shift % 8 || (ch->size != 8 && ch->size != 16 && ch->size != 32) ||
+          (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size == 8) ||
+          (ch->type != UTIL_FORMAT_TYPE_FLOAT && ch->type != UTIL_FORMAT_TYPE_UNSIGNED &&
+           ch->type != UTIL_FORMAT_TYPE_SIGNED))
+         return false;
+   }
    return true;
 }
 
@@ -169,7 +239,7 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl)
 
    xd_gl_normalize(nir);
    if (nir->info.stage == MESA_SHADER_VERTEX) {
-      ul.base_bytes = 16 * xd_gl_vertex_inputs(nir);
+      ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
                (void *)vl);
    }

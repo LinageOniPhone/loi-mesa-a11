@@ -14,6 +14,7 @@
 #include "drm-uapi/drm.h"
 #include "frontend/winsys_handle.h"
 #include "xd_compiler.h"
+#include "xd_gl.h"
 #include "xd_public.h"
 
 static const char *
@@ -144,9 +145,14 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 {
    if (sample_count > 1)
       return false;
-   if (target == PIPE_BUFFER)
+   if (target == PIPE_BUFFER) {
+      /* vertex formats the pulling converts; Mesa's u_vbuf translates the others */
+      if ((bind & PIPE_BIND_VERTEX_BUFFER) && format != PIPE_FORMAT_NONE &&
+          !xd_gl_vertex_format_supported(format))
+         return false;
       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
                         PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER));
+   }
    if (target != PIPE_TEXTURE_2D)
       return false;
    if (bind & PIPE_BIND_SAMPLER_VIEW)

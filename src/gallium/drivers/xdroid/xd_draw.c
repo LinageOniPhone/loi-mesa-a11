@@ -46,6 +46,7 @@
 
 #include "compiler/nir/nir.h"
 #include "util/log.h"
+#include "util/u_helpers.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -55,7 +56,7 @@
 #include "xd_gl.h"
 
 struct xd_variant {
-   uint32_t key;            /* the vertex layout: 3 bits of components per attribute */
+   struct xd_vertex_layout key;
    struct xd_bo *code;
    unsigned chunks;
 };
@@ -80,6 +81,7 @@ struct xd_draw {
    struct xd_cb vcb, fcb;
    unsigned count, cull;
    struct pipe_resource *tex; /* referenced until the pass is submitted */
+   struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
    uint64_t sampler;
    bool has_viewport;
    float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
@@ -173,13 +175,10 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, 
 static struct xd_variant *
 xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct xd_vertex_layout *vl)
 {
-   uint32_t key = 0;
    unsigned size;
 
-   for (unsigned a = 0; a < sh->gl_attribs; ++a)
-      key |= vl->comps[a] << (3 * a);
    for (unsigned i = 0; i < sh->nvariants; ++i)
-      if (sh->variants[i].key == key)
+      if (!memcmp(&sh->variants[i].key, vl, sizeof(*vl)))
          return &sh->variants[i];
    if (sh->nvariants == ARRAY_SIZE(sh->variants)) {
       mesa_loge("xdroid: too many vertex layouts for one vertex shader");
@@ -191,7 +190,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    xd_gl_prepare(nir, vl);
    if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
       return NULL;
-   v->key = key;
+   v->key = *vl;
    sh->nvariants++;
    return v;
 }
@@ -215,7 +214,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    /* OpenGL (st/mesa): lowered IO, packed uniforms (xd_gl.c) */
    if (nir->info.io_lowered) {
       if (nir->info.stage == MESA_SHADER_VERTEX) {
-         struct xd_vertex_layout all4 = { 0 };
+         struct xd_vertex_layout all4;
          nir_shader *probe;
 
          sh = CALLOC_STRUCT(xd_gfx_shader);
@@ -230,9 +229,10 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
             return NULL;
          }
          /* the varyings, from a variant with every attribute complete */
+         memset(&all4, 0, sizeof(all4));
          all4.count = sh->gl_attribs;
          for (unsigned a = 0; a < all4.count; ++a)
-            all4.comps[a] = 4;
+            all4.format[a] = PIPE_FORMAT_R32G32B32A32_FLOAT;
          probe = nir_shader_clone(NULL, nir);
          xd_gl_prepare(probe, &all4);
          sh->nvary = count_varyings(probe, nir_var_shader_out);
@@ -452,11 +452,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
               num_draws ? draws[0].count : 0);
    if (!ctx->vs || !ctx->fs || !ctx->target)
       return;
-   if (indirect || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
-       info->instance_count > 1) {
-      mesa_loge("xdroid: draw not supported yet (only non-indexed triangle lists): indirect %d, "
-                "index size %u, mode %u, instances %u", indirect != NULL, info->index_size,
-                info->mode, info->instance_count);
+   if (indirect || info->mode != MESA_PRIM_TRIANGLES || info->instance_count > 1 ||
+       info->primitive_restart || (info->index_size && !ctx->vs->gl_nir)) {
+      mesa_loge("xdroid: draw not supported yet: indirect %d, mode %u, instances %u, restart %d, "
+                "indexed %u (indexed draws: OpenGL vertex shaders only)", indirect != NULL,
+                info->mode, info->instance_count, info->primitive_restart, info->index_size);
       return;
    }
    if (ctx->vs->nvary != ctx->fs->nvary) {
@@ -464,20 +464,32 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                 ctx->vs->nvary, ctx->fs->nvary);
       return;
    }
-   /* an OpenGL vertex shader: its variant for the bound vertex layout, and
-    * the attributes' addresses and strides ahead of the uniforms */
+   if (ctx->fs->ntex && !ctx->fs_view) {
+      mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
+      return;
+   }
+
+   /*
+    * An OpenGL vertex shader: its variant for the bound vertex layout and
+    * index size; push constants = the draw block (index buffer, first
+    * vertex or index, base vertex), the attributes' addresses and strides,
+    * then the uniforms (xd_gl.c)
+    */
    uint64_t vs_code_va = ctx->vs->code ? ctx->vs->code->va : 0;
    unsigned vs_chunks = ctx->vs->chunks;
-   struct xd_cb vcb = ctx->cb[MESA_SHADER_VERTEX];
+   uint8_t attrs[16 * 16] = {0};
+   unsigned n = ctx->vs->gl_attribs;
    if (ctx->vs->gl_nir) {
-      struct xd_vertex_layout vl = { .count = ctx->vs->gl_attribs };
-      uint8_t blk[XD_CB0_MAX] = {0};
-      unsigned n = ctx->vs->gl_attribs;
+      struct xd_vertex_layout vl;
 
-      if (!ctx->ve || ctx->ve->count < n || 16 * n + vcb.size > XD_CB0_MAX) {
+      memset(&vl, 0, sizeof(vl));
+      vl.count = n;
+      vl.index_size = info->index_size;
+      if (!ctx->ve || ctx->ve->count < n ||
+          16 + 16 * n + ctx->cb[MESA_SHADER_VERTEX].size > XD_CB0_MAX) {
          mesa_loge("xdroid: vertex layout missing or push constants over %u bytes "
                    "(elements %u, attributes %u, uniforms %u bytes)", XD_CB0_MAX,
-                   ctx->ve ? ctx->ve->count : 0, n, vcb.size);
+                   ctx->ve ? ctx->ve->count : 0, n, ctx->cb[MESA_SHADER_VERTEX].size);
          return;
       }
       for (unsigned a = 0; a < n; ++a) {
@@ -486,35 +498,30 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          uint64_t addr;
          uint32_t stride = e->src_stride;
 
-         if (!xd_gl_layout_supported((enum pipe_format)e->src_format, &vl.comps[a]) ||
+         vl.format[a] = (enum pipe_format)e->src_format;
+         if (!xd_gl_vertex_format_supported(vl.format[a]) ||
              e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource ||
              e->instance_divisor) {
-            mesa_loge("xdroid: vertex attribute %u: only 32-bit float formats from buffers so far", a);
+            mesa_loge("xdroid: vertex attribute %u (%s) not supported yet", a,
+                      util_format_name(vl.format[a]));
             return;
          }
          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
-         memcpy(blk + 16 * a, &addr, 8);
-         memcpy(blk + 16 * a + 8, &stride, 4);
+         memcpy(attrs + 16 * a, &addr, 8);
+         memcpy(attrs + 16 * a + 8, &stride, 4);
       }
       struct xd_variant *v = xd_gl_variant(pctx, ctx->vs, &vl);
       if (!v)
          return;
       vs_code_va = v->code->va;
       vs_chunks = v->chunks;
-      memcpy(blk + 16 * n, vcb.data, vcb.size);
-      memcpy(vcb.data, blk, 16 * n + vcb.size);
-      vcb.size += 16 * n;
    }
 
-   if (ctx->fs->ntex && !ctx->fs_view) {
-      mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
-      return;
-   }
    for (unsigned i = 0; i < num_draws; ++i) {
       struct xd_draw d = {
          .vs = ctx->vs, .fs = ctx->fs,
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
-         .vcb = vcb, .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+         .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
          .count = draws[i].count, .cull = ctx->cull,
          .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
          .has_viewport = ctx->has_viewport,
@@ -522,8 +529,35 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                  ctx->viewport.translate[1], ctx->viewport.scale[1] },
       };
 
-      if (draws[i].start || draws[i].count < 3)
-         continue; /* the index list counts from vertex 0 */
+      if (draws[i].count < 3)
+         continue;
+      if (ctx->vs->gl_nir) {
+         uint8_t blk[XD_CB0_MAX] = {0};
+         uint64_t ib_va = 0;
+         uint32_t first = draws[i].start;
+         int32_t base = info->index_size ? draws[i].index_bias : 0;
+
+         if (info->index_size) {
+            unsigned off = 0;
+
+            if (info->has_user_indices) {
+               if (!util_upload_index_buffer(pctx, info, &draws[i], &d.ib, &off, 4))
+                  continue;
+            } else {
+               pipe_resource_reference(&d.ib, info->index.resource);
+            }
+            ib_va = xd_resource(d.ib)->bo->va + off;
+         }
+         memcpy(blk, &ib_va, 8);
+         memcpy(blk + 8, &first, 4);
+         memcpy(blk + 12, &base, 4);
+         memcpy(blk + 16, attrs, 16 * n);
+         memcpy(blk + 16 + 16 * n, d.vcb.data, d.vcb.size);
+         d.vcb.size += 16 + 16 * n;
+         memcpy(d.vcb.data, blk, d.vcb.size);
+      } else if (draws[i].start) {
+         continue; /* the hardware's index list counts from vertex 0 */
+      }
       if (ctx->fs->ntex)
          pipe_resource_reference(&d.tex, ctx->fs_view->texture);
       util_dynarray_append(&ctx->draws, struct xd_draw, d);
@@ -717,8 +751,10 @@ xd_draw_flush(struct xd_context *ctx)
 out:
    xd_bo_destroy(dev, usc);
    xd_bo_destroy(dev, stream);
-   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr)
+   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
       pipe_resource_reference(&dr->tex, NULL);
+      pipe_resource_reference(&dr->ib, NULL);
+   }
    util_dynarray_clear(&ctx->draws);
    ctx->clear = false;
 }
