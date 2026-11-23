@@ -70,8 +70,8 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    struct xd_resource *res = xd_resource(pres);
    struct pipe_transfer *t;
 
-   if (level || box->z || box->depth > 1)
-      return NULL;
+   if (level || box->z || box->depth > 1 || !res->bo->map)
+      return NULL; /* imported buffers are not CPU-mapped */
    /* the GPU writes render targets during a render: finish the pass first */
    xd_draw_flush(xd_context(pctx));
    t = CALLOC_STRUCT(pipe_transfer);

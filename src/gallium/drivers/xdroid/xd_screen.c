@@ -11,6 +11,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
+#include "frontend/winsys_handle.h"
 #include "xd_compiler.h"
 #include "xd_public.h"
 
@@ -64,6 +65,36 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       size = (uint64_t)res->stride * templ->height0;
    }
    res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
+   if (!res->bo) {
+      FREE(res);
+      return NULL;
+   }
+   return &res->base;
+}
+
+/*
+ * A render target from another driver (the display's scanout buffers, as
+ * x-droid's pvr-cube kms renders into them): a dma-buf with its row pitch.
+ */
+static struct pipe_resource *
+xd_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resource *templ,
+                        struct winsys_handle *whandle, unsigned usage)
+{
+   struct xd_resource *res;
+
+   if (whandle->type != WINSYS_HANDLE_TYPE_FD || templ->target != PIPE_TEXTURE_2D ||
+       !xd_format_renderable(templ->format) || whandle->offset ||
+       whandle->stride % 16 || whandle->stride < templ->width0 * 4)
+      return NULL;
+   res = CALLOC_STRUCT(xd_resource);
+   if (!res)
+      return NULL;
+   res->base = *templ;
+   res->base.screen = pscreen;
+   pipe_reference_init(&res->base.reference, 1);
+   res->stride = whandle->stride;
+   res->bo = xd_bo_import(&xd_screen(pscreen)->dev, whandle->handle,
+                          (uint64_t)whandle->stride * templ->height0, XD_HEAP_GENERAL);
    if (!res->bo) {
       FREE(res);
       return NULL;
@@ -194,6 +225,7 @@ xd_screen_create(int fd)
    ps->fence_finish = xd_fence_finish;
    ps->is_format_supported = xd_is_format_supported;
    ps->resource_get_address = xd_resource_get_address;
+   ps->resource_from_handle = xd_resource_from_handle;
    ps->nir_options[MESA_SHADER_COMPUTE] = &xd_nir_options; /* kernels too */
    ps->nir_options[MESA_SHADER_VERTEX] = &xd_nir_options;
    ps->nir_options[MESA_SHADER_FRAGMENT] = &xd_nir_options;

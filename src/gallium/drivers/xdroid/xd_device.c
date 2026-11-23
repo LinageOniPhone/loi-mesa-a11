@@ -151,6 +151,44 @@ fail_free:
    return NULL;
 }
 
+struct xd_bo *
+xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap)
+{
+   struct xd_bo *bo = calloc(1, sizeof(*bo));
+   struct drm_prime_handle ph = { .fd = fd };
+   struct drm_pvr_ioctl_vm_map_args m = {0};
+
+   if (!bo)
+      return NULL;
+   if (xd_ioctl(dev, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph)) {
+      free(bo);
+      return NULL;
+   }
+   bo->handle = ph.handle;
+   bo->heap = heap;
+   bo->size = align64(size, XD_PAGE);
+   simple_mtx_lock(&dev->lock);
+   bo->va = util_vma_heap_alloc(&dev->heap[heap], bo->size, XD_PAGE);
+   simple_mtx_unlock(&dev->lock);
+   m.vm_context_handle = dev->vm;
+   m.device_addr = bo->va;
+   m.handle = bo->handle;
+   m.size = bo->size;
+   if (!bo->va || xd_ioctl(dev, DRM_IOCTL_PVR_VM_MAP, &m)) {
+      struct drm_gem_close cl = { .handle = bo->handle };
+
+      if (bo->va) {
+         simple_mtx_lock(&dev->lock);
+         util_vma_heap_free(&dev->heap[heap], bo->va, bo->size);
+         simple_mtx_unlock(&dev->lock);
+      }
+      xd_ioctl(dev, DRM_IOCTL_GEM_CLOSE, &cl);
+      free(bo);
+      return NULL;
+   }
+   return bo;
+}
+
 void
 xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
 {
@@ -170,7 +208,8 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
       util_vma_heap_free(&dev->heap[bo->heap], bo->va, bo->size);
       simple_mtx_unlock(&dev->lock);
    }
-   munmap(bo->map, bo->size);
+   if (bo->map)
+      munmap(bo->map, bo->size);
    xd_ioctl(dev, DRM_IOCTL_GEM_CLOSE, &cl);
    free(bo);
 }

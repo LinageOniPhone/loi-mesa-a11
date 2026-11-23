@@ -88,6 +88,12 @@ void xd_device_fini(struct xd_device *dev);
 struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap);
 void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
 
+/*
+ * A dma-buf (e.g. the display's scanout buffer) mapped into the GPU VM;
+ * not CPU-mapped (map NULL).
+ */
+struct xd_bo *xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap);
+
 /* Run a CDM control stream at stream_va to completion (synchronous). 0 or -errno. */
 int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
 
