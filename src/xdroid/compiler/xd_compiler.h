@@ -77,9 +77,11 @@ enum xd_op {
    /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
    XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
    XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
-   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32-bit each) */
+   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32-bit each);
+                    * mode 1: linear (z), else perspective */
    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
-   XD_OP_ST_TILE,  /* the colour in r0-r3 (fp32) to the tile */
+   XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
+   XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
 };
 
 enum xd_mask_kind {
@@ -134,6 +136,7 @@ struct xd_shader {
                         * execution-mask counter in shaders with control
                         * flow) */
    unsigned nr_labels;
+   bool frag_w;        /* fragment: slot 0 is w (there are varyings) */
    FILE *debug;
 };
 

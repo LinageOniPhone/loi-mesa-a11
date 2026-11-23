@@ -247,14 +247,16 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
       }
 
       case XD_OP_LD_VAR: {
-         /* 51 DD SS FF: destination (bit 9 = 32-bit components), byte 2 =
-          * count << 6 (4 = 0) | slot; the first one in the program in the
-          * 8-byte form, as Apple's (51 02 01 80 00 00 10 00) */
+         /* 51 (perspective) / 11 (linear: z) DD SS FF: destination (bit 9 =
+          * 32-bit components), byte 2 = count << 6 (4 = 0) | slot; with a w
+          * slot the first read in the program is the 8-byte form, as
+          * Apple's (51 02 01 80 00 00 10 00; without w: 11 12 40 00) */
          check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
                I->count >= 1 && I->count <= 4);
-         uint64_t raw = 0x51 | 0x200 | ((uint64_t)(I->dst.index & 0x3f) << 10) |
+         uint64_t raw = (I->mode == 1 ? 0x11 : 0x51) | 0x200 |
+                        ((uint64_t)(I->dst.index & 0x3f) << 10) |
                         ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
-         if (first_var) {
+         if (first_var && s->frag_w) {
             raw |= (0x80ull << 24) | (0x10ull << 48);
             put(out, raw, 8);
             first_var = false;
@@ -269,9 +271,18 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          break;
 
       case XD_OP_ST_TILE:
-         /* the fp32 colour in r0-r3 to a BGRA8Unorm tile, Apple's bytes */
+         /* the colour from r0 to a BGRA8Unorm tile, Apple's bytes: fp32 in
+          * r0-r3 (byte 6 = f2) or fp16 in r0l-r1h (f0, fs_half) */
          check(I->src[0].kind == XD_REF_REG && I->src[0].index == 0);
-         put(out, 0xfff2000000000209ull, 8);
+         put(out, I->src[0].bits == 64 ? 0xfff0000000000209ull : 0xfff2000000000209ull, 8);
+         break;
+
+
+      case XD_OP_SAMPLE_MASK:
+         /* discard: c1 fe RR 23, the keep flag (16-bit, non-zero = keep) in
+          * byte 2 as a header's destination (Apple: c1 fe 10 23 = r2l) */
+         check(I->src[0].kind == XD_REF_REG && I->src[0].index < 64 && I->src[0].bits == 16);
+         put(out, 0x230000c1 | (0xfe << 8) | ((I->src[0].index & 0x3f) << 18), 4);
          break;
 
       case XD_OP_JMP_ANY:

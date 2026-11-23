@@ -31,6 +31,8 @@ enum val_kind {
    VAL_CMP,      /* a comparison (neg: inverted): folded into the compare-
                   * select or if that uses it, 0/1 in a register for other
                   * users */
+   VAL_FRAGC,    /* a component (sr) of the fragment position, computed on
+                  * first use in a region */
 };
 
 struct val {
@@ -72,6 +74,8 @@ struct isel {
    struct val vary[VARYING_SLOT_MAX]; /* a fragment input read into registers */
    struct val *color[4];
    int vertex_id;
+   int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
+   unsigned z_slot;
 };
 
 static bool
@@ -277,6 +281,30 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
          set_cached(c, v, push_def(c, &t, 64));
       }
       return xd_ssa(v->moved, 64);
+   }
+   case VAL_FRAGC: {
+      /* x, y: the pixel (sr80/81) + 0.5, as Apple's fs_fragcoord; z: 11 */
+      if (!cached(c, v)) {
+         if (v->sr == 2) {
+            /* z: a varying slot of its own, read without perspective */
+            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->z_slot, .mode = 1};
+            set_cached(c, v, push_def(c, &t, 32));
+         } else if (v->sr < 2) {
+            struct xd_ins g = {.op = XD_OP_GET_SR, .sr = 80 + v->sr};
+            unsigned p = push_def(c, &g, 32);
+            struct xd_ins cv = {.op = XD_OP_CONVERT, .nr_srcs = 1, .mode = 0xa};
+            cv.src[0] = xd_ssa(p, 32);
+            unsigned f = push_def(c, &cv, 32);
+            struct xd_ins a = {.op = XD_OP_FADD, .nr_srcs = 2};
+            a.src[0] = xd_ssa(f, 32);
+            a.src[1] = xd_imm(0x20, 32); /* 0.5 */
+            set_cached(c, v, push_def(c, &a, 32));
+         } else {
+            fail(c, user, "fragment position w");
+            return xd_imm(0, 32);
+         }
+      }
+      return xd_ssa(v->moved, 32);
    }
    case VAL_CMP: {
       if (!cached(c, v)) {
@@ -979,6 +1007,41 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       return;
    }
 
+   case nir_intrinsic_load_frag_coord:
+      for (unsigned i = 0; i < 4; ++i)
+         *val_of(c, &intr->def, i) =
+            (struct val){.kind = VAL_FRAGC, .bits = 32, .sr = i, .moved = -1};
+      return;
+
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote_if: {
+      /* keep = 0 on the threads that get here (and meet the condition);
+       * the hardware discards with the keep flag at the end */
+      if (c->keep < 0) {
+         fail(c, user, "discard outside a fragment shader");
+         return;
+      }
+      bool cond = intr->intrinsic == nir_intrinsic_terminate_if ||
+                  intr->intrinsic == nir_intrinsic_demote_if;
+      struct xd_ins t = {.nr_srcs = 1};
+      if (cond) {
+         struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
+         struct val keep = ssa_val(c->keep, 32);
+         unsigned d = emit_select(c, get_val(c, val_of(c, intr->src[0].ssa, 0), user), &zero,
+                                  &keep, 32, user);
+         t.op = XD_OP_MOV;
+         t.src[0] = xd_ssa(d, 32);
+      } else {
+         t.op = XD_OP_MOV_IMM;
+         t.src[0] = xd_imm(0, 32);
+      }
+      t.dst = xd_ssa(c->keep, 32);
+      push(c, &t);
+      return;
+   }
+
    case nir_intrinsic_load_vertex_id:
       if (c->vertex_id < 0) {
          fail(c, user, "vertex_id outside a vertex shader");
@@ -991,8 +1054,9 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
       unsigned comp = nir_intrinsic_component(intr);
       struct val *v = get_val(c, val_of(c, intr->src[0].ssa, 0), user);
-      if (nir_src_bit_size(intr->src[0]) != 32 || !nir_src_is_const(intr->src[1]) ||
-          nir_src_as_uint(intr->src[1])) {
+      unsigned obits = nir_src_bit_size(intr->src[0]);
+      if ((obits != 32 && !(obits == 16 && c->stage == MESA_SHADER_FRAGMENT)) ||
+          !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1])) {
          fail(c, user, "output layout");
          return;
       }
@@ -1405,7 +1469,8 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_index_ssa_defs(impl);
 
-   struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1};
+   struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
+                    .keep = -1};
    c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
    c.parent = calloc(1, sizeof(uint32_t));
 
@@ -1415,7 +1480,25 @@ xd_select(nir_shader *nir, struct xd_shader *s)
        * is the vertex's slot 3, the position's w) */
       nir_variable_mode mode =
          c.stage == MESA_SHADER_VERTEX ? nir_var_shader_out : nir_var_shader_in;
-      unsigned next = c.stage == MESA_SHADER_VERTEX ? 4 : 1;
+      unsigned next = 4;
+      if (c.stage == MESA_SHADER_FRAGMENT) {
+         /* Apple's fragment layout: slot 0 = w if there are varyings, then
+          * z if the program reads it, then the varyings */
+         bool z = false;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord)
+                  z |= nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4;
+            }
+         }
+         s->frag_w = false;
+         nir_foreach_variable_with_modes(var, nir, nir_var_shader_in)
+            s->frag_w |= var->data.location >= VARYING_SLOT_VAR0;
+         next = s->frag_w ? 1 : 0;
+         if (z)
+            c.z_slot = next++;
+      }
       for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; ++loc) {
          nir_foreach_variable_with_modes(var, nir, mode) {
             if (var->data.location == (int)loc) {
@@ -1447,32 +1530,78 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       push(&c, &t);
    }
 
+   if (c.stage == MESA_SHADER_FRAGMENT) {
+      /* discard: a keep variable, 1 until a discard clears it */
+      bool discards = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            discards |= op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if ||
+                        op == nir_intrinsic_demote || op == nir_intrinsic_demote_if;
+         }
+      }
+      if (discards) {
+         /* Apple's keep value: fp16 0.015625 (0x2400), 0 to discard */
+         c.keep = new_ssa(&c, 32);
+         struct xd_ins t = {.op = XD_OP_MOV_IMM, .nr_srcs = 1};
+         t.src[0] = xd_imm(0x2400, 32);
+         t.dst = xd_ssa(c.keep, 32);
+         push(&c, &t);
+      }
+   }
+
    select_cf_list(&c, &impl->body);
 
    if (c.stage == MESA_SHADER_FRAGMENT) {
-      /* the colour in r0-r3 (fixed), then Apple's waits and tile store
-       * (BGRA8Unorm render target, fp32 colour: 09 02 .. f2 ff) */
-      unsigned col = new_ssa(&c, 128);
+      /* Apple's fragment tail: [discard: the keep flag in r0l, wait_pix
+       * 00c2, wait_pix 01, c1 fe 00 23, 58 01 00 00 (fs_discard)], the
+       * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
+       * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
+      struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
+      if (c.keep >= 0) {
+         unsigned k = new_ssa(&c, 16);
+         s->ssa_fixed[k] = 0;
+         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
+         m.src[0] = xd_ssa_part(c.keep, 16, 0);
+         m.dst = xd_ssa(k, 16);
+         push(&c, &m);
+         struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
+         push(&c, &w00);
+         push(&c, &w01);
+         struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
+         sm.src[0] = xd_ssa(k, 16);
+         push(&c, &sm);
+         struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
+         push(&c, &w58);
+      }
+      unsigned cbits = 32;
+      for (unsigned i = 0; i < 4; ++i)
+         if (c.color[i] && c.color[i]->bits == 16)
+            cbits = 16;
+      unsigned step = cbits / 16;
+      unsigned col = new_ssa(&c, 4 * cbits);
       s->ssa_fixed[col] = 0;
       for (unsigned i = 0; i < 4; ++i) {
          struct val *v = c.color[i];
          struct xd_ins t = {.nr_srcs = 1};
-         if (!v || (v->kind == VAL_CONST && v->bits <= 32)) {
+         if (!v || v->kind == VAL_CONST) {
             t.op = XD_OP_MOV_IMM;
-            t.src[0] = xd_imm(v ? (uint32_t)v->value : 0, 32);
+            t.src[0] = xd_imm(v ? (uint32_t)v->value : 0, cbits);
          } else {
             t.op = XD_OP_MOV;
             t.src[0] = reg_of(&c, v, NULL);
          }
-         t.dst = xd_ssa_part(col, 32, 2 * i);
+         t.dst = xd_ssa_part(col, cbits, step * i);
          push(&c, &t);
       }
-      struct xd_ins w0 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
+      if (c.keep < 0)
+         push(&c, &w00);
       struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
-      push(&c, &w0);
       push(&c, &w1);
       struct xd_ins st = {.op = XD_OP_ST_TILE, .nr_srcs = 1};
-      st.src[0] = xd_ssa(col, 128);
+      st.src[0] = xd_ssa(col, 4 * cbits);
       push(&c, &st);
    }
    if (c.stage == MESA_SHADER_VERTEX) {
