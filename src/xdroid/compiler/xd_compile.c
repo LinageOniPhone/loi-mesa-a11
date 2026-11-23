@@ -73,7 +73,7 @@ lower_tex_queries(nir_builder *b, nir_instr *instr, void *data)
    if (ti < 0)
       return false;
    nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[ti].src));
-   if (var->data.binding >= 4)
+   if (var->data.binding >= 16)
       return false; /* left to fail in selection */
    unsigned base = XD_TEXINFO + 16 * var->data.binding;
    b->cursor = nir_before_instr(instr);

@@ -27,10 +27,9 @@
 #define XD_LOW_HALVES 64
 
 /* Byte offset of the texture size/level block in the push constants
- * (xd_compile.c lower_tex_queries; the driver fills it): bytes 64-127, 4
- * textures, as uniform moves reach halves 0-63 only (higher uniforms: not
- * decoded) */
-#define XD_TEXINFO 64
+ * (xd_compile.c lower_tex_queries; the driver fills it): bytes 256-511, 16
+ * bytes for each of 16 textures (uniform halves 128-255) */
+#define XD_TEXINFO 256
 
 enum xd_ref_kind {
    XD_REF_NONE = 0,

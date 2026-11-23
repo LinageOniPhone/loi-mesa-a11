@@ -506,8 +506,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          check(I->src[0].kind == XD_REF_UNIFORM);
          for (unsigned p = 0; p < parts; ++p) {
             unsigned d = I->dst.index + 2 * p, u = I->src[0].index + 2 * p;
-            check(d < XD_NUM_HALVES && u < 64);
-            put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16), 4);
+            /* the uniform's half index bits 7:6 in byte 3 bits 3:2 (Apple:
+             * c2 00 00 04 = u64, buffers past the 16th) */
+            check(d < 64 && u < 256);
+            put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16) | ((uint64_t)(u >> 6) << 26), 4);
          }
          break;
       }
