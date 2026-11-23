@@ -9,11 +9,13 @@
  *
  *    xd-draw CASES RESULTS [/dev/dri/renderD128]
  *
- * CASES (x-droid's scripts/host/gpu-draw-check.py): "XDDW" u32 1, u32 count,
+ * CASES (x-droid's scripts/host/gpu-draw-check.py): "XDDW" u32 2, u32 count,
  * per render: name[32], u32 width, height, cull_face (PIPE_FACE_x, fronts
  * counter-clockwise), u32 draws (each draws the same vertices), f32 clear
  * rgba[4], u32 vertices, then three blobs (u32 len, bytes, padded to 4):
- * vertex SPIR-V, fragment SPIR-V, vertex buffer. RESULTS: per render u32
+ * vertex SPIR-V, fragment SPIR-V, vertex buffer; then u32 texture width,
+ * height (0: none) and a blob of its RGBA8 texels (linear rows): the
+ * fragment shader's texture 0, sampled nearest with clamping. RESULTS: per render u32
  * status (0 or an error), u32 width, height, the pixels (BGRA8, rows of
  * width pixels).
  *
@@ -26,6 +28,12 @@
  * exported as dma-bufs and imported with resource_from_handle), one
  * page flip per frame, as x-droid's pvr-cube kms does with the kernel's
  * render library. Prints frames per second.
+ *
+ *    xd-draw show-tex VTEXCUBE.spv FTEX.spv SECONDS [/dev/dri/card1]
+ *
+ * The same cube textured: a 128x128 RGBA8 texture made here (four coloured
+ * quadrants, a 16-pixel checker, a white border, a dark diagonal), sampled
+ * nearest, on every face.
  */
 
 #include <fcntl.h>
@@ -132,9 +140,12 @@ mat_mul(double r[4][4], double a[4][4], double b[4][4])
    memcpy(r, t, sizeof(t));
 }
 
-/* the lab's cube_data(t): the MVP (column-major), then 36 vertices x y z r g b a */
+/*
+ * the lab's cube_data(t): the MVP (column-major), then 36 vertices x y z r g b
+ * a, or with uv x y z u v (the face's corners: u right, v down)
+ */
 static void
-cube_data(double t, unsigned W, unsigned H, float *out)
+cube_data(double t, unsigned W, unsigned H, bool uv, float *out)
 {
    static const int faces[6][5] = {   /* normal axis, sign, colour */
       { 0, 1, 1, 0, 0 }, { 0, -1, 0, 1, 1 }, { 1, 1, 0, 1, 0 },
@@ -169,8 +180,13 @@ cube_data(double t, unsigned W, unsigned H, float *out)
          q[u] = quad[order[i]][0] * sg;
          q[v] = quad[order[i]][1];
          out[n++] = q[0]; out[n++] = q[1]; out[n++] = q[2];
-         out[n++] = faces[f][2]; out[n++] = faces[f][3]; out[n++] = faces[f][4];
-         out[n++] = 1.0f;
+         if (uv) {
+            out[n++] = (quad[order[i]][0] + 1) * 0.5f;
+            out[n++] = (1 - quad[order[i]][1]) * 0.5f;
+         } else {
+            out[n++] = faces[f][2]; out[n++] = faces[f][3]; out[n++] = faces[f][4];
+            out[n++] = 1.0f;
+         }
       }
    }
 }
@@ -195,11 +211,38 @@ load_spirv(struct pipe_screen *screen, struct pipe_context *ctx, const char *pat
                                       : ctx->create_fs_state(ctx, &ss);
 }
 
+/* the show-tex texture: 128 x 128 RGBA8, linear rows */
+#define TEX_SIZE 128
+static void
+make_texture(uint8_t *t)
+{
+   static const uint8_t quadrant[4][3] = {
+      { 230, 40, 40 }, { 40, 190, 60 }, { 40, 90, 230 }, { 240, 200, 30 },
+   };
+
+   for (int y = 0; y < TEX_SIZE; ++y)
+      for (int x = 0; x < TEX_SIZE; ++x) {
+         uint8_t *p = t + 4 * (y * TEX_SIZE + x);
+         const uint8_t *c = quadrant[(y >= TEX_SIZE / 2) * 2 + (x >= TEX_SIZE / 2)];
+         int dark = ((x / 16) + (y / 16)) & 1;
+
+         for (int i = 0; i < 3; ++i)
+            p[i] = dark ? c[i] * 3 / 4 : c[i];
+         if (x < 4 || y < 4 || x >= TEX_SIZE - 4 || y >= TEX_SIZE - 4)
+            p[0] = p[1] = p[2] = 255;
+         if (abs(x - y) < 3)
+            p[0] = p[1] = p[2] = 20;
+         p[3] = 255;
+      }
+}
+
 static int
 show(int argc, char **argv)
 {
+   bool textured = !strcmp(argv[1], "show-tex");
+
    if (argc < 5) {
-      fprintf(stderr, "usage: xd-draw show VCUBE.spv FCOL.spv SECONDS [card]\n");
+      fprintf(stderr, "usage: xd-draw show|show-tex VERTEX.spv FRAGMENT.spv SECONDS [card]\n");
       return 1;
    }
    double seconds = atof(argv[4]);
@@ -289,6 +332,35 @@ show(int argc, char **argv)
    struct pipe_rasterizer_state rs = { .cull_face = PIPE_FACE_BACK, .front_ccw = 1 };
    void *rso = ctx->create_rasterizer_state(ctx, &rs);
    ctx->bind_rasterizer_state(ctx, rso);
+   struct pipe_resource *tex = NULL;
+   struct pipe_sampler_view *view = NULL;
+   void *sampler = NULL;
+   if (textured) {
+      static uint8_t texels[TEX_SIZE * TEX_SIZE * 4];
+      struct pipe_resource tt = {
+         .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = 1, .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_box box = { .width = TEX_SIZE, .height = TEX_SIZE, .depth = 1 };
+      struct pipe_sampler_view vt = {
+         .format = tt.format, .target = PIPE_TEXTURE_2D,
+         .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+         .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      };
+      struct pipe_sampler_state ss = {
+         .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .min_img_filter = PIPE_TEX_FILTER_NEAREST, .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      };
+
+      make_texture(texels);
+      tex = screen->resource_create(screen, &tt);
+      ctx->texture_subdata(ctx, tex, 0, PIPE_MAP_WRITE, &box, texels, 4 * TEX_SIZE, 0);
+      view = ctx->create_sampler_view(ctx, tex, &vt);
+      ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+      sampler = ctx->create_sampler_state(ctx, &ss);
+      ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+   }
    struct pipe_resource *vb = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER,
                                                  PIPE_USAGE_DEFAULT, (16 + 36 * 7) * 4);
    uint64_t addr = screen->resource_get_address(screen, vb);
@@ -300,8 +372,8 @@ show(int argc, char **argv)
    struct pipe_draw_start_count_bias draw = { .start = 0, .count = 36 };
    float data[16 + 36 * 7];
 
-   printf("xd-draw show: %ux%u, two XRGB8888 scanout buffers rendered by the gallium driver\n",
-          W, H);
+   printf("xd-draw %s: %ux%u, two XRGB8888 scanout buffers rendered by the gallium driver\n",
+          argv[1], W, H);
    double t0 = now_s(), render = 0;
    unsigned frames = 0;
    for (unsigned i = 0;; ++i) {
@@ -310,7 +382,7 @@ show(int argc, char **argv)
 
       fbs.cbufs[0].format = PIPE_FORMAT_B8G8R8X8_UNORM;
       fbs.cbufs[0].texture = rt[back];
-      cube_data(i * M_PI / 180.0, W, H, data);
+      cube_data(i * M_PI / 180.0, W, H, textured, data);
       pipe_buffer_write(ctx, vb, 0, sizeof(data), data);
       double r0 = now_s();
       ctx->set_framebuffer_state(ctx, &fbs);
@@ -347,8 +419,14 @@ show(int argc, char **argv)
          break;
    }
    double secs = now_s() - t0;
-   printf("xd-draw show: %u frames in %.1f s: %.1f frames/s, %.2f ms per frame in the driver\n",
-          frames, secs, frames / secs, 1000 * render / (frames + 1));
+   printf("xd-draw %s: %u frames in %.1f s: %.1f frames/s, %.2f ms per frame in the driver\n",
+          argv[1], frames, secs, frames / secs, 1000 * render / (frames + 1));
+   if (textured) {
+      ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      ctx->sampler_view_release(ctx, view);
+      ctx->delete_sampler_state(ctx, sampler);
+      pipe_resource_reference(&tex, NULL);
+   }
    ctx->bind_rasterizer_state(ctx, NULL);
    ctx->delete_rasterizer_state(ctx, rso);
    ctx->set_framebuffer_state(ctx, &(struct pipe_framebuffer_state){ 0 });
@@ -365,7 +443,7 @@ show(int argc, char **argv)
 int
 main(int argc, char **argv)
 {
-   if (argc > 1 && !strcmp(argv[1], "show"))
+   if (argc > 1 && (!strcmp(argv[1], "show") || !strcmp(argv[1], "show-tex")))
       return show(argc, argv);
    if (argc < 3) {
       fprintf(stderr, "usage: %s CASES RESULTS [render node]\n", argv[0]);
@@ -383,7 +461,7 @@ main(int argc, char **argv)
       return 1;
    }
    p += 4;
-   if (rd32(&p) != 1) {
+   if (rd32(&p) != 2) {
       fprintf(stderr, "%s: unknown version\n", argv[1]);
       return 1;
    }
@@ -418,6 +496,11 @@ main(int argc, char **argv)
       p += 16;
       uint32_t nverts = rd32(&p), vlen, flen, blen;
       const uint8_t *vspv = blob(&p, &vlen), *fspv = blob(&p, &flen), *vbuf = blob(&p, &blen);
+      uint32_t tw = rd32(&p), th = rd32(&p), tlen;
+      const uint8_t *texels = blob(&p, &tlen);
+      struct pipe_resource *tex = NULL;
+      struct pipe_sampler_view *view = NULL;
+      void *sampler = NULL;
 
       uint32_t status = 0;
       uint8_t *pixels = calloc(W * H, 4);
@@ -441,6 +524,29 @@ main(int argc, char **argv)
          status = !vs || !fs ? 1 : 2;
       } else {
          pipe_buffer_write(ctx, vb, 0, blen, vbuf);
+         if (tw) {
+            struct pipe_resource tt = {
+               .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+               .width0 = tw, .height0 = th, .depth0 = 1, .array_size = 1,
+               .bind = PIPE_BIND_SAMPLER_VIEW,
+            };
+            struct pipe_box box = { .width = tw, .height = th, .depth = 1 };
+            tex = screen->resource_create(screen, &tt);
+            ctx->texture_subdata(ctx, tex, 0, PIPE_MAP_WRITE, &box, texels, 4 * tw, 0);
+            struct pipe_sampler_view vt = {
+               .format = tt.format, .target = PIPE_TEXTURE_2D,
+               .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+               .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+            };
+            view = ctx->create_sampler_view(ctx, tex, &vt);
+            ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+            struct pipe_sampler_state ss = {
+               .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .min_img_filter = PIPE_TEX_FILTER_NEAREST, .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+            };
+            sampler = ctx->create_sampler_state(ctx, &ss);
+            ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+         }
          struct pipe_framebuffer_state fb = { .width = W, .height = H, .nr_cbufs = 1 };
          fb.cbufs[0].format = tmpl.format;
          fb.cbufs[0].texture = rt;
@@ -469,6 +575,12 @@ main(int argc, char **argv)
          ctx->bind_rasterizer_state(ctx, NULL);
          ctx->delete_rasterizer_state(ctx, rso);
          ctx->set_framebuffer_state(ctx, &(struct pipe_framebuffer_state){ 0 });
+         if (tw) {
+            ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+            ctx->sampler_view_release(ctx, view);
+            ctx->delete_sampler_state(ctx, sampler);
+            pipe_resource_reference(&tex, NULL);
+         }
       }
       printf("  %s: %ux%u, %u vertices x %u draws: %s\n", name, W, H, nverts, ndraws,
              status == 1 ? "not compiled" : status ? "no memory" : "rendered");

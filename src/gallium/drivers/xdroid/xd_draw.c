@@ -28,6 +28,15 @@
  * far: non-indexed triangle lists from vertex 0, no varyings or one
  * varying of 2 or 4 floats (the layouts captured from iOS), every pass
  * starts cleared (the kernel's render job has no load), BGRA8 targets.
+ *
+ * Textures (the lab's texture mode, iOS's words): one texture and one
+ * sampler for the fragment shader. Its state program first loads the
+ * texture state (0x17 to destination 0x800: 24 bytes, format word
+ * 0x0344050a for twiddled RGBA8 with width - 1 from bit 27 and height - 1
+ * from bit 41, then the texels' address >> 2, 0, 0) and the sampler (0x13
+ * to 0x800: nearest and clamp, 000e0000 00c00780, the only words known);
+ * the PDS word counts uniforms, textures and samplers (0xffff8212 for one
+ * of each, as iOS's).
  */
 
 #include <inttypes.h>
@@ -48,13 +57,18 @@ struct xd_gfx_shader {
    struct xd_bo *code;
    unsigned size, chunks;
    unsigned nvary; /* f32 varying components written (vertex) or read (fragment) */
+   unsigned ntex;  /* textures sampled (fragment) */
 };
 
 struct xd_draw {
    struct xd_gfx_shader *vs, *fs;
    struct xd_cb vcb, fcb;
    unsigned count, cull;
+   struct pipe_resource *tex; /* referenced until the pass is submitted */
+   uint64_t sampler;
 };
+
+#define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
 
 /* iOS's varying blocks (G10's counterpart of the A10's DOUTI program) */
 static const uint8_t VARYING_VEC4[36] = {
@@ -83,6 +97,20 @@ count_varyings(nir_shader *nir, nir_variable_mode mode)
    return n;
 }
 
+static unsigned
+count_textures(nir_shader *nir)
+{
+   unsigned n = 0;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_image) {
+      const struct glsl_type *t = glsl_without_array(var->type);
+
+      if (glsl_type_is_sampler(t) || glsl_type_is_texture(t))
+         n += glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
+   }
+   return n;
+}
+
 static void *
 xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
 {
@@ -96,6 +124,13 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    nir = cso->ir.nir;
    nvary = count_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
                                                                      : nir_var_shader_in);
+   unsigned ntex = count_textures(nir);
+   if (ntex > 1 || (ntex && nir->info.stage != MESA_SHADER_FRAGMENT)) {
+      mesa_loge("xdroid: %u textures in a %s shader: one fragment texture so far", ntex,
+                nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
+      ralloc_free(nir);
+      return NULL;
+   }
    if (nvary != 0 && nvary != 2 && nvary != 4) {
       mesa_loge("xdroid: %u varying components: only 0, 2 or 4 (one varying) so far", nvary);
       ralloc_free(nir);
@@ -113,6 +148,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh = CALLOC_STRUCT(xd_gfx_shader);
    sh->stage = nir->info.stage;
    sh->nvary = nvary;
+   sh->ntex = ntex;
    ralloc_free(nir);
    sh->code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
    if (!sh->code) {
@@ -190,6 +226,72 @@ xd_delete_state(struct pipe_context *pctx, void *cso)
    FREE(cso);
 }
 
+/* ---- textures and samplers (fragment slot 0) ---- */
+
+static struct pipe_sampler_view *
+xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
+                       const struct pipe_sampler_view *templ)
+{
+   struct pipe_sampler_view *v;
+
+   if (!xd_resource(tex)->twiddled) {
+      mesa_loge("xdroid: only sampled (twiddled RGBA8) textures can be viewed so far");
+      return NULL;
+   }
+   v = CALLOC_STRUCT(pipe_sampler_view);
+   if (!v)
+      return NULL;
+   *v = *templ;
+   v->reference.count = 1;
+   v->texture = NULL;
+   pipe_resource_reference(&v->texture, tex);
+   v->context = pctx;
+   return v;
+}
+
+static void
+xd_sampler_view_destroy(struct pipe_context *pctx, struct pipe_sampler_view *v)
+{
+   pipe_resource_reference(&v->texture, NULL);
+   FREE(v);
+}
+
+static void
+xd_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader, unsigned start,
+                     unsigned num, unsigned unbind_trailing, struct pipe_sampler_view **views)
+{
+   struct xd_context *ctx = xd_context(pctx);
+
+   if (shader != MESA_SHADER_FRAGMENT)
+      return;
+   if (start == 0 && num)
+      pipe_sampler_view_reference(&ctx->fs_view, views ? views[0] : NULL);
+   else if (start == 0 && unbind_trailing)
+      pipe_sampler_view_reference(&ctx->fs_view, NULL);
+}
+
+/* nearest filtering and clamping only: the one sampler whose words are known */
+static void *
+xd_create_sampler_state(struct pipe_context *pctx, const struct pipe_sampler_state *ss)
+{
+   uint64_t *w = MALLOC(sizeof(uint64_t));
+
+   if (ss->min_img_filter != PIPE_TEX_FILTER_NEAREST ||
+       ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST ||
+       ss->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE || ss->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE)
+      mesa_logw("xdroid: sampler with linear filtering or wrapping: nearest and clamp so far");
+   *w = XD_SAMPLER_NEAREST_CLAMP;
+   return w;
+}
+
+static void
+xd_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader, unsigned start,
+                       unsigned num, void **samplers)
+{
+   if (shader == MESA_SHADER_FRAGMENT && start == 0 && num)
+      xd_context(pctx)->fs_sampler = samplers && samplers[0] ? *(uint64_t *)samplers[0] : 0;
+}
+
 static void
 xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffer_state *fb)
 {
@@ -238,15 +340,22 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                 ctx->vs->nvary, ctx->fs->nvary);
       return;
    }
+   if (ctx->fs->ntex && !ctx->fs_view) {
+      mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
+      return;
+   }
    for (unsigned i = 0; i < num_draws; ++i) {
       struct xd_draw d = {
          .vs = ctx->vs, .fs = ctx->fs,
          .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
          .count = draws[i].count, .cull = ctx->cull,
+         .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
       };
 
       if (draws[i].start || draws[i].count < 3)
          continue; /* the index list counts from vertex 0 */
+      if (ctx->fs->ntex)
+         pipe_resource_reference(&d.tex, ctx->fs_view->texture);
       util_dynarray_append(&ctx->draws, struct xd_draw, d);
    }
 }
@@ -266,7 +375,8 @@ put64(uint8_t *p, uint64_t v)
 }
 
 #define USC_PER_DRAW   0x100 /* vertex state program, fragment state program, varying block */
-#define PPP_PER_DRAW   0x400 /* PPP chunks (0x100), vertex (0x200) and fragment (0x300) constants */
+#define PPP_PER_DRAW   0x600 /* PPP chunks (0x100), vertex (0x200) and fragment (0x300) constants,
+                              * texture state and sampler (0x400; the loads may read 128 bytes) */
 
 void
 xd_draw_flush(struct xd_context *ctx)
@@ -337,8 +447,21 @@ xd_draw_flush(struct xd_context *ctx)
       off += 8;
       u[off++] = 0x08; u[off++] = 0x01;
 
-      /* the fragment state program */
+      /* the fragment state program: texture state and sampler first */
       off = 0x40;
+      if (dr->tex) {
+         struct xd_resource *t = xd_resource(dr->tex);
+         uint64_t ts_va = stream->va + pbase + 0x400, w = dr->tex->width0, h = dr->tex->height0;
+
+         put64(pp + 0x400, 0x0344050aull | (w - 1) << 27 | (h - 1) << 41);
+         put64(pp + 0x408, t->bo->va >> 2);
+         put64(pp + 0x410, 0);
+         put64(pp + 0x418, dr->sampler);
+         put64(u + off, 0x00100017ull | (ts_va >> 2) << 26);
+         off += 8;
+         put64(u + off, 0x00100013ull | ((ts_va + 0x18) >> 2) << 26);
+         off += 8;
+      }
       memcpy(pp + 0x300, dr->fcb.data, dr->fcb.size);
       if (dr->fcb.size) {
          put64(u + off, 0x17 | (uint64_t)(DIV_ROUND_UP(dr->fcb.size, 4) & 0x1f) << 21 |
@@ -356,7 +479,10 @@ xd_draw_flush(struct xd_context *ctx)
       /* the PPP chunks */
       const uint32_t chunks[7][9] = {
          { 0x000c0000, nv, 0 },
-         { 0x000000c0, 0xffff8002, fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
+         /* resource counts: uniform registers / 32 (at least 1), textures / 8, samplers / 4 */
+         { 0x000000c0, 0xffff8000 | MAX2(DIV_ROUND_UP(dr->fcb.size, 128), 1) << 1 |
+                          (dr->tex ? 1 << 4 | 1 << 9 : 0),
+           fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
          { 0x00020000, (4 + nv) << 24 | 0x010000 },
          { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
          { 0x00000c00, 0x80000000 | (tx - 1), ty - 1, fui(W / 2.0f), fui(W / 2.0f),
@@ -418,6 +544,8 @@ xd_draw_flush(struct xd_context *ctx)
 out:
    xd_bo_destroy(dev, usc);
    xd_bo_destroy(dev, stream);
+   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr)
+      pipe_resource_reference(&dr->tex, NULL);
    util_dynarray_clear(&ctx->draws);
    ctx->clear = false;
 }
@@ -438,6 +566,13 @@ xd_draw_init(struct xd_context *ctx)
    p->bind_rasterizer_state = xd_bind_rasterizer_state;
    p->delete_rasterizer_state = xd_delete_state;
    p->set_framebuffer_state = xd_set_framebuffer_state;
+   p->create_sampler_view = xd_create_sampler_view;
+   p->sampler_view_destroy = xd_sampler_view_destroy;
+   p->sampler_view_release = u_default_sampler_view_release;
+   p->set_sampler_views = xd_set_sampler_views;
+   p->create_sampler_state = xd_create_sampler_state;
+   p->bind_sampler_states = xd_bind_sampler_states;
+   p->delete_sampler_state = xd_delete_state;
    p->clear = xd_clear;
    p->draw_vbo = xd_draw_vbo;
 }
@@ -447,5 +582,6 @@ xd_draw_fini(struct xd_context *ctx)
 {
    xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, NULL);
+   pipe_sampler_view_reference(&ctx->fs_view, NULL);
    util_dynarray_fini(&ctx->draws);
 }

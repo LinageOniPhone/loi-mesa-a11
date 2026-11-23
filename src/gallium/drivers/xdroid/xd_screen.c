@@ -47,6 +47,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
 
    if (templ->target == PIPE_BUFFER) {
       size = templ->width0;
+   } else if (templ->target == PIPE_TEXTURE_2D && (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
+              !(templ->bind & PIPE_BIND_RENDER_TARGET) && xd_format_sampled(templ->format) &&
+              xd_size_sampled(templ->width0, templ->height0) && templ->last_level == 0 &&
+              templ->array_size <= 1 && templ->depth0 <= 1 && templ->nr_samples <= 1) {
+      size = 0; /* below: twiddled RGBA8 */
    } else if (templ->target == PIPE_TEXTURE_2D && xd_format_renderable(templ->format) &&
               templ->last_level == 0 && templ->array_size <= 1 && templ->depth0 <= 1 &&
               templ->nr_samples <= 1) {
@@ -60,7 +65,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    res->base = *templ;
    res->base.screen = pscreen;
    pipe_reference_init(&res->base.reference, 1);
-   if (templ->target != PIPE_BUFFER) {
+   if (templ->target != PIPE_BUFFER && (templ->bind & PIPE_BIND_SAMPLER_VIEW) &&
+       !(templ->bind & PIPE_BIND_RENDER_TARGET)) {
+      res->twiddled = true;
+      size = (uint64_t)templ->width0 * templ->height0 * 4;
+   } else if (templ->target != PIPE_BUFFER) {
       res->stride = ALIGN_POT(templ->width0, 4) * 4;
       size = (uint64_t)res->stride * templ->height0;
    }
@@ -137,7 +146,11 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (target == PIPE_BUFFER)
       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
                         PIPE_BIND_VERTEX_BUFFER));
-   return target == PIPE_TEXTURE_2D && xd_format_renderable(format) &&
+   if (target != PIPE_TEXTURE_2D)
+      return false;
+   if (bind & PIPE_BIND_SAMPLER_VIEW)
+      return xd_format_sampled(format) && !(bind & PIPE_BIND_RENDER_TARGET);
+   return xd_format_renderable(format) &&
           !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR));
 }
 
