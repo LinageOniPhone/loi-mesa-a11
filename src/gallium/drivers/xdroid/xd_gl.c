@@ -233,12 +233,27 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static bool
 drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   bool *point_size = data;   /* a point draw: keep the size, set when kept */
+
    if (intr->intrinsic != nir_intrinsic_store_output)
       return false;
    gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location;
    if (b->shader->info.stage == MESA_SHADER_FRAGMENT || loc == VARYING_SLOT_POS ||
        loc >= VARYING_SLOT_VAR0)
       return false;
+   /* gl_PointSize, clamped to the sizes the screen advertises (as Mesa's
+    * PowerVR driver: 1 to 511) */
+   if (loc == VARYING_SLOT_PSIZ && point_size[0]) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *s = nir_fmin(b, nir_fmax(b, nir_channel(b, intr->src[0].ssa, 0),
+                                        nir_imm_float(b, 1.0f)),
+                            nir_imm_float(b, XD_POINT_SIZE_MAX));
+      nir_src_rewrite(&intr->src[0], s);
+      intr->num_components = 1;
+      nir_intrinsic_set_write_mask(intr, 1);
+      point_size[1] = true;
+      return true;
+   }
    nir_instr_remove(&intr->instr);
    return true;
 }
@@ -264,22 +279,6 @@ clip_minus_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *pos = intr->src[0].ssa;
    nir_def *z = nir_fmul_imm(b, nir_fadd(b, nir_channel(b, pos, 2), nir_channel(b, pos, 3)), 0.5);
    nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
-   return true;
-}
-
-/*
- * gl_PointCoord: points are one pixel (max_point_size 1), so the only
- * sample, at the pixel's centre, is the point's centre: (0.5, 0.5)
- * exactly, as GL computes it.
- */
-static bool
-point_coord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
-{
-   if (intr->intrinsic != nir_intrinsic_load_point_coord &&
-       intr->intrinsic != nir_intrinsic_load_point_coord_maybe_flipped)
-      return false;
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def_replace(&intr->def, nir_imm_vec2(b, 0.5f, 0.5f));
    return true;
 }
 
@@ -611,16 +610,16 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
                (void *)vl);
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, NULL);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, point_coord, nir_metadata_control_flow, NULL);
+   bool point_size[2] = { vl && vl->points, false };
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow,
+            point_size);
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
                NULL);
    /* a point draw: the size after the varyings (as Mesa's PowerVR driver
-    * places it; the PPP reads it with OUTPUT_SEL bit 18), always 1.0 (the
-    * driver's point sizes are 1 to 1, GLES 2's minimum) */
-   if (nir->info.stage == MESA_SHADER_VERTEX && vl && vl->points) {
+    * places it; the PPP reads it with OUTPUT_SEL bit 18), the shader's
+    * gl_PointSize or 1.0 (GLES leaves it undefined unwritten) */
+   if (nir->info.stage == MESA_SHADER_VERTEX && vl && vl->points && !point_size[1]) {
       nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
       nir_store_output(&b, nir_imm_float(&b, 1.0f), nir_imm_int(&b, 0),
                        .io_semantics = (nir_io_semantics){ .location = VARYING_SLOT_PSIZ,

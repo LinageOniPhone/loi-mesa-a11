@@ -54,6 +54,7 @@ bool xd_gl_vertex_format_supported(enum pipe_format f);
 /* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
 /* where a shader's uniforms are pushed (xd_gl.c) */
 #define XD_PUSH_MAX 512   /* the uniform registers: 256 halves */
+#define XD_POINT_SIZE_MAX 511.0f /* gl_PointSize's clamp (Mesa's PowerVR driver's range) */
 struct xd_uniform_layout {
    unsigned base;   /* push offset of the first uniform */
    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */

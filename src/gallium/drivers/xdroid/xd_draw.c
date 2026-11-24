@@ -73,6 +73,7 @@ struct xd_gfx_shader {
                                          * 2 noperspective (unknown: GL vertex shaders) */
    unsigned ntex;  /* textures sampled (fragment) */
    bool frag_z;    /* a fragment shader with varyings reads gl_FragCoord.z */
+   bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
    bool discards;  /* a fragment shader that discards */
    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
@@ -154,7 +155,7 @@ static unsigned
 put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
 {
    unsigned n = 0, total = fs->nvary, src[XD_MAX_VARYINGS], off = 0;
-   bool w = false, z = fs->frag_z;
+   bool w = false, z = fs->frag_z, p = fs->pntc;
 
    for (unsigned i = 0; i < fs->nvarys; ++i)
       w |= fs->vary_kind[i] == 0;
@@ -169,11 +170,11 @@ put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
       }
    }
    for (unsigned c = 0; c < 3; ++c) {
-      uint32_t *t = (uint32_t *)out + c * (1 + w + z + fs->nvarys);
+      uint32_t *t = (uint32_t *)out + c * (1 + w + z + fs->nvarys + p);
       unsigned slot = w + z;
 
       n = 0;
-      t[n++] = (1 + z + total) | (w + z + total) << 8;
+      t[n++] = (1 + z + total) | (w + z + total + 2 * p) << 8;
       if (w)
          t[n++] = 0x0c;
       /* z, after w (its slot the compiler's z_slot): 0x10c, iOS's word
@@ -187,6 +188,11 @@ put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
                   src[i] << 8 | slot << 16;
          slot += fs->vary_comps[i];
       }
+      /* gl_PointCoord: the sprite's coordinate (iOS's 0x4d word: two
+       * components, smooth, the point-sprite bit 6, no coefficient), two
+       * slots after the varyings, the compiler's */
+      if (p)
+         t[n++] = 0x4d | slot << 16;
    }
    return n;
 }
@@ -235,21 +241,25 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
          sh->nvary += glsl_get_components(var->type);
       }
    }
-   /* a fragment shader that reads z gets a slot for it after w (the
-    * table's z entry is not built yet) */
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && sh->nvarys) {
+   /* a fragment shader that reads gl_PointCoord gets the sprite's entry
+    * in the varying table, one that reads z (with a table) z's entry */
+   bool z = false;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_foreach_function_impl(impl, nir) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
-               if (instr->type == nir_instr_type_intrinsic &&
-                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord &&
-                   (nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4)) {
-                  sh->frag_z = true;   /* its varying table entry (put_varying_table) */
-               }
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               z |= intr->intrinsic == nir_intrinsic_load_frag_coord &&
+                    (nir_def_components_read(&intr->def) & 4);
+               sh->pntc |= intr->intrinsic == nir_intrinsic_load_point_coord ||
+                           intr->intrinsic == nir_intrinsic_load_point_coord_maybe_flipped;
             }
          }
       }
    }
+   sh->frag_z = z && (sh->nvarys || sh->pntc);   /* its entry (put_varying_table) */
    return true;
 }
 
@@ -504,6 +514,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
    sh->frag_z = vary.frag_z;
+   sh->pntc = vary.pntc;
    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
@@ -584,6 +595,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
    *cull |= rs->flatshade_first ? 0 : 1 << 8;
    *cull |= rs->scissor ? 1 << 9 : 0;
    *cull |= rs->front_ccw ? 1 << 10 : 0;
+   *cull |= rs->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT ? 1 << 11 : 0;
    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
    r->offset[0] = rs->offset_units;
    r->offset[1] = rs->offset_scale;
@@ -601,6 +613,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
    xd_context(pctx)->flat_last = v >> 8 & 1;
    xd_context(pctx)->scissor_enable = v >> 9 & 1;
    xd_context(pctx)->front_ccw = v >> 10 & 1;
+   xd_context(pctx)->sprite_upper_left = v >> 11 & 1;
    xd_context(pctx)->offset_tri = r && r->offset_tri;
    if (r)
       memcpy(xd_context(pctx)->offset, r->offset, sizeof(r->offset));
@@ -912,7 +925,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                     * the PowerVR driver (measured: opaque, 0, and fast
                     * punch-through, 4, ignore the discard) */
                    (translucent ? 1u << 24 : ctx->fs->discards ? 2u << 24 : 0) |
-                   (uint32_t)prims[info->mode].obj << 28;
+                   /* points: sprites, gl_PointCoord (0, 0) at the top
+                    * left (01UV, as the PowerVR driver for Vulkan's origin)
+                    * or bottom left (10UV) as st/mesa asks */
+                   (uint32_t)(prims[info->mode].obj == 4 && !ctx->sprite_upper_left
+                                 ? 2 : prims[info->mode].obj) << 28;
 
    /*
     * The stencil test (Rogue's ISPB, as iOS's: compare bits 25-27 in
@@ -1269,7 +1286,8 @@ xd_draw_flush(struct xd_context *ctx)
       }
       /* the varying table; the PDS-state chunk's last word counts its
        * entries (iOS's 2 with one varying; a fixed 2 fails with eight) */
-      unsigned vt_words = nv ? put_varying_table(u + 0x80, dr->fs) : 0;
+      const bool table = nv || dr->fs->pntc;
+      unsigned vt_words = table ? put_varying_table(u + 0x80, dr->fs) : 0;
       uint32_t vt = varying + (dr->flat_last ? 2 * 4 * vt_words : 0);
       if (xd_trace() && nv) {
          fprintf(stderr, "xdroid: varying table at %#x (copy at %#x), %u words, counts %#x:",
@@ -1285,7 +1303,7 @@ xd_draw_flush(struct xd_context *ctx)
          /* resource counts: uniform registers / 32 (at least 1), textures / 8, samplers / 4 */
          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
                           DIV_ROUND_UP(dr->ntex, 8) << 4 | DIV_ROUND_UP(dr->ntex, 4) << 9,
-           fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
+           fs_prog | 1 << 2, table ? vt : 0, table ? vt_words - 1 : 0 },
          /* OUTPUT_SEL: the vertex's size, w (bit 16), a point size (bit 18),
           * z for the fragment shader (Rogue's tsp_unclamped_z_pres, bit 21:
           * the TSP's data becomes w, z, the varyings, as the PowerVR

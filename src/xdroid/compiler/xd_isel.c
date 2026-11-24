@@ -1081,6 +1081,29 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       return;
    }
 
+   case nir_intrinsic_load_point_coord:
+   case nir_intrinsic_load_point_coord_maybe_flipped: {
+      /* both components in one read, as a two-component varying */
+      const unsigned loc = VARYING_SLOT_PNTC;
+      if (c->stage != MESA_SHADER_FRAGMENT || c->io_count[loc] != 2 ||
+          intr->def.bit_size != 32) {
+         fail(c, user, "point coordinate");
+         return;
+      }
+      struct val *v = &c->vary[loc][0];
+      if (!cached(c, v)) {
+         struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 2, .slot = c->io_slot[loc], .mode = 1,
+                            .format = 32};
+         set_cached(c, v, push_def(c, &t, 64));
+      }
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         struct val r = ssa_val(v->moved, 32);
+         r.offset = 2 * i;
+         *val_of(c, &intr->def, i) = r;
+      }
+      return;
+   }
+
    case nir_intrinsic_load_front_face: {
       /* sr62 is 1 for a back-facing triangle, 0 otherwise (Apple's
        * front_facing: get_sr 62, then u[sr62] for ff ? u[0] : u[1]); the
@@ -1978,6 +2001,31 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          }
       }
       c.io_slot[VARYING_SLOT_POS] = 0;
+      /* gl_PointCoord: the sprite's coordinate after the varyings, two
+       * components read without perspective (the varying table's
+       * point-sprite entry, xd_draw.c) */
+      if (c.stage == MESA_SHADER_FRAGMENT) {
+         bool pntc = false;
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_point_coord ||
+                    nir_instr_as_intrinsic(instr)->intrinsic ==
+                       nir_intrinsic_load_point_coord_maybe_flipped))
+                  pntc = true;
+            }
+         }
+         if (pntc) {
+            c.io_slot[VARYING_SLOT_PNTC] = next;
+            c.io_count[VARYING_SLOT_PNTC] = 2;
+            c.io_mode[VARYING_SLOT_PNTC] = 1;
+            c.io_flags[VARYING_SLOT_PNTC] = 0;
+            for (unsigned k = 0; k < 2; ++k)
+               c.vary[VARYING_SLOT_PNTC][k] = (struct val){.kind = VAL_NONE, .moved = -1};
+            next += 2;
+            s->frag_vary = true;   /* the pipeline has a varying table */
+         }
+      }
       /* a point size: after the varyings (as Mesa's PowerVR driver places
        * it; the driver's OUTPUT_SEL bit 18 points the PPP at it) */
       if (c.stage == MESA_SHADER_VERTEX) {

@@ -280,7 +280,7 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as
-    * load_point_coord (xd_gl.c) */
+    * load_point_coord (the sprite's varying table entry) */
    caps->fs_face_is_integer_sysval = true;
    /* gl_FragCoord: the pixel from sr80/81 + 0.5, row 0 at the top (st/mesa
     * flips y for GL's lower-left origin) */
@@ -307,7 +307,8 @@ xd_init_caps(struct xd_screen *screen)
    caps->uma = true;
    caps->max_line_width = 1;
    caps->max_line_width_aa = 1;
-   caps->max_point_size = 1;
+   caps->min_point_size = 1;                 /* the shader clamps to these (xd_gl.c) */
+   caps->max_point_size = XD_POINT_SIZE_MAX;
    caps->max_point_size_aa = 1;
    caps->max_texture_anisotropy = 1;
    caps->max_texture_lod_bias = 0;
