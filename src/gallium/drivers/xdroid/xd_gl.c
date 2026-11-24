@@ -405,6 +405,16 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
    o.rt[0].rgb = (nir_lower_blend_channel){bk->rgb_func, bk->rgb_src, bk->rgb_dst};
    o.rt[0].alpha = (nir_lower_blend_channel){bk->alpha_func, bk->alpha_src, bk->alpha_dst};
    o.rt[0].colormask = bk->colormask;
+   if (!bk->colormask) {
+      /* no colour written (st/mesa's masked depth or stencil clear, a
+       * colour mask of 0): nir_lower_blend drops the store, and the
+       * program's tail would store zeros into the tile. The same as
+       * keeping the tile: source * 0 + tile * 1, all channels. */
+      o.rt[0].rgb = (nir_lower_blend_channel){PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO,
+                                              PIPE_BLENDFACTOR_ONE};
+      o.rt[0].alpha = o.rt[0].rgb;
+      o.rt[0].colormask = 0xf;
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, color_to_data0, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_blend, &o);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, blend_constant, nir_metadata_control_flow,

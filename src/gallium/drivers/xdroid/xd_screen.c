@@ -305,6 +305,9 @@ xd_init_caps(struct xd_screen *screen)
     * PowerVR driver reports subPixelPrecisionBits; GLES 2 needs 4) */
    caps->rasterizer_subpixel_bits = 4;
    caps->max_vertex_attrib_stride = 2048;
+   /* core Mesa's buffer for current vertex attributes (glVertexAttrib*,
+    * vbo_exec): 0 mapped an empty buffer (dEQP's state reset asserted) */
+   caps->gl_begin_end_buffer_size = 512 * 1024;
    caps->max_varyings = 8;
    caps->accelerated = 1;
    caps->uma = true;

@@ -81,7 +81,7 @@ struct xd_gfx_shader {
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
    nir_shader *gl_nir;
    unsigned gl_attribs;
-   struct xd_variant variants[8];
+   struct xd_variant variants[32];
    unsigned nvariants;
    /* an OpenGL fragment shader: compiled per blend state (blending is
     * fragment code) */
@@ -90,7 +90,7 @@ struct xd_gfx_shader {
       struct xd_blend_key key;
       struct xd_bo *code;
       unsigned chunks;
-   } fs_variants[8];
+   } fs_variants[32];
    unsigned nfs_variants;
 };
 
@@ -356,8 +356,11 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
       if (!memcmp(&sh->variants[i].key, vl, sizeof(*vl)))
          return &sh->variants[i];
    if (sh->nvariants == ARRAY_SIZE(sh->variants)) {
-      mesa_loge("xdroid: too many vertex layouts for one vertex shader");
-      return NULL;
+      /* full: start over; the recorded draws keep the old code until the
+       * pass is submitted (retired buffers) */
+      for (unsigned i = 0; i < sh->nvariants; ++i)
+         xd_draw_retire(xd_context(pctx), sh->variants[i].code);
+      sh->nvariants = 0;
    }
    struct xd_variant *v = &sh->variants[sh->nvariants];
    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
@@ -423,8 +426,12 @@ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
          break;
    if (i == sh->nfs_variants) {
       if (i == ARRAY_SIZE(sh->fs_variants)) {
-         mesa_loge("xdroid: too many blend states for one fragment shader");
-         return false;
+         /* full (every colour mask of st/mesa's clear shader, blend
+          * constants folded in): start over, as for vertex layouts. Before,
+          * the draw was dropped (dEQP color_clear.masked_*). */
+         for (unsigned j = 0; j < sh->nfs_variants; ++j)
+            xd_draw_retire(xd_context(pctx), sh->fs_variants[j].code);
+         sh->nfs_variants = i = 0;
       }
       nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
 
@@ -861,6 +868,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
             return;
          }
          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
+         if (xd_trace() && a == 0 && xd_resource(b->buffer.resource)->bo->map) {
+            const float *f = (const float *)((const uint8_t *)xd_resource(b->buffer.resource)->bo->map +
+                                             b->buffer_offset + e->src_offset +
+                                             (uint64_t)draws[0].start * stride);
+            fprintf(stderr, "xdroid: attribute 0 at %#" PRIx64 " (stride %u): %g %g %g %g | %g %g %g %g\n",
+                    addr, stride, f[0], f[1], f[2], f[3], f[stride / 4], f[stride / 4 + 1],
+                    f[stride / 4 + 2], f[stride / 4 + 3]);
+         }
          pass_buffer(ctx, b->buffer.resource);
          memcpy(attrs + 16 * a, &addr, 8);
          memcpy(attrs + 16 * a + 8, &stride, 4);
@@ -948,8 +963,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    uint32_t ispas[2] = { ispa, ispa }, ispbs[2] = { 0x0e000000, 0x0e000000 }, ispctl = 0x40000;
    if (ctx->zs && xd_resource(ctx->zs)->stencil && dsa && dsa->stencil[0].enabled) {
       for (unsigned f = 0; f < 2; ++f) {
-         const struct pipe_stencil_state *st = &dsa->stencil[f && dsa->stencil[1].enabled ? 1 : 0];
-         unsigned ref = ctx->stencil_ref.ref_value[f && dsa->stencil[1].enabled ? 1 : 0];
+         /* the hardware's front words are for clockwise triangles (as
+          * PPP_CTRL's cull mode and gl_FrontFacing see them): GL's front
+          * state goes to the back words with counter-clockwise fronts, as
+          * Mesa's PowerVR driver swaps them */
+         const unsigned gf = ctx->front_ccw ? !f : f;
+         const unsigned i = gf && dsa->stencil[1].enabled ? 1 : 0;
+         const struct pipe_stencil_state *st = &dsa->stencil[i];
+         unsigned ref = ctx->stencil_ref.ref_value[i];
 
          ispas[f] |= ref & 0xff;
          ispbs[f] = st->func << 25 | sop[st->fail_op] << 22 | sop[st->zfail_op] << 19 |
@@ -1008,6 +1029,28 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
 
       if (draws[i].count < prims[info->mode].min)
          continue;
+      /* GL clips primitives to the viewport, the hardware to its guard
+       * band only: the viewport's rectangle is the draw's scissor (with
+       * GL's scissor, their intersection). Not for points, whose squares
+       * GL draws whole when the centre is inside. */
+      if (ctx->has_viewport && info->mode != MESA_PRIM_POINTS) {
+         const float *t = ctx->viewport.translate, *sc = ctx->viewport.scale;
+         unsigned v[4] = {
+            (unsigned)CLAMP(floorf(t[0] - fabsf(sc[0])), 0.0f, 65535.0f),
+            (unsigned)CLAMP(floorf(t[1] - fabsf(sc[1])), 0.0f, 65535.0f),
+            (unsigned)CLAMP(ceilf(t[0] + fabsf(sc[0])), 0.0f, 65535.0f),
+            (unsigned)CLAMP(ceilf(t[1] + fabsf(sc[1])), 0.0f, 65535.0f),
+         };
+         if (d.scissor) {
+            v[0] = MAX2(v[0], d.sc[0]);
+            v[1] = MAX2(v[1], d.sc[1]);
+            v[2] = MAX2(MIN2(v[2], d.sc[2]), v[0]);
+            v[3] = MAX2(MIN2(v[3], d.sc[3]), v[1]);
+         }
+         d.scissor = true;
+         for (unsigned k = 0; k < 4; ++k)
+            d.sc[k] = v[k];
+      }
       push_uniforms(ctx, ctx->vs, &ctx->cb[MESA_SHADER_VERTEX], d.vcb.data, &d.vcb.size,
                     &d.vcb.mem_ptr, &d.vcb.mem_off);
       push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], d.fcb.data, &d.fcb.size,
@@ -1281,8 +1324,11 @@ xd_draw_flush(struct xd_context *ctx)
       u[off++] = 0x08; u[off++] = 0x01;
       assert(off <= 0x80); /* texture 16 + uniforms 32 + launch 8 + 6 bytes */
       if (xd_trace())
-         fprintf(stderr, "xdroid: draw %u: ISP ctl %08x, front %08x %08x, back %08x %08x\n", d,
-                 dr->ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1]);
+         fprintf(stderr, "xdroid: draw %u: ISP ctl %08x, front %08x %08x, back %08x %08x; "
+                 "scissor %d (%u,%u)-(%u,%u), viewport x %g%+g y %g%+g\n", d,
+                 ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1],
+                 dr->scissor ? (int)scindex : -1, dr->sc[0], dr->sc[1], dr->sc[2], dr->sc[3],
+                 dr->vp[0], dr->vp[1], dr->vp[2], dr->vp[3]);
       if (xd_trace()) {
          fprintf(stderr, "xdroid: draw %u: vertex constants %u bytes, fragment %u bytes; "
                  "fragment state program:", d, dr->vcb.size, dr->fcb.size);
