@@ -26,6 +26,23 @@ xd_format_sampled(enum pipe_format f)
    return xd_tex_format(f) != NULL;
 }
 
+/*
+ * Depth textures (GL_OES_depth_texture, always on in ES 2): the sampler
+ * reads the depth plane the render job stores. That plane's 32x32 tiles,
+ * Morton inside and in the texture twiddle's order over the tile grid
+ * (K4j), are a twiddled R32 float image (R16 unorm for Z16) wherever both
+ * sides are 32 pixels or more; uploads use the texture twiddle. The view's
+ * format (Asahi's channel codes: R32 0x21 float, R16 0x09 unorm).
+ */
+const struct xd_tex_format *xd_tex_format_zs(const struct xd_resource *res);
+/* a depth plane that was only ever cleared, filled with its clear values
+ * (the pass clears in the tile; memory holds nothing yet) */
+void xd_zs_materialize(struct xd_resource *res);
+/* copy a box between a depth (and stencil) resource and linear memory in
+ * the resource's own format */
+void xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin,
+                    unsigned lin_stride, bool to_texture);
+
 /* a twiddled texture's levels (iOS's getLevelOffset): fills
  * res->level_offset, returns the size */
 uint64_t xd_tex_layout(struct xd_resource *res);

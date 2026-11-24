@@ -80,6 +80,97 @@ xd_tex_format(enum pipe_format f)
    return NULL;
 }
 
+static const struct xd_tex_format zs_r32 = { PIPE_FORMAT_R32_FLOAT, 0x21, 4, 4 };
+static const struct xd_tex_format zs_r16 = { PIPE_FORMAT_R16_UNORM, 0x09, 0, 2 };
+
+const struct xd_tex_format *
+xd_tex_format_zs(const struct xd_resource *res)
+{
+   return res->depth16 ? &zs_r16 : &zs_r32;
+}
+
+void
+xd_zs_materialize(struct xd_resource *res)
+{
+   const unsigned w = res->base.width0, h = res->base.height0;
+
+   if (!res->bo->map)
+      return;
+   if (!res->depth_valid) {
+      const uint64_t n = (res->depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h)) /
+                         (res->depth16 ? 2 : 4);
+      if (res->depth16) {
+         uint16_t *p = res->bo->map;
+         for (uint64_t i = 0; i < n; ++i)
+            p[i] = res->depth_clear;
+      } else {
+         uint32_t *p = res->bo->map;
+         for (uint64_t i = 0; i < n; ++i)
+            p[i] = res->depth_clear;
+      }
+      res->depth_valid = true;
+   }
+   if (res->stencil && !res->stencil_valid) {
+      memset((uint8_t *)res->bo->map + XD_STENCIL_OFFSET(w, h), res->stencil_clear,
+             XD_STENCIL_SIZE(w, h));
+      res->stencil_valid = true;
+   }
+}
+
+void
+xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin,
+               unsigned lin_stride, bool to_texture)
+{
+   const enum pipe_format f = res->base.format;
+   const unsigned w = res->base.width0, h = res->base.height0;
+   const unsigned bpp = util_format_get_blocksize(f);
+   uint8_t *depth = res->bo->map, *stencil = depth + XD_STENCIL_OFFSET(w, h);
+   uint32_t mx, my;
+
+   xd_twiddle_masks(util_next_power_of_two(w), util_next_power_of_two(h), &mx, &my);
+   for (int y = 0; y < box->height; ++y) {
+      const uint32_t ty = xd_pdep(box->y + y, my);
+      uint8_t *l = lin + (size_t)y * lin_stride;
+
+      for (int x = 0; x < box->width; ++x, l += bpp) {
+         const uint32_t i = ty | xd_pdep(box->x + x, mx);
+         uint32_t v = 0, s = 0;
+         float d;
+
+         if (f == PIPE_FORMAT_Z16_UNORM) {
+            if (to_texture)
+               memcpy(depth + 2 * i, l, 2);
+            else
+               memcpy(l, depth + 2 * i, 2);
+            continue;
+         }
+         if (to_texture) {
+            memcpy(&v, l, 4);
+            switch (f) {
+            case PIPE_FORMAT_Z32_FLOAT: memcpy(&d, &v, 4); break;
+            case PIPE_FORMAT_X8Z24_UNORM:
+            case PIPE_FORMAT_S8_UINT_Z24_UNORM: d = (v >> 8) / 16777215.0f; s = v & 0xff; break;
+            default: d = (v & 0xffffff) / 16777215.0f; s = v >> 24; break; /* Z24X8, Z24S8 */
+            }
+            memcpy(depth + 4 * i, &d, 4);
+            if (res->stencil)
+               stencil[i] = s;
+         } else {
+            memcpy(&d, depth + 4 * i, 4);
+            const uint32_t z = (uint32_t)(CLAMP(d, 0.0f, 1.0f) * 16777215.0f + 0.5f);
+            s = res->stencil ? stencil[i] : 0;
+            switch (f) {
+            case PIPE_FORMAT_Z32_FLOAT: memcpy(&v, &d, 4); break;
+            case PIPE_FORMAT_X8Z24_UNORM:
+            case PIPE_FORMAT_S8_UINT_Z24_UNORM: v = z << 8 | s; break;
+            default: v = z | s << 24; break;
+            }
+            memcpy(l, &v, 4);
+         }
+      }
+   }
+}
+
 uint64_t
 xd_tex_layout(struct xd_resource *res)
 {
@@ -161,13 +252,14 @@ void
 xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
 {
    const struct xd_resource *res = xd_resource(v->base.texture);
-   const struct xd_tex_format *f = xd_tex_format(v->base.format);
+   const bool zs = xd_format_depth(res->base.format);
+   const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(v->base.format);
    const uint64_t levels = res->twiddled ? res->base.last_level + 1 : 1;
    const uint64_t width = res->base.width0, height = res->base.height0;
 
    const bool cube = res->base.target == PIPE_TEXTURE_CUBE;
 
-   w[0] = (cube ? 6 : 2) | (res->twiddled ? 1 << 3 : 0) | f->channels << 5 | f->type << 12 |
+   w[0] = (cube ? 6 : 2) | (res->twiddled || zs ? 1 << 3 : 0) | f->channels << 5 | f->type << 12 |
           (uint64_t)v->swizzle[0] << 15 | (uint64_t)v->swizzle[1] << 18 |
           (uint64_t)v->swizzle[2] << 21 | (uint64_t)v->swizzle[3] << 24 | (width - 1) << 27 |
           (height - 1) << 41 | (levels - 1) << 59 | (uint64_t)(levels > 1) << 63;
@@ -175,7 +267,7 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
    if (cube && res->layer_stride >= 16384)
       w[1] |= 1ull << 62; /* faces 16 KiB aligned */
    w[2] = 0;
-   if (!res->twiddled) {
+   if (!res->twiddled && !zs) {
       w[1] |= (((uint64_t)res->stride << 42) + 0x3ffffc0000000000ull) & 0x3fffc00000000000ull;
       w[1] |= 1ull << 63;
       w[2] = ((uint64_t)res->stride * height) >> 4;

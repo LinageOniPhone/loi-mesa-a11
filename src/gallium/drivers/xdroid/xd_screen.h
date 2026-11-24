@@ -38,6 +38,21 @@ struct xd_resource {
    uint8_t stencil_clear;
 };
 
+/*
+ * Depth buffers: the depth test runs in the tile; the render job loads it
+ * from and stores it to the depth resource (32-bit float tiles, x-droid
+ * kernel patch 0036; Z16 as 16-bit unorm, patch 0038), so depth survives
+ * from one pass to the next. Depth textures sample the same plane
+ * (xd_texture.h).
+ */
+static inline bool
+xd_format_depth(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
+          f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
+          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
+}
+
 /* the 16-bit packed colour buffers (kernel patch 0040): the kernel's format
  * code (0: none) */
 static inline unsigned

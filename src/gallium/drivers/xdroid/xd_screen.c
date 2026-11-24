@@ -43,19 +43,6 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
  * one layer, one sample): rows of a multiple of 4 pixels, as the kernel's
  * render job needs them.
  */
-/*
- * Depth buffers: the depth test runs in the tile; the render job loads it
- * from and stores it to the depth resource (32-bit float tiles, x-droid
- * kernel patch 0036; Z16 as 16-bit unorm, patch 0038), so depth survives
- * from one pass to the next.
- */
-static bool
-xd_format_depth(enum pipe_format f)
-{
-   return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
-          f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
-          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
-}
 
 /*
  * Sampled textures are twiddled, also those that may become render targets
@@ -86,7 +73,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       size = 0; /* below: twiddled */
    } else if (templ->target == PIPE_TEXTURE_2D &&
               (xd_format_renderable(templ->format) ||
-               (xd_format_depth(templ->format) && (templ->bind & PIPE_BIND_DEPTH_STENCIL))) &&
+               (xd_format_depth(templ->format) &&
+                (templ->bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)))) &&
               templ->last_level == 0 && templ->array_size <= 1 && templ->depth0 <= 1 &&
               templ->nr_samples <= 1) {
       size = 0; /* below */
@@ -228,10 +216,13 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    /* sampled: twiddled (xd_twiddled_texture), render targets too (st/mesa
     * needs GLES's renderable formats so; drawing into those other than
     * RGBA8 and BGRA8 is refused at the draw) */
+   /* depth textures: the depth plane, sampled in place (xd_texture.h) */
+   if (xd_format_depth(format) && (bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)))
+      return !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR));
    if (bind & PIPE_BIND_SAMPLER_VIEW)
       return xd_format_sampled(format);
    if (bind & PIPE_BIND_DEPTH_STENCIL)
-      return xd_format_depth(format) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR));
+      return false;
    return xd_format_renderable(format) &&
           !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR));
 }

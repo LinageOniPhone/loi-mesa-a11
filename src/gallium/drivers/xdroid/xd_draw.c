@@ -645,13 +645,14 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
                        const struct pipe_sampler_view *templ)
 {
    struct xd_resource *res = xd_resource(tex);
-   const struct xd_tex_format *f = xd_tex_format(templ->format);
+   const bool zs = tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format);
+   const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(templ->format);
    struct xd_sampler_view *v;
 
    if (!f || tex->target != templ->target ||
        (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE) ||
-       f->bpp != util_format_get_blocksize(tex->format) ||
-       (!res->twiddled && (res->stride & 15))) {
+       (!zs && f->bpp != util_format_get_blocksize(tex->format)) ||
+       (!zs && !res->twiddled && (res->stride & 15))) {
       mesa_loge("xdroid: a view of %s as %s (target %u) is not supported yet",
                 util_format_name(tex->format), util_format_name(templ->format), templ->target);
       return NULL;
@@ -672,6 +673,9 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
                                  templ->swizzle_a };
    for (unsigned c = 0; c < 4; ++c) {
       unsigned s = vs[c] <= PIPE_SWIZZLE_W ? desc->swizzle[vs[c]] : vs[c];
+      if (zs) /* the depth plane's channel 0; nothing else to read (stencil: 0) */
+         s = vs[c] == PIPE_SWIZZLE_X ? 0 : vs[c] == PIPE_SWIZZLE_W || vs[c] == PIPE_SWIZZLE_1
+                                               ? PIPE_SWIZZLE_1 : PIPE_SWIZZLE_0;
       v->swizzle[c] = s == PIPE_SWIZZLE_0 ? 5 : s == PIPE_SWIZZLE_1 ? 4 : s;
    }
    return &v->base;
@@ -868,6 +872,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
             return;
          }
          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
+         if ((addr | stride) & 3)
+            vl.unaligned |= 1u << a;
          if (xd_trace() && a == 0 && xd_resource(b->buffer.resource)->bo->map) {
             const float *f = (const float *)((const uint8_t *)xd_resource(b->buffer.resource)->bo->map +
                                              b->buffer_offset + e->src_offset +
@@ -1092,7 +1098,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          continue; /* the hardware's index list counts from vertex 0 */
       }
       for (unsigned t = 0; t < d.ntex; ++t) {
-         pipe_resource_reference(&d.tex[t], ctx->fs_views[t]->texture);
+         struct pipe_resource *tex = ctx->fs_views[t]->texture;
+         /* a depth texture that was only cleared: its values into memory */
+         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs)
+            xd_zs_materialize(xd_resource(tex));
+         pipe_resource_reference(&d.tex[t], tex);
          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
          d.sampler[t] = ctx->fs_samplers[t] ? ctx->fs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP;
       }
@@ -1571,7 +1581,7 @@ xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo)
 bool
 xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
 {
-   if (pres == ctx->target && (ctx->draws.size || ctx->clear))
+   if ((pres == ctx->target || (pres && pres == ctx->zs)) && (ctx->draws.size || ctx->clear))
       return true;
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
       for (unsigned t = 0; t < dr->ntex; ++t)

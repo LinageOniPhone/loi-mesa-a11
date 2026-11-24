@@ -160,6 +160,30 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
       return NULL;
    if (xd_draw_uses(xd_context(pctx), pres))
       xd_draw_flush(xd_context(pctx));
+   if (xd_format_depth(pres->format)) {
+      /* depth textures: a staging copy in the format, the plane's tiles
+       * converted (xd_zs_copy_box) */
+      struct xd_transfer *zt = CALLOC_STRUCT(xd_transfer);
+      const unsigned bpp = util_format_get_blocksize(pres->format);
+
+      if (!zt)
+         return NULL;
+      zt->staging = malloc((size_t)box->width * box->height * bpp);
+      if (!zt->staging) {
+         FREE(zt);
+         return NULL;
+      }
+      xd_zs_materialize(res);
+      pipe_resource_reference(&zt->base.resource, pres);
+      zt->base.usage = usage;
+      zt->base.box = *box;
+      zt->base.stride = box->width * bpp;
+      zt->base.layer_stride = (uintptr_t)zt->base.stride * box->height;
+      if (usage & PIPE_MAP_READ)
+         xd_zs_copy_box(res, box, zt->staging, zt->base.stride, false);
+      *out = &zt->base;
+      return zt->staging;
+   }
    t = CALLOC_STRUCT(pipe_transfer);
    if (!t)
       return NULL;
@@ -201,9 +225,79 @@ xd_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
 static void
 xd_texture_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
 {
-   if (xd_resource(t->resource)->twiddled)
+   if (xd_resource(t->resource)->twiddled) {
       xd_twiddled_unmap((struct xd_transfer *)t);
+   } else if (t->resource->target != PIPE_BUFFER && xd_format_depth(t->resource->format)) {
+      struct xd_transfer *zt = (struct xd_transfer *)t;
+      if (t->usage & PIPE_MAP_WRITE)
+         xd_zs_copy_box(xd_resource(t->resource), &t->box, zt->staging, t->stride, true);
+      free(zt->staging);
+   }
    xd_buffer_unmap(pctx, t);
+}
+
+/*
+ * pipe->blit on the CPU (glCopyTexImage2D, glCopyTexSubImage2D, st/mesa's
+ * format conversions): the pass runs first, then each destination pixel
+ * takes the nearest source pixel (scaling and flips), unpacked to floats
+ * and packed again (any colour format the maps give); channels outside
+ * the mask keep the destination's. Colour only, no scissor or alpha
+ * blend; a box per call.
+ */
+static void
+xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
+{
+   struct pipe_box sb = info->src.box, db = info->dst.box;
+   struct pipe_transfer *st = NULL, *dt = NULL;
+   bool fx = false, fy = false;
+   uint8_t *s, *d;
+
+   if (!(info->mask & PIPE_MASK_RGBA) || info->scissor_enable || info->alpha_blend ||
+       util_format_is_depth_or_stencil(info->src.format) ||
+       util_format_is_depth_or_stencil(info->dst.format) || sb.depth != 1 || db.depth != 1) {
+      mesa_logw("xdroid: blit %s -> %s (mask %#x) not supported yet",
+                util_format_name(info->src.format), util_format_name(info->dst.format),
+                info->mask);
+      return;
+   }
+   if (sb.width < 0) { sb.x += sb.width; sb.width = -sb.width; fx = !fx; }
+   if (sb.height < 0) { sb.y += sb.height; sb.height = -sb.height; fy = !fy; }
+   if (db.width < 0) { db.x += db.width; db.width = -db.width; fx = !fx; }
+   if (db.height < 0) { db.y += db.height; db.height = -db.height; fy = !fy; }
+   if (!sb.width || !sb.height || !db.width || !db.height)
+      return;
+   xd_draw_flush(xd_context(pctx));
+   s = pctx->texture_map(pctx, info->src.resource, info->src.level, PIPE_MAP_READ, &sb, &st);
+   const bool partial = (info->mask & PIPE_MASK_RGBA) != PIPE_MASK_RGBA;
+   d = s ? pctx->texture_map(pctx, info->dst.resource, info->dst.level,
+                             PIPE_MAP_WRITE | (partial ? PIPE_MAP_READ : 0), &db, &dt)
+         : NULL;
+   float *srow = malloc(sizeof(float) * 4 * sb.width), *drow = malloc(sizeof(float) * 4 * db.width);
+   if (s && d && srow && drow) {
+      for (int y = 0; y < db.height; ++y) {
+         int sy = (int)(((int64_t)y * 2 + 1) * sb.height / (2 * db.height));
+         if (fy)
+            sy = sb.height - 1 - sy;
+         util_format_unpack_rgba(info->src.format, srow, s + (size_t)sy * st->stride, sb.width);
+         if (partial) /* channels left out keep the destination's */
+            util_format_unpack_rgba(info->dst.format, drow, d + (size_t)y * dt->stride, db.width);
+         for (int x = 0; x < db.width; ++x) {
+            int sx = (int)(((int64_t)x * 2 + 1) * sb.width / (2 * db.width));
+            if (fx)
+               sx = sb.width - 1 - sx;
+            for (unsigned c = 0; c < 4; ++c)
+               if (info->mask & (PIPE_MASK_R << c))
+                  drow[4 * x + c] = srow[4 * sx + c];
+         }
+         util_format_pack_rgba(info->dst.format, d + (size_t)y * dt->stride, drow, db.width);
+      }
+   }
+   free(srow);
+   free(drow);
+   if (dt)
+      pctx->texture_unmap(pctx, dt);
+   if (st)
+      pctx->texture_unmap(pctx, st);
 }
 
 static void
@@ -482,6 +576,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    /* st/mesa gathers a texture's levels with it: on the CPU, through the
     * maps (twiddled levels untwiddled and twiddled again) */
    p->resource_copy_region = util_resource_copy_region;
+   p->blit = xd_blit;
    p->texture_subdata = u_default_texture_subdata;
    p->resource_release = u_default_resource_release;
    p->buffer_subdata = u_default_buffer_subdata;

@@ -147,10 +147,26 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 /* one channel of a vertex attribute, converted to 32 bits as the format says */
 static nir_def *
-load_channel(nir_builder *b, nir_def *addr, const struct util_format_channel_description *ch)
+load_channel(nir_builder *b, nir_def *addr, const struct util_format_channel_description *ch,
+             bool unaligned)
 {
-   nir_def *raw = nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8), ch->size / 8, 1,
-                                  ch->size);
+   nir_def *raw;
+
+   if (unaligned && ch->size > 8) {
+      /* GLES allows any stride and offset; the GPU's wider loads need
+       * alignment (dEQP's 17-byte strides read garbage): bytes, put
+       * together */
+      nir_def *v = NULL;
+      for (unsigned i = 0; i < ch->size / 8; ++i) {
+         nir_def *byte = nir_u2u32(b, nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8 + i),
+                                                      1, 1, 8));
+         byte = i ? nir_ishl_imm(b, byte, 8 * i) : byte;
+         v = v ? nir_ior(b, v, byte) : byte;
+      }
+      raw = ch->size == 32 ? v : nir_u2u16(b, v);
+   } else {
+      raw = nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8), ch->size / 8, 1, ch->size);
+   }
 
    switch (ch->type) {
    case UTIL_FORMAT_TYPE_FLOAT:
@@ -219,7 +235,7 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned k = comp + i, sw = d ? d->swizzle[k] : PIPE_SWIZZLE_0;
 
       if (sw <= PIPE_SWIZZLE_W)
-         c[i] = load_channel(b, addr, &d->channel[sw]);
+         c[i] = load_channel(b, addr, &d->channel[sw], vl->unaligned >> a & 1);
       else if (sw == PIPE_SWIZZLE_1 || (!d && k == 3))
          c[i] = integer ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f);
       else
