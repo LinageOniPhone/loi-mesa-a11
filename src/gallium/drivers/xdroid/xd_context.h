@@ -41,6 +41,8 @@ struct xd_context {
    bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
    bool scissor_enable;             /* the rasterizer's scissor test */
    struct pipe_scissor_state scissor; /* its rectangle (framebuffer pixels) */
+   bool offset_tri;                 /* GL_POLYGON_OFFSET_FILL */
+   float offset[3];                 /* glPolygonOffset's units, factor, then the clamp */
    struct pipe_sampler_view *fs_views[16]; /* fragment textures */
    uint64_t fs_samplers[16];        /* fragment samplers' words (0: none bound) */
 

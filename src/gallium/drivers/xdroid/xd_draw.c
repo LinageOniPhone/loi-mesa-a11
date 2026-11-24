@@ -98,6 +98,8 @@ struct xd_draw {
    bool psize;                /* points: the vertex's size after its varyings */
    bool scissor;              /* the scissor test, sc its rectangle */
    uint16_t sc[4];            /* xmin, ymin, xmax, ymax (maxima exclusive) */
+   bool dbias;                /* the polygon offset, db its table entry */
+   float db[3];               /* constant, slope factor, clamp (Rogue's) */
    bool flat_last;            /* flat varyings from the triangle's last vertex */
    uint64_t fs_code_va;
    unsigned fs_chunks;
@@ -507,6 +509,14 @@ xd_bind_fs_state(struct pipe_context *pctx, void *cso)
 
 /* ---- fixed-function state ---- */
 
+/* the rasterizer state: the bits first (cull, provoking vertex,
+ * scissor), then the polygon offset */
+struct xd_rasterizer {
+   unsigned bits;
+   bool offset_tri;
+   float offset[3];
+};
+
 /*
  * PPP_CTRL bits 0-1, the cull mode (Orchard's A10 notes): the lab culled
  * the back faces of a cube with counter-clockwise fronts with 1, so 1 culls
@@ -516,7 +526,8 @@ xd_bind_fs_state(struct pipe_context *pctx, void *cso)
 static void *
 xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasterizer_state *rs)
 {
-   unsigned *cull = MALLOC(sizeof(unsigned));
+   struct xd_rasterizer *r = CALLOC_STRUCT(xd_rasterizer);
+   unsigned *cull = &r->bits;
    bool cw_is_back = rs->front_ccw;
 
    if (rs->cull_face == PIPE_FACE_NONE)
@@ -528,17 +539,25 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
    /* the provoking vertex for flat varyings: GL's last unless asked */
    *cull |= rs->flatshade_first ? 0 : 1 << 8;
    *cull |= rs->scissor ? 1 << 9 : 0;
-   return cull;
+   r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
+   r->offset[0] = rs->offset_units;
+   r->offset[1] = rs->offset_scale;
+   r->offset[2] = rs->offset_clamp;
+   return r;
 }
 
 static void
 xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
-   unsigned v = cso ? *(unsigned *)cso : 0;
+   const struct xd_rasterizer *r = cso;
+   unsigned v = r ? r->bits : 0;
 
    xd_context(pctx)->cull = v & 3;
    xd_context(pctx)->flat_last = v >> 8 & 1;
    xd_context(pctx)->scissor_enable = v >> 9 & 1;
+   xd_context(pctx)->offset_tri = r && r->offset_tri;
+   if (r)
+      memcpy(xd_context(pctx)->offset, r->offset, sizeof(r->offset));
 }
 
 static void
@@ -866,6 +885,26 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       ispctl |= 1u << 19;
    }
 
+   /*
+    * The polygon offset (triangles only, GLES's GL_POLYGON_OFFSET_FILL):
+    * Rogue's depth-bias entry, as Mesa's PowerVR driver and Orchard on the
+    * A10 use it. The hardware adds constant * 2^(e - 23) (e: the
+    * triangle's largest depth exponent, as for 32-bit float depth) plus
+    * slope factor * the depth's slope. 16-bit depth is stored as unorm but
+    * tested as floats in the tile: PowerVR's scale of 512, and at least 1,
+    * so one unit still moves past a 16-bit step.
+    */
+   const struct xd_resource *zsr = ctx->zs ? xd_resource(ctx->zs) : NULL;
+   const bool dbias = ctx->offset_tri && ctx->has_zs && zsr && prims[info->mode].obj == 0;
+   float db_units = ctx->offset[0];
+   if (dbias && zsr->depth16) {
+      db_units *= 512.0f;
+      if (db_units < 0.0f && db_units > -1.0f)
+         db_units -= 1.0f;
+      else if (db_units > 0.0f && db_units < 1.0f)
+         db_units += 1.0f;
+   }
+
    for (unsigned i = 0; i < num_draws; ++i) {
       struct xd_draw d = {
          .vs = ctx->vs, .fs = ctx->fs,
@@ -885,6 +924,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .topo = prims[info->mode].topo,
          .psize = info->mode == MESA_PRIM_POINTS && ctx->vs->gl_nir,
          .scissor = ctx->scissor_enable,
+         .dbias = dbias,
+         .db = { db_units, ctx->offset[1], ctx->offset[2] },
          .sc = { ctx->scissor.minx, ctx->scissor.miny, ctx->scissor.maxx, ctx->scissor.maxy },
          .cull = prims[info->mode].obj ? 0 : ctx->cull, /* GL culls polygons only */
          .ntex = ctx->fs->ntex,
@@ -996,10 +1037,11 @@ xd_draw_flush(struct xd_context *ctx)
    struct xd_resource *rt;
    struct xd_bo *usc = NULL, *stream = NULL;
    unsigned W, H, tx, ty, nw = 0;
-   uint64_t vdm_size, ppp_base, term_va, sc_off;
+   uint64_t vdm_size, ppp_base, term_va, sc_off, db_off;
    uint32_t *vdm, *sc_table;
-   unsigned nsc = 0;
-   bool any_scissor = false;
+   float *db_table;
+   unsigned nsc = 0, ndb = 0;
+   bool any_scissor = false, any_dbias = false;
    int err;
 
    if (!ndraws && !ctx->clear)
@@ -1032,6 +1074,10 @@ xd_draw_flush(struct xd_context *ctx)
     * 8 per rectangle (Rogue's IPF scissor words) */
    sc_off = ppp_base + ndraws * PPP_PER_DRAW;
    sc_table = (uint32_t *)((uint8_t *)stream->map + sc_off);
+   /* the depth-bias table after it: 12 bytes per entry (constant, slope
+    * factor, clamp as floats, Rogue's) */
+   db_off = sc_off + XD_RENDER_TABLE_SIZE;
+   db_table = (float *)((uint8_t *)stream->map + db_off);
    {
       uint32_t term[3] = { 0x02000000, (tx - 1) << 18 | (ty - 1), 0 };
       memcpy((uint8_t *)stream->map + vdm_size, term, sizeof(term));
@@ -1048,7 +1094,7 @@ xd_draw_flush(struct xd_context *ctx)
       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
       uint8_t *pp = (uint8_t *)stream->map + pbase;
       uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
-      unsigned nv = dr->vs->nvary, off = 0, scindex = 0;
+      unsigned nv = dr->vs->nvary, off = 0, scindex = 0, dbindex = 0;
       uint32_t ispctl = dr->ispctl;
 
       /* the scissor test: the draw's rectangle in the table (ISPDBSC picks
@@ -1074,6 +1120,25 @@ xd_draw_flush(struct xd_context *ctx)
          }
          ispctl |= 1u << 16;
          any_scissor = true;
+      }
+      /* the polygon offset: its entry (ISPDBSC's high half), ISPCTL bit 17 */
+      if (dr->dbias) {
+         const unsigned cap = XD_RENDER_TABLE_SIZE / 12;
+
+         for (dbindex = ndb; dbindex > 0; --dbindex)
+            if (!memcmp(&db_table[3 * (dbindex - 1)], dr->db, sizeof(dr->db)))
+               break;
+         if (dbindex)
+            --dbindex;
+         else if (ndb < cap) {
+            memcpy(&db_table[3 * ndb], dr->db, sizeof(dr->db));
+            dbindex = ndb++;
+         } else {
+            mesa_loge("xdroid: more than %u polygon offsets in one pass", cap);
+            dbindex = cap - 1;
+         }
+         ispctl |= 1u << 17;
+         any_dbias = true;
       }
 
       /* the vertex state program */
@@ -1159,7 +1224,7 @@ xd_draw_flush(struct xd_context *ctx)
            fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), fui(dr->depth[0]), fui(dr->depth[1]) },
          { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
          /* ISPDBSC: the depth bias and scissor indices */
-         { 0x00000020, scindex },
+         { 0x00000020, dbindex << 16 | scindex },
       };
       static const unsigned chunk_len[7] = { 3, 5, 2, 6, 9, 3, 2 };
       uint64_t ptr[7];
@@ -1233,6 +1298,10 @@ xd_draw_flush(struct xd_context *ctx)
       if (any_scissor) {
          r.scissor_va = stream->va + sc_off;
          r.flags |= XD_RENDER_SCISSOR;
+      }
+      if (any_dbias) {
+         r.dbias_va = stream->va + db_off;
+         r.flags |= XD_RENDER_DEPTH_BIAS;
       }
       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
       if (zs) {
