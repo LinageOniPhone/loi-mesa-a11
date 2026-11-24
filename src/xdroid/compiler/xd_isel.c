@@ -1923,6 +1923,17 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          }
       }
       c.io_slot[VARYING_SLOT_POS] = 0;
+      /* a point size: after the varyings (as Mesa's PowerVR driver places
+       * it; the driver's OUTPUT_SEL bit 18 points the PPP at it) */
+      if (c.stage == MESA_SHADER_VERTEX) {
+         nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+            if (var->data.location == VARYING_SLOT_PSIZ) {
+               c.io_slot[VARYING_SLOT_PSIZ] = next;
+               c.io_count[VARYING_SLOT_PSIZ] = 1;
+               next++;
+            }
+         }
+      }
    }
    if (c.stage == MESA_SHADER_VERTEX) {
       /* vertex_id arrives in r5 */

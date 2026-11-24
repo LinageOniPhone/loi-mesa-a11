@@ -94,6 +94,10 @@ struct xd_draw {
    unsigned vs_chunks;
    struct xd_cb vcb, fcb;
    unsigned count, cull;
+   unsigned topo;             /* the VDM's primitive topology (Rogue's) */
+   bool psize;                /* points: the vertex's size after its varyings */
+   bool scissor;              /* the scissor test, sc its rectangle */
+   uint16_t sc[4];            /* xmin, ymin, xmax, ymax (maxima exclusive) */
    bool flat_last;            /* flat varyings from the triangle's last vertex */
    uint64_t fs_code_va;
    unsigned fs_chunks;
@@ -523,6 +527,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
       *cull = (rs->cull_face == PIPE_FACE_BACK) == cw_is_back ? 1 : 2;
    /* the provoking vertex for flat varyings: GL's last unless asked */
    *cull |= rs->flatshade_first ? 0 : 1 << 8;
+   *cull |= rs->scissor ? 1 << 9 : 0;
    return cull;
 }
 
@@ -533,6 +538,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 
    xd_context(pctx)->cull = v & 3;
    xd_context(pctx)->flat_last = v >> 8 & 1;
+   xd_context(pctx)->scissor_enable = v >> 9 & 1;
 }
 
 static void
@@ -655,8 +661,10 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
 
    if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
       return;
+   /* without the clear_scissored cap st/mesa draws scissored clears as
+    * quads (the scissor test, GL's clip volume); none reach this */
    if (scissor)
-      mesa_logw("xdroid: scissored clears not supported yet: clearing everything");
+      mesa_logw("xdroid: a scissored pipe clear: clearing everything");
    /* a clear starts a pass (the render job clears before its draws): the
     * pass so far runs first; the other buffer carries over (loaded) */
    if (ctx->draws.size)
@@ -692,7 +700,23 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
               num_draws ? draws[0].count : 0);
    if (!ctx->vs || !ctx->fs || !ctx->target)
       return;
-   if (indirect || info->mode != MESA_PRIM_TRIANGLES || info->instance_count > 1 ||
+   /*
+    * The primitive (Rogue's VDM topology in the index list, bits 8-11, and
+    * ISPA's object type, bits 28-31, as Mesa's PowerVR driver sets them:
+    * points are 01UV sprites, lines lines), one pixel wide (ISPA's 0x0f, 4.4
+    * fixed point minus one: GLES 2's aliased minimum). OpenGL shaders only:
+    * the lab's vertex shaders count triangles.
+    */
+   static const struct { int8_t topo; uint8_t obj, min; } prims[MESA_PRIM_COUNT] = {
+      [MESA_PRIM_POINTS] = { 0, 4, 1 },        [MESA_PRIM_LINES] = { 1, 1, 2 },
+      [MESA_PRIM_LINE_LOOP] = { 5, 1, 2 },     [MESA_PRIM_LINE_STRIP] = { 3, 1, 2 },
+      [MESA_PRIM_TRIANGLES] = { 6, 0, 3 },     [MESA_PRIM_TRIANGLE_STRIP] = { 9, 0, 3 },
+      [MESA_PRIM_TRIANGLE_FAN] = { 11, 0, 3 },
+   };
+   const bool prim_ok = info->mode < MESA_PRIM_COUNT &&
+                        (info->mode == MESA_PRIM_TRIANGLES ||
+                         (ctx->vs->gl_nir && (prims[info->mode].min != 0)));
+   if (indirect || !prim_ok || info->instance_count > 1 ||
        info->primitive_restart || (info->index_size && !ctx->vs->gl_nir)) {
       mesa_loge("xdroid: draw not supported yet: indirect %d, mode %u, instances %u, restart %d, "
                 "indexed %u (indexed draws: OpenGL vertex shaders only)", indirect != NULL,
@@ -730,6 +754,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       memset(&vl, 0, sizeof(vl));
       vl.count = n;
       vl.index_size = info->index_size;
+      vl.points = info->mode == MESA_PRIM_POINTS;
       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i)
          vl.vary_kind[i] = ctx->fs->vary_kind[i];
       if (!ctx->ve || ctx->ve->count < n ||
@@ -817,7 +842,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    const struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
    bool dtest = ctx->has_zs && dsa && dsa->depth_enabled;
    uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
-                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0);
+                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0) |
+                   (uint32_t)prims[info->mode].obj << 28;
 
    /*
     * The stencil test (Rogue's ISPB, as iOS's: compare bits 25-27 in
@@ -845,18 +871,29 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .vs = ctx->vs, .fs = ctx->fs,
          .fs_code_va = fs_code_va, .fs_chunks = fs_chunks,
          .ispa = { ispas[0], ispas[1] }, .ispb = { ispbs[0], ispbs[1] }, .ispctl = ispctl,
-         .depth = { ctx->has_viewport ? ctx->viewport.translate[2] : 0.0f,
-                    ctx->has_viewport ? ctx->viewport.scale[2] : 1.0f },
+         /* the viewport's z; for an OpenGL vertex shader, which moves z
+          * from GL's -w..w to the hardware's 0..w (xd_gl.c), offset - scale
+          * and twice the scale */
+         .depth = { ctx->has_viewport ? ctx->viewport.translate[2] -
+                                           (ctx->vs->gl_nir ? ctx->viewport.scale[2] : 0.0f)
+                                      : 0.0f,
+                    ctx->has_viewport ? ctx->viewport.scale[2] * (ctx->vs->gl_nir ? 2.0f : 1.0f)
+                                      : 1.0f },
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
          .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
-         .count = draws[i].count, .cull = ctx->cull, .flat_last = ctx->flat_last,
+         .count = draws[i].count, .flat_last = ctx->flat_last,
+         .topo = prims[info->mode].topo,
+         .psize = info->mode == MESA_PRIM_POINTS && ctx->vs->gl_nir,
+         .scissor = ctx->scissor_enable,
+         .sc = { ctx->scissor.minx, ctx->scissor.miny, ctx->scissor.maxx, ctx->scissor.maxy },
+         .cull = prims[info->mode].obj ? 0 : ctx->cull, /* GL culls polygons only */
          .ntex = ctx->fs->ntex,
          .has_viewport = ctx->has_viewport,
          .vp = { ctx->viewport.translate[0], ctx->viewport.scale[0],
                  ctx->viewport.translate[1], ctx->viewport.scale[1] },
       };
 
-      if (draws[i].count < 3)
+      if (draws[i].count < prims[info->mode].min)
          continue;
       if (ctx->vs->gl_nir) {
          uint8_t blk[XD_CB0_MAX] = {0};
@@ -959,8 +996,10 @@ xd_draw_flush(struct xd_context *ctx)
    struct xd_resource *rt;
    struct xd_bo *usc = NULL, *stream = NULL;
    unsigned W, H, tx, ty, nw = 0;
-   uint64_t vdm_size, ppp_base, term_va;
-   uint32_t *vdm;
+   uint64_t vdm_size, ppp_base, term_va, sc_off;
+   uint32_t *vdm, *sc_table;
+   unsigned nsc = 0;
+   bool any_scissor = false;
    int err;
 
    if (!ndraws && !ctx->clear)
@@ -989,6 +1028,10 @@ xd_draw_flush(struct xd_context *ctx)
    }
    vdm = stream->map;
    term_va = stream->va + vdm_size;
+   /* the scissor table in the stream's tail: XD_RENDER_TABLE_SIZE bytes,
+    * 8 per rectangle (Rogue's IPF scissor words) */
+   sc_off = ppp_base + ndraws * PPP_PER_DRAW;
+   sc_table = (uint32_t *)((uint8_t *)stream->map + sc_off);
    {
       uint32_t term[3] = { 0x02000000, (tx - 1) << 18 | (ty - 1), 0 };
       memcpy((uint8_t *)stream->map + vdm_size, term, sizeof(term));
@@ -1005,7 +1048,33 @@ xd_draw_flush(struct xd_context *ctx)
       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
       uint8_t *pp = (uint8_t *)stream->map + pbase;
       uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
-      unsigned nv = dr->vs->nvary, off = 0;
+      unsigned nv = dr->vs->nvary, off = 0, scindex = 0;
+      uint32_t ispctl = dr->ispctl;
+
+      /* the scissor test: the draw's rectangle in the table (ISPDBSC picks
+       * it, ISPCTL's bit 16 enables it), maxima exclusive as the PowerVR
+       * driver's, inside the target */
+      if (dr->scissor) {
+         const uint32_t w0 = MIN2(dr->sc[0], W) << 16 | MIN2(dr->sc[2], W);
+         const uint32_t w1 = MIN2(dr->sc[1], H) << 16 | MIN2(dr->sc[3], H);
+         const unsigned cap = XD_RENDER_TABLE_SIZE / 8;
+
+         for (scindex = nsc; scindex > 0; --scindex)
+            if (sc_table[2 * (scindex - 1)] == w0 && sc_table[2 * (scindex - 1) + 1] == w1)
+               break;
+         if (scindex)
+            --scindex;
+         else if (nsc < cap) {
+            sc_table[2 * nsc] = w0;
+            sc_table[2 * nsc + 1] = w1;
+            scindex = nsc++;
+         } else {
+            mesa_loge("xdroid: more than %u scissor rectangles in one pass", cap);
+            scindex = cap - 1;
+         }
+         ispctl |= 1u << 16;
+         any_scissor = true;
+      }
 
       /* the vertex state program */
       memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
@@ -1079,16 +1148,18 @@ xd_draw_flush(struct xd_context *ctx)
          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
                           DIV_ROUND_UP(dr->ntex, 8) << 4 | DIV_ROUND_UP(dr->ntex, 4) << 9,
            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
-         { 0x00020000, (4 + nv) << 24 | 0x010000 },
+         /* OUTPUT_SEL: the vertex's size, w (bit 16), a point size (bit 18) */
+         { 0x00020000, (4 + nv + dr->psize) << 24 | 0x010000 | (dr->psize ? 1u << 18 : 0) },
          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
-         { 0x0000001f, dr->ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
+         { 0x0000001f, ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
          { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
            fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
            fui(dr->has_viewport ? dr->vp[2] : H / 2.0f),
            fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), fui(dr->depth[0]), fui(dr->depth[1]) },
          { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
-         { 0x00000020, 0 },
+         /* ISPDBSC: the depth bias and scissor indices */
+         { 0x00000020, scindex },
       };
       static const unsigned chunk_len[7] = { 3, 5, 2, 6, 9, 3, 2 };
       uint64_t ptr[7];
@@ -1104,12 +1175,12 @@ xd_draw_flush(struct xd_context *ctx)
       vdm[nw++] = 0x48004000;
       vdm[nw++] = uniform_chunks(dr->vcb.size); /* the vertex program's resource counts */
       vdm[nw++] = vs_prog | 1 << 2;
-      vdm[nw++] = 4 + nv; /* vertex outputs: position, then the varying */
+      vdm[nw++] = 4 + nv + dr->psize; /* vertex outputs: position, the varyings, a point size */
       for (unsigned c = 0; c < 7; ++c) {
          vdm[nw++] = chunk_len[c] << 8 | (uint32_t)(ptr[c] >> 32);
          vdm[nw++] = (uint32_t)ptr[c];
       }
-      vdm[nw++] = 0x6e440600;
+      vdm[nw++] = 0x6e440000 | dr->topo << 8;
       vdm[nw++] = dr->count;
       vdm[nw++] = 0;
       vdm[nw++] = 0;
@@ -1159,6 +1230,10 @@ xd_draw_flush(struct xd_context *ctx)
          r.format = xd_format_rt16(ctx->target->format);
       /* the depth buffer: loaded unless cleared since, stored for the next
        * pass */
+      if (any_scissor) {
+         r.scissor_va = stream->va + sc_off;
+         r.flags |= XD_RENDER_SCISSOR;
+      }
       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
       if (zs) {
          r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);

@@ -22,6 +22,7 @@ struct xd_vertex_layout {
    /* the varyings' interpolation, in location order (0 perspective, 1 flat,
     * 2 noperspective): the fragment shader's, which GL vertex outputs lack */
    unsigned char vary_kind[XD_GL_MAX_VARYINGS];
+   bool points;                   /* a point draw: the vertex writes its size (1.0) */
 };
 
 /* the blend state a fragment shader variant is compiled for (compared

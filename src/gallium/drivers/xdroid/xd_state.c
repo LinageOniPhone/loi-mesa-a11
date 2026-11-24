@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * The pipe state OpenGL (st/mesa) sets: kept for the draw path (vertex
- * buffers and elements, the viewport, blending, the depth test) or
- * accepted. Stencil, scissors, sample masks and clip planes have no
+ * buffers and elements, the viewport, blending, the depth and stencil
+ * tests, the scissor) or accepted. Sample masks and clip planes have no
  * hardware words in the driver so far (x-droid's docs/MESA-G10.md).
  */
 
@@ -100,6 +100,8 @@ static void
 xd_set_scissor_states(struct pipe_context *pctx, unsigned start, unsigned num,
                       const struct pipe_scissor_state *s)
 {
+   if (start == 0 && num)
+      xd_context(pctx)->scissor = s[0];
 }
 
 static void

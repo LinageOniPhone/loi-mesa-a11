@@ -156,6 +156,30 @@ drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * GL's clip volume has z from -w to w, the hardware's (as Vulkan's) from 0
+ * to w: the vertex shader's position z becomes (z + w) / 2, the draw's
+ * viewport z scale doubles and its offset loses the old scale (xd_draw.c),
+ * the same depths. GLES has no glClipControl (no clip_halfz cap).
+ */
+static bool
+clip_minus_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+      return false;
+   if (nir_intrinsic_write_mask(intr) != 0xf || nir_intrinsic_component(intr) ||
+       intr->src[0].ssa->num_components != 4) {
+      mesa_loge("xdroid: the position written in parts: z not moved into the clip volume");
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *pos = intr->src[0].ssa;
+   nir_def *z = nir_fmul_imm(b, nir_fadd(b, nir_channel(b, pos, 2), nir_channel(b, pos, 3)), 0.5);
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
+   return true;
+}
+
 static bool
 io_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -408,6 +432,19 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
+               NULL);
+   /* a point draw: the size after the varyings (as Mesa's PowerVR driver
+    * places it; the PPP reads it with OUTPUT_SEL bit 18), always 1.0 (the
+    * driver's point sizes are 1 to 1, GLES 2's minimum) */
+   if (nir->info.stage == MESA_SHADER_VERTEX && vl && vl->points) {
+      nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+      nir_store_output(&b, nir_imm_float(&b, 1.0f), nir_imm_int(&b, 0),
+                       .io_semantics = (nir_io_semantics){ .location = VARYING_SLOT_PSIZ,
+                                                           .num_slots = 1 },
+                       .src_type = nir_type_float32, .write_mask = 1);
+   }
    /* nir_lower_io leaves the variables' deref_var instructions behind, dead */
    NIR_PASS(_, nir, nir_opt_dce);
    /* some of st/mesa's shaders keep their IO variables next to the lowered

@@ -68,6 +68,9 @@ struct xd_apple_render {
    uint64_t depth_va;      /* 32-bit float depth, 32x32 tiles */
    uint32_t depth_clear;   /* IEEE single bits (XD_RENDER_DEPTH_16: 0-0xffff) */
    uint32_t stencil_clear; /* 0-255 (patch 0037) */
+   /* x-droid kernel patch 0041: sent only with these flags (96 bytes) */
+   uint64_t scissor_va;    /* XD_RENDER_SCISSOR: the scissor table */
+   uint64_t dbias_va;      /* XD_RENDER_DEPTH_BIAS: the depth-bias table */
 };
 
 /* the depth buffer: tiles load their depth from it (else depth_clear) and
@@ -83,6 +86,13 @@ struct xd_apple_render {
 /* the target is a twiddled texture level, stride_px 0 (x-droid kernel
  * patch 0039); format 2: RGBA8 */
 #define XD_RENDER_TWIDDLED (1u << 6)
+/* the draws' scissor rectangles (Rogue's IPF scissor words: xmin << 16 |
+ * xmax, ymin << 16 | ymax, maxima exclusive; a draw's ISPDBSC word picks
+ * one) and depth biases, in tables of XD_RENDER_TABLE_SIZE bytes (x-droid
+ * kernel patch 0041) */
+#define XD_RENDER_SCISSOR    (1u << 7)
+#define XD_RENDER_DEPTH_BIAS (1u << 8)
+#define XD_RENDER_TABLE_SIZE 8192
 /* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
  * render job stores them, measured), up to the last tile's index */
 static inline uint64_t
