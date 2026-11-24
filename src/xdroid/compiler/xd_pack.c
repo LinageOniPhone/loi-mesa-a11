@@ -286,18 +286,23 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          break;
 
       case XD_OP_LD_TILE:
-         /* the tile's colour into r0-r3 as fp32 (Apple's [[color(0)]] read:
-          * 79 02 00 00 00 00 fa ff, the store's layout; f8 ff: halves) */
-         check(I->dst.kind == XD_REF_REG && I->dst.index == 0 &&
+         /* the tile's colour as fp32 (Apple's [[color(0)]] read:
+          * 79 02 00 00 00 00 fa ff into r0-r3, the store's layout; f8 ff:
+          * halves). Byte 1 is the first register as a header's destination
+          * (half index << 2 | 2): with control flow, where r0 is the mask
+          * counter, Apple reads into r5 (79 2a) and stores from there. */
+         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 &&
                (I->dst.bits == 128 || I->dst.bits == 64));
-         put(out, I->dst.bits == 128 ? 0xfffa000000000279ull : 0xfff8000000000279ull, 8);
+         put(out, (I->dst.bits == 128 ? 0xfffa000000000079ull : 0xfff8000000000079ull) |
+                  (uint64_t)(I->dst.index << 2 | 2) << 8, 8);
          break;
 
       case XD_OP_ST_TILE:
          /* the colour from r0 to a BGRA8Unorm tile, Apple's bytes: fp32 in
           * r0-r3 (byte 6 = f2) or fp16 in r0l-r1h (f0, fs_half) */
-         check(I->src[0].kind == XD_REF_REG && I->src[0].index == 0);
-         put(out, I->src[0].bits == 64 ? 0xfff0000000000209ull : 0xfff2000000000209ull, 8);
+         check(I->src[0].kind == XD_REF_REG && I->src[0].index < 64);
+         put(out, (I->src[0].bits == 64 ? 0xfff0000000000009ull : 0xfff2000000000009ull) |
+                  (uint64_t)(I->src[0].index << 2 | 2) << 8, 8);
          break;
 
 

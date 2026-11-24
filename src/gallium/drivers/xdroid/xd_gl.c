@@ -416,62 +416,89 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
  * hardware discard dropped pixels it should keep when other objects shared
  * the tile (Orchard, MESA.md "Discard in blending shaders keeps the tile's
  * colour"; not reproduced on the A11, the same design assumed). So the
- * shader stores the tile's own colour where it discards: the discard
- * conditions gathered (straight-line code), the colour's store moved to
- * the end, the tile read and selected there. Discards inside control flow
- * keep the hardware discard.
+ * shader stores the tile's own colour where it discards: each discard sets
+ * a flag (a local variable, so discards inside control flow too: there the
+ * hardware discard did nothing at all, a translucent pass ignores it) and
+ * carries on, the colour's store selects the tile's colour where the flag
+ * is set. Needs the colour's stores in the program's last block (they are,
+ * after the outputs' lowering); otherwise the hardware discard stays.
  */
 static void
 discard_to_select(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *last = nir_impl_last_block(impl);
    nir_intrinsic_instr *stores[4];
-   nir_def *disc = NULL;
    unsigned ns = 0;
+   bool discards = false, movable = true;
 
-   if (exec_list_length(&impl->body) != 1)
-      return;
-   nir_block *block = nir_start_block(impl);
-   nir_builder b = nir_builder_create(impl);
-   nir_foreach_instr_safe(instr, block) {
-      if (instr->type != nir_instr_type_intrinsic)
-         continue;
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      b.cursor = nir_before_instr(instr);
-      nir_def *c;
-      switch (intr->intrinsic) {
-      case nir_intrinsic_terminate_if:
-      case nir_intrinsic_demote_if:
-         c = nir_b2i32(&b, intr->src[0].ssa);
-         break;
-      case nir_intrinsic_terminate:
-      case nir_intrinsic_demote:
-         c = nir_imm_int(&b, 1);
-         break;
-      case nir_intrinsic_store_output:
-         if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_DATA0 && ns < 4)
-            stores[ns++] = intr;
-         continue;
-      default:
-         continue;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_demote:
+            discards = true;
+            break;
+         case nir_intrinsic_store_output:
+            if (nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DATA0)
+               break;
+            if (block == last && ns < 4)
+               stores[ns++] = intr;
+            else
+               movable = false;
+            break;
+         default:
+            break;
+         }
       }
-      disc = disc ? nir_ior(&b, disc, c) : c;
-      nir_instr_remove(instr);
    }
-   if (!disc)
+   if (!discards || !movable)
       return;
+
+   nir_variable *flag = nir_local_variable_create(impl, glsl_bool_type(), "xd_discarded");
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_var(&b, flag, nir_imm_false(&b), 1);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_def *c;
+         b.cursor = nir_before_instr(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_demote_if:
+            c = intr->src[0].ssa;
+            break;
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_demote:
+            c = nir_imm_true(&b);
+            break;
+         default:
+            continue;
+         }
+         nir_store_var(&b, flag, nir_ior(&b, nir_load_var(&b, flag), c), 1);
+         nir_instr_remove(instr);
+      }
+   }
+   b.cursor = nir_after_block(last);
+   nir_def *off = nir_load_var(&b, flag);
    for (unsigned i = 0; i < ns; ++i) {
       nir_intrinsic_instr *st = stores[i];
       nir_def *v = st->src[0].ssa, *ch[4];
       nir_io_semantics sem = nir_intrinsic_io_semantics(st);
 
       nir_instr_remove(&st->instr);
-      b.cursor = nir_after_block(block);
+      b.cursor = nir_after_block(last);
       sem.fb_fetch_output = true;
       nir_def *tile = nir_load_output(&b, 4, v->bit_size, nir_imm_int(&b, 0),
                                       .dest_type = nir_intrinsic_src_type(st),
                                       .io_semantics = sem);
-      nir_def *off = nir_ine_imm(&b, disc, 0);
       for (unsigned c = 0; c < v->num_components; ++c)
          ch[c] = nir_bcsel(&b, off, nir_channel(&b, tile, nir_intrinsic_component(st) + c),
                            nir_channel(&b, v, c));
@@ -479,6 +506,8 @@ discard_to_select(nir_shader *nir)
       nir_builder_instr_insert(&b, &st->instr);
       nir_src_rewrite(&st->src[0], sel);
    }
+   nir_progress(true, impl, nir_metadata_none);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 }
 
 /*

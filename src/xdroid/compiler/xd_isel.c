@@ -1190,10 +1190,6 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
          fail(c, user, "output read");
          return;
       }
-      if (c->has_cf) {
-         fail(c, user, "tile read with control flow (r0 is the mask counter)");
-         return;
-      }
       if (c->tile >= 0 && c->tile_bits != intr->def.bit_size) {
          fail(c, user, "tile read in two sizes");
          return;
@@ -1206,7 +1202,10 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
          struct xd_ins t = {.op = XD_OP_LD_TILE};
          c->tile_bits = intr->def.bit_size;
          c->tile = push_def(c, &t, 4 * c->tile_bits);
-         c->s->ssa_fixed[c->tile] = 0;
+         /* r0-r3 as Apple's; with control flow r0 is the mask counter,
+          * and the read goes where the allocator puts it (Apple: r5) */
+         if (!c->has_cf)
+            c->s->ssa_fixed[c->tile] = 0;
       }
       for (unsigned i = 0; i < intr->def.num_components; ++i) {
          struct val r = ssa_val(c->tile, c->tile_bits);
@@ -2134,7 +2133,10 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          s->ssa_fixed[col] = 0;
       } else {
          col = new_ssa(&c, 4 * cbits);
-         s->ssa_fixed[col] = 0;
+         /* from r0 as Apple's, except under control flow (r0 is the mask
+          * counter: Apple stores from r5 there) */
+         if (!c.has_cf)
+            s->ssa_fixed[col] = 0;
       }
       for (unsigned i = 0; i < 4 && !whole; ++i) {
          struct val *v = c.color[i];
