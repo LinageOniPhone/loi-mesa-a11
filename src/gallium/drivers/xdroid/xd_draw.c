@@ -73,6 +73,8 @@ struct xd_gfx_shader {
                                          * 2 noperspective (unknown: GL vertex shaders) */
    unsigned ntex;  /* textures sampled (fragment) */
    bool frag_z;    /* a fragment shader with varyings reads gl_FragCoord.z */
+   bool reads_z;   /* a fragment shader reads gl_FragCoord.z (unoptimized: the
+                    * compiler takes this for every variant) */
    bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
    bool discards;  /* a fragment shader that discards */
    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
@@ -259,6 +261,7 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
          }
       }
    }
+   sh->reads_z = z;
    sh->frag_z = z && (sh->nvarys || sh->pntc);   /* its entry (put_varying_table) */
    return true;
 }
@@ -306,10 +309,11 @@ xd_target_tile(enum pipe_format f)
 }
 
 static bool
-xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, unsigned *size,
-               unsigned *chunks)
+xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, struct xd_bo **code,
+               unsigned *size, unsigned *chunks)
 {
-   struct xd_binary bin = {0};
+   struct xd_binary bin = {.frag_z = nir->info.stage == MESA_SHADER_FRAGMENT ?
+                                     (reads_z ? 1 : -1) : 0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
 
    if (xd_trace())
@@ -359,7 +363,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
 
    xd_gl_prepare(nir, vl, NULL);
-   if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
+   if (!xd_compile_gfx(pctx, nir, false, &v->code, &size, &v->chunks))
       return NULL;
    v->key = *vl;
    sh->nvariants++;
@@ -425,7 +429,8 @@ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
       nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
 
       xd_gl_prepare(nir, NULL, bk);
-      if (!xd_compile_gfx(pctx, nir, &sh->fs_variants[i].code, &size, &sh->fs_variants[i].chunks))
+      if (!xd_compile_gfx(pctx, nir, sh->reads_z, &sh->fs_variants[i].code, &size,
+                          &sh->fs_variants[i].chunks))
          return false;
       sh->fs_variants[i].key = *bk;
       sh->nfs_variants++;
@@ -514,13 +519,14 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
    sh->frag_z = vary.frag_z;
+   sh->reads_z = vary.reads_z;
    sh->pntc = vary.pntc;
    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
    sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
-   if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
+   if (!xd_compile_gfx(pctx, nir, sh->reads_z, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
       return NULL;

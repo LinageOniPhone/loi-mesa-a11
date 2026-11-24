@@ -1991,6 +1991,8 @@ xd_select(nir_shader *nir, struct xd_shader *s)
                          var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
          }
          next = s->frag_w ? 1 : 0;
+         if (s->frag_z_in)
+            z = s->frag_z_in > 0;   /* the driver's varying table */
          if (z)
             c.z_slot = next++;
       }

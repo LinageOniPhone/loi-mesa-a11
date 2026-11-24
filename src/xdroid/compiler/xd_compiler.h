@@ -155,6 +155,7 @@ struct xd_shader {
                         * flow) */
    unsigned nr_labels;
    unsigned scratch_halves; /* thread-private scratch for spills, in halves */
+   int frag_z_in;      /* fragment: xd_binary.frag_z */
    bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
    bool frag_vary;     /* fragment: there are varyings (the first read is
                         * marked) */
@@ -169,6 +170,12 @@ struct xd_binary {
    unsigned size;
    unsigned nr_halves;
    unsigned scratch_bytes; /* per thread, for spills (0: none) */
+   /* in, fragment shaders: whether the program reads gl_FragCoord.z, as
+    * the driver's varying table has it (z's slot); 1 yes, -1 no, 0 decide
+    * from the program. A driver decides once per shader, the compiler sees
+    * each variant optimized: they disagreed (the unoptimized program
+    * builds a vec4 of all four components for the y flip). */
+   int frag_z;
 };
 
 void xd_preprocess_nir(nir_shader *nir);

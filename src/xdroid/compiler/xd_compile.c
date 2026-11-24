@@ -344,7 +344,7 @@ xd_preprocess_nir(nir_shader *nir)
 bool
 xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
-   struct xd_shader s = {.debug = debug};
+   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z};
    util_dynarray_init(&s.ins, NULL);
    bool ok = xd_select(nir, &s);
 
