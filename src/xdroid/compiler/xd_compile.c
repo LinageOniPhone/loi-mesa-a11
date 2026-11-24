@@ -20,7 +20,10 @@ const nir_shader_compiler_options xd_nir_options = {
    .lower_fdiv = true,
    .lower_ffract = true,
    .lower_fpow = true,
+   .lower_flrp16 = true,
    .lower_flrp32 = true,
+   .lower_fceil = true,  /* -floor(-x) */
+   .lower_ftrunc = true, /* floor(|x|) with x's sign */
    .lower_fmod = true,
    .lower_isign = true,
    .lower_iabs = true, /* keeps imax(x, -x) from turning back into iabs */
@@ -250,6 +253,66 @@ lower_small_int_convert(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/*
+ * Conversions between sizes the instruction selection takes only through
+ * fp32 or 32-bit integers (dEQP-GLES2's integer and boolean shaders, at
+ * mediump precision): fp16 to integers, integers to fp16, floats to 16-bit
+ * integers; and b2b1 (a 32-bit boolean, from a bool uniform, to a 0/1
+ * condition) as x != 0. Before lower_small_int_convert, which widens the
+ * small integers these make.
+ */
+static bool
+lower_mixed_convert(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   unsigned sb = alu->src[0].src.ssa->bit_size;
+   bool sign;
+   nir_def *x, *r;
+
+   switch (alu->op) {
+   case nir_op_f2i32:
+   case nir_op_f2u32:
+      if (sb != 16)
+         return false;
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 0));
+      r = alu->op == nir_op_f2i32 ? nir_f2i32(b, x) : nir_f2u32(b, x);
+      break;
+   case nir_op_i2f16:
+   case nir_op_i2fmp:
+   case nir_op_u2f16:
+   case nir_op_u2fmp:
+      sign = alu->op == nir_op_i2f16 || alu->op == nir_op_i2fmp;
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      if (sb != 32)
+         x = sign ? nir_i2i32(b, x) : nir_u2u32(b, x);
+      r = nir_f2f16(b, sign ? nir_i2f32(b, x) : nir_u2f32(b, x));
+      break;
+   case nir_op_f2i16:
+   case nir_op_f2imp:
+   case nir_op_f2u16:
+   case nir_op_f2ump:
+      sign = alu->op == nir_op_f2i16 || alu->op == nir_op_f2imp;
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      if (sb == 16)
+         x = nir_f2f32(b, x);
+      r = nir_i2i16(b, sign ? nir_f2i32(b, x) : nir_f2u32(b, x));
+      break;
+   case nir_op_b2b1:
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      if (sb != 32)
+         x = nir_u2u32(b, x);
+      r = nir_ine_imm(b, x, 0);
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
 /* OpenCL's global offset: not supported by this driver, always 0 */
 static bool
 lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -324,6 +387,7 @@ xd_preprocess_nir(nir_shader *nir)
    optimize(nir);
    /* after the last optimization, which would fold it back */
    NIR_PASS(_, nir, nir_shader_alu_pass, widen_select16, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_mixed_convert, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,

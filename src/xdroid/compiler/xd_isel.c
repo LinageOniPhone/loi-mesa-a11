@@ -475,6 +475,8 @@ static unsigned
 emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsigned bits,
             nir_instr *user)
 {
+   if (bits == 1)
+      bits = 32; /* booleans as 0/1 in registers */
    /* 16-bit results only from fp compare-selects (fcmpsel16) */
    bool fp_cmp = cond->kind == VAL_CMP && !cached(c, cond) && is_fp_cmp(cond->cmp->op);
    if (bits != 32 && !(bits == 16 && fp_cmp)) {
@@ -486,6 +488,8 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
       unsigned sbits = nir_src_bit_size(cmp->src[0].src);
       struct val *a = get(c, &cmp->src[0], user), *b = get(c, &cmp->src[1], user);
       bool swap = cond->neg;
+      if (sbits == 1)
+         sbits = 32; /* booleans compared: 0/1 in registers */
       if (sbits != 32 && !(sbits == 16 && is_fp_cmp(cmp->op))) {
          fail(c, &cmp->instr, "comparison size");
          return 0;
