@@ -62,6 +62,7 @@ static const struct xd_tex_format formats[] = {
    { PIPE_FORMAT_R5G5B5A1_UNORM, 0x0e, 0, 2 },
    { PIPE_FORMAT_B5G5R5A1_UNORM, 0x0e, 0, 2 },
    { PIPE_FORMAT_B5G5R5X1_UNORM, 0x0e, 0, 2 },
+   { PIPE_FORMAT_A1B5G5R5_UNORM, 0x0d, 0, 2 }, /* A1R5G5B5: alpha in bit 0 */
    { PIPE_FORMAT_R8_UNORM, 0x00, 0, 1 },
    { PIPE_FORMAT_A8_UNORM, 0x00, 0, 1 },
    { PIPE_FORMAT_L8_UNORM, 0x00, 0, 1 },

@@ -65,7 +65,8 @@ static inline bool
 xd_format_rt_twiddled(enum pipe_format f)
 {
    return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
-          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
+          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
+          xd_format_rt16(f);
 }
 
 struct xd_sampler_view {

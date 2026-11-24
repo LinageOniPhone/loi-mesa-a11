@@ -270,6 +270,13 @@ xd_trace(void)
    return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
 }
 
+/* a colour buffer's tile format (XD_TILE_*) */
+static unsigned
+xd_target_tile(enum pipe_format f)
+{
+   return xd_format_rt16(f) ? XD_TILE_PACK16 : XD_TILE_8;
+}
+
 static bool
 xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, unsigned *size,
                unsigned *chunks)
@@ -787,11 +794,19 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       if (ctx->blend->logicop_enable)
          mesa_logw("xdroid: logic ops not supported yet: ignored");
    }
+   /* a 16-bit packed target: the shader packs its pixel (xd_gl.c), a
+    * variant even without blending */
+   bk.tile = xd_target_tile(ctx->target->format);
+   if (bk.tile != XD_TILE_8)
+      bk.format = ctx->target->format;
    bool translucent = false;
-   if (bk.on && ctx->fs->gl_fs) {
+   if ((bk.on || bk.tile != XD_TILE_8) && ctx->fs->gl_fs) {
       if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks))
          return;
-      translucent = true;
+      translucent = bk.on;
+   } else if (bk.tile != XD_TILE_8) {
+      mesa_loge("xdroid: a 16-bit colour buffer: OpenGL fragment shaders only so far");
+      return;
    } else if (bk.on) {
       mesa_logw("xdroid: blending: OpenGL fragment shaders only so far");
    }
@@ -1111,7 +1126,7 @@ xd_draw_flush(struct xd_context *ctx)
          .target_va = rt->bo->va,
          .width = W,
          .height = H,
-         .stride_px = rt->stride / 4,
+         .stride_px = rt->stride / util_format_get_blocksize(ctx->target->format),
          .format = 1,
       };
 
@@ -1121,6 +1136,13 @@ xd_draw_flush(struct xd_context *ctx)
          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
       else
          r.flags = XD_RENDER_LOAD;
+      /* a 16-bit packed target: the clear colour as the pixel's two bytes
+       * in the tile (xd_gl.c) */
+      if (ctx->clear && xd_format_rt16(ctx->target->format)) {
+         const float c[4] = { uif(ctx->clear_rgba[0]), uif(ctx->clear_rgba[1]),
+                              uif(ctx->clear_rgba[2]), uif(ctx->clear_rgba[3]) };
+         xd_gl_pack16_clear(ctx->target->format, c, r.clear_rgba);
+      }
       /* a twiddled texture: its level (and cube face), RGBA8 or BGRA8 */
       if (rt->twiddled) {
          r.target_va = rt->bo->va + rt->level_offset[ctx->target_level] +
@@ -1128,10 +1150,13 @@ xd_draw_flush(struct xd_context *ctx)
          r.stride_px = 0;
          r.flags |= XD_RENDER_TWIDDLED;
       }
-      /* the byte order: RGBA8 (kernel patch 0039) or BGRA8 */
+      /* the byte order: RGBA8 (kernel patch 0039) or BGRA8; the 16-bit
+       * packed formats (patch 0040) */
       if (ctx->target->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
           ctx->target->format == PIPE_FORMAT_R8G8B8X8_UNORM)
          r.format = 2;
+      if (xd_format_rt16(ctx->target->format))
+         r.format = xd_format_rt16(ctx->target->format);
       /* the depth buffer: loaded unless cleared since, stored for the next
        * pass */
       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;

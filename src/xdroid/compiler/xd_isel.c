@@ -2020,8 +2020,16 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          struct val *v = c.color[i];
          struct xd_ins t = {.nr_srcs = 1};
          if (!v || v->kind == VAL_CONST) {
+            uint32_t k = v ? (uint32_t)v->value : 0;
+            if (v && v->bits == 32 && cbits == 16)
+               k = _mesa_float_to_half(uif(k));
             t.op = XD_OP_MOV_IMM;
-            t.src[0] = xd_imm(v ? (uint32_t)v->value : 0, cbits);
+            t.src[0] = xd_imm(k, cbits);
+         } else if (v->bits == 32 && cbits == 16) {
+            t.op = XD_OP_FADD; /* an fp32 component among halves: converted */
+            t.nr_srcs = 2;
+            t.src[0] = fp_operand(&c, v, false, NULL);
+            t.src[1] = xd_imm(0x80, 32);
          } else {
             t.op = XD_OP_MOV;
             t.src[0] = reg_of(&c, v, NULL);

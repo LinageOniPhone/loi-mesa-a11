@@ -38,12 +38,28 @@ struct xd_resource {
    uint8_t stencil_clear;
 };
 
-/* the render-target formats the kernel's render job stores (its format 1: BGRA8) */
+/* the 16-bit packed colour buffers (kernel patch 0040): the kernel's format
+ * code (0: none) */
+static inline unsigned
+xd_format_rt16(enum pipe_format f)
+{
+   switch (f) {
+   case PIPE_FORMAT_B5G6R5_UNORM: return 3;
+   case PIPE_FORMAT_A4B4G4R4_UNORM: return 4;
+   case PIPE_FORMAT_A1B5G5R5_UNORM: return 5;
+   case PIPE_FORMAT_B5G5R5A1_UNORM: return 6;
+   default: return 0;
+   }
+}
+
+/* the render-target formats the kernel's render job stores (formats 1 BGRA8,
+ * 2 RGBA8, 3-6 the 16-bit packed ones) */
 static inline bool
 xd_format_renderable(enum pipe_format f)
 {
    return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
-          f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM;
+          f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
+          xd_format_rt16(f);
 }
 
 /* every submission is synchronous so far: a fence is always signalled */

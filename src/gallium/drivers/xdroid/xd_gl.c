@@ -32,6 +32,9 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_lower_blend.h"
 #include "util/format/u_format.h"
+#include "util/log.h"
+#include "util/rounding.h"
+#include "util/u_math.h"
 #include "xd_gl.h"
 
 struct uniform_lower {
@@ -282,6 +285,111 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
             (void *)bk);
 }
 
+/*
+ * The 16-bit packed colour buffers (565, 4444, 5551): the render job's
+ * end-of-tile store copies tile bytes (the PBE's selects pick bytes; it
+ * converts nothing), so the shader packs the pixel itself and stores its
+ * two bytes as unorm8 values k / 255 through the ordinary 8-bit tile store
+ * (exact); a read of the tile (blending, colour masks) unpacks them.
+ */
+static void
+pack16_layout(enum pipe_format f, unsigned shift[4], unsigned bits[4])
+{
+   const struct util_format_description *d = util_format_description(f);
+
+   for (unsigned c = 0; c < 4; ++c) {
+      unsigned s = d->swizzle[c];
+      bits[c] = s <= PIPE_SWIZZLE_W ? d->channel[s].size : 0;
+      shift[c] = s <= PIPE_SWIZZLE_W ? d->channel[s].shift : 0;
+   }
+}
+
+static bool
+lower_pack16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const enum pipe_format f = *(const enum pipe_format *)data;
+   unsigned shift[4], bits[4];
+
+   pack16_layout(f, shift, bits);
+   if (intr->intrinsic == nir_intrinsic_store_output) {
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      if (sem.location != FRAG_RESULT_COLOR && sem.location != FRAG_RESULT_DATA0)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *v = intr->src[0].ssa;
+      const unsigned bs = v->bit_size;
+      nir_def *c = nir_f2f32(b, nir_pad_vector_imm_int(b, v, 0, 4));
+      nir_def *p = nir_imm_int(b, 0);
+      for (unsigned k = 0; k < 4; ++k) {
+         if (!bits[k] || k < nir_intrinsic_component(intr) ||
+             k >= nir_intrinsic_component(intr) + v->num_components)
+            continue;
+         nir_def *ch = nir_channel(b, c, k - nir_intrinsic_component(intr));
+         /* rounded: + 0.5, truncated (the compiler has no fround_even) */
+         nir_def *u = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, ch),
+                                                               (1u << bits[k]) - 1), 0.5));
+         p = nir_ior(b, p, nir_ishl_imm(b, u, shift[k]));
+      }
+      nir_def *lo = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, p, 0xff)), 1.0 / 255.0);
+      nir_def *hi = nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, p, 8)), 1.0 / 255.0);
+      nir_def *out = nir_vec4(b, lo, hi, nir_imm_float(b, 0), nir_imm_float(b, 0));
+      if (bs != 32)
+         out = nir_f2fN(b, out, bs);
+      nir_src_rewrite(&intr->src[0], out);
+      nir_intrinsic_set_component(intr, 0);
+      nir_intrinsic_set_write_mask(intr, 0xf);
+      intr->num_components = 4;
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_load_output &&
+       nir_intrinsic_io_semantics(intr).fb_fetch_output) {
+      if (intr->def.num_components != 4 || nir_intrinsic_component(intr)) {
+         mesa_loge("xdroid: a partial colour read of a 16-bit target is not supported yet");
+         return false;
+      }
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *x = nir_f2f32(b, &intr->def);
+      nir_def *lo = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_channel(b, x, 0), 255), 0.5));
+      nir_def *hi = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_channel(b, x, 1), 255), 0.5));
+      nir_def *p = nir_ior(b, lo, nir_ishl_imm(b, hi, 8));
+      nir_def *ch[4];
+      for (unsigned k = 0; k < 4; ++k) {
+         if (!bits[k]) {
+            ch[k] = nir_imm_float(b, k == 3 ? 1.0f : 0.0f);
+            continue;
+         }
+         const unsigned m = (1u << bits[k]) - 1;
+         ch[k] = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, p, shift[k]), m)),
+                              1.0 / m);
+      }
+      nir_def *v = nir_vec(b, ch, 4);
+      if (intr->def.bit_size != 32)
+         v = nir_f2fN(b, v, intr->def.bit_size);
+      nir_def_rewrite_uses_after(&intr->def, v);
+      return true;
+   }
+   return false;
+}
+
+void
+xd_gl_pack16_clear(enum pipe_format f, const float rgba[4], uint32_t out[4])
+{
+   unsigned shift[4], bits[4];
+   uint32_t p = 0;
+
+   pack16_layout(f, shift, bits);
+   for (unsigned k = 0; k < 4; ++k) {
+      if (bits[k]) {
+         float v = CLAMP(rgba[k], 0.0f, 1.0f) * ((1u << bits[k]) - 1);
+         p |= (uint32_t)_mesa_roundevenf(v) << shift[k];
+      }
+   }
+   out[0] = fui((p & 0xff) / 255.0f);
+   out[1] = fui((p >> 8) / 255.0f);
+   out[2] = 0;
+   out[3] = 0;
+}
+
 void
 xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct xd_blend_key *bk)
 {
@@ -290,6 +398,9 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
    xd_gl_normalize(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on)
       lower_blend(nir, bk);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->tile == XD_TILE_PACK16)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_pack16, nir_metadata_control_flow,
+               (void *)&bk->format);
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,

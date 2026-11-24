@@ -33,7 +33,16 @@ struct xd_blend_key {
    unsigned colormask;                         /* 4 bits, R first */
    enum pipe_format format;                    /* colour buffer 0 */
    float color[4];                             /* the blend constant */
+   unsigned tile;                              /* XD_TILE_*: its tile format */
 };
+
+/* a colour buffer's tile: 8-bit (and 10-bit), or the 16-bit packed formats'
+ * pixel as two unorm8 bytes the shader packs (xd_gl.c) */
+#define XD_TILE_8      0
+#define XD_TILE_PACK16 3
+
+/* a 16-bit packed format's clear colour as the two bytes in the tile */
+void xd_gl_pack16_clear(enum pipe_format f, const float rgba[4], uint32_t out[4]);
 
 /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
 void xd_gl_normalize(struct nir_shader *nir);

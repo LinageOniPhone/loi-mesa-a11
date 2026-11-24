@@ -126,7 +126,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
          size *= atoi(getenv("XD_DEPTH_PAD"));
       res->depth_clear = res->depth16 ? 0xffff : 0x3f800000;
    } else if (templ->target != PIPE_BUFFER) {
-      res->stride = ALIGN_POT(templ->width0, 4) * 4;
+      /* rows of 16-byte multiples (the PBE's pitch unit) */
+      res->stride = ALIGN_POT(templ->width0 * util_format_get_blocksize(templ->format), 16);
       size = (uint64_t)res->stride * templ->height0;
    }
    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
@@ -157,7 +158,8 @@ xd_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resource 
 
    if (whandle->type != WINSYS_HANDLE_TYPE_FD || templ->target != PIPE_TEXTURE_2D ||
        !xd_format_renderable(templ->format) || whandle->offset ||
-       whandle->stride % 16 || whandle->stride < templ->width0 * 4)
+       whandle->stride % 16 ||
+       whandle->stride < templ->width0 * util_format_get_blocksize(templ->format))
       return NULL;
    res = CALLOC_STRUCT(xd_resource);
    if (!res)
