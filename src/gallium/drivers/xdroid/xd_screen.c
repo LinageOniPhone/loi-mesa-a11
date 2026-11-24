@@ -301,6 +301,9 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_texture_cube_levels = 13;
    caps->max_render_targets = 1;
    caps->max_viewports = 1;
+   /* the rasterizer's vertex positions in 1/16 pixels (Rogue's, as Mesa's
+    * PowerVR driver reports subPixelPrecisionBits; GLES 2 needs 4) */
+   caps->rasterizer_subpixel_bits = 4;
    caps->max_vertex_attrib_stride = 2048;
    caps->max_varyings = 8;
    caps->accelerated = 1;
