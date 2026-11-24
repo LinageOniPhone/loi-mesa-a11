@@ -1037,9 +1037,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          continue;
       /* GL clips primitives to the viewport, the hardware to its guard
        * band only: the viewport's rectangle is the draw's scissor (with
-       * GL's scissor, their intersection). Not for points, whose squares
-       * GL draws whole when the centre is inside. */
-      if (ctx->has_viewport && info->mode != MESA_PRIM_POINTS) {
+       * GL's scissor, their intersection). Wide points too: dEQP's
+       * reference clips their squares at the viewport. */
+      if (ctx->has_viewport) {
          const float *t = ctx->viewport.translate, *sc = ctx->viewport.scale;
          unsigned v[4] = {
             (unsigned)CLAMP(floorf(t[0] - fabsf(sc[0])), 0.0f, 65535.0f),
