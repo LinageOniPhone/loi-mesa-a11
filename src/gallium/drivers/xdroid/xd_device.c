@@ -266,7 +266,10 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
       free(used);
       return NULL;
    }
-   for (unsigned p = 0, i = 0; p < dpages + spages; ++p) {
+   /* XD_DEBUG_HANG=1: leave the pages unmapped, so the render job's depth
+    * store faults and the 3D pass stalls (the kernel's recovery test) */
+   const bool hang = getenv("XD_DEBUG_HANG") && atoi(getenv("XD_DEBUG_HANG"));
+   for (unsigned p = 0, i = 0; p < dpages + spages && !hang; ++p) {
       if (!used[p])
          continue;
       struct drm_pvr_ioctl_vm_map_args m = {
