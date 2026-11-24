@@ -50,8 +50,8 @@ struct xd_apple_compute {
  * clear_rgba first, then the stream's draws, then stored.
  */
 #define XD_APPLE_RENDER_MAGIC 0x31524458 /* "XDR1" */
-#define XD_RENDER_MAX_W       1152
-#define XD_RENDER_MAX_H       2464
+#define XD_RENDER_MAX_W       4096 /* the kernel's render targets (patch 0044): */
+#define XD_RENDER_MAX_H       4096 /* GL's 4096-pixel textures and renderbuffers */
 
 struct xd_apple_render {
    uint32_t magic;
@@ -93,17 +93,38 @@ struct xd_apple_render {
 #define XD_RENDER_SCISSOR    (1u << 7)
 #define XD_RENDER_DEPTH_BIAS (1u << 8)
 #define XD_RENDER_TABLE_SIZE 8192
-/* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
- * render job stores them, measured), up to the last tile's index */
+/*
+ * A depth tile's place among the 32x32 tiles: the texture twiddle over the
+ * tile grid (tx by ty tiles; Asahi's "twiddled" layout): Morton order, the
+ * y bit first, while both sides' powers of two have bits, then the longer
+ * side's remaining bits. For the panel's portrait sizes and for squares it
+ * is the plain Morton index (measured at 1125x2436); wide targets differ
+ * (x-droid kernel patch 0044's pvr_apple_zs_tile, the same).
+ */
+static inline uint64_t
+xd_zs_tile(unsigned x, unsigned y, unsigned tx, unsigned ty)
+{
+   unsigned lx = 0, ly = 0, m;
+   uint64_t r = 0;
+
+   while ((1u << lx) < tx)
+      lx++;
+   while ((1u << ly) < ty)
+      ly++;
+   m = lx < ly ? lx : ly;
+   for (unsigned b = 0; b < m; b++)
+      r |= (uint64_t)((y >> b) & 1) << (2 * b) | (uint64_t)((x >> b) & 1) << (2 * b + 1);
+   return r | (uint64_t)((lx > ly ? x : y) >> m) << (2 * m);
+}
+
+/* its size: 32x32 tiles of 4 KiB in that order (as the render job stores
+ * them), up to the last tile's place */
 static inline uint64_t
 XD_DEPTH_SIZE(unsigned w, unsigned h)
 {
-   unsigned x = (w + 31) / 32 - 1, y = (h + 31) / 32 - 1;
-   uint64_t m = 0;
+   unsigned tx = (w + 31) / 32, ty = (h + 31) / 32;
 
-   for (unsigned b = 0; b < 16; b++)
-      m |= (uint64_t)((y >> b) & 1) << (2 * b) | (uint64_t)((x >> b) & 1) << (2 * b + 1);
-   return (m + 1) * 4096;
+   return (xd_zs_tile(tx - 1, ty - 1, tx, ty) + 1) * 4096;
 }
 
 static inline uint64_t
@@ -174,6 +195,6 @@ int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r);
 struct xd_bo *xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil,
                              bool depth16);
 /* the offset in the depth plane of the 16 KiB page holding pixel (x, y) */
-uint64_t xd_zs_depth_page(unsigned x, unsigned y, bool depth16);
+uint64_t xd_zs_depth_page(unsigned x, unsigned y, unsigned w, unsigned h, bool depth16);
 
 #endif

@@ -1451,7 +1451,7 @@ xd_draw_flush(struct xd_context *ctx)
          uint8_t *want = calloc(n * 4 / XD_PAGE + 1, 1);
          for (unsigned y = 0; want && y < H; y += 32)
             for (unsigned x = 0; x < W; x += 32)
-               want[xd_zs_depth_page(x, y, zs->depth16) / XD_PAGE] = 1;
+               want[xd_zs_depth_page(x, y, W, H, zs->depth16) / XD_PAGE] = 1;
          for (uint64_t p = 0; want && p < n * 4 / XD_PAGE; ++p) {
             bool any = false;
             for (uint64_t i = p * XD_PAGE / 4; i < (p + 1) * XD_PAGE / 4 && !any; ++i)
