@@ -267,9 +267,15 @@ xd_init_caps(struct xd_screen *screen)
 
    caps->compute = true;
    caps->graphics = true;
-   /* only triangle lists are native so far: Mesa converts other modes into them */
-   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
-   caps->supported_prim_modes_with_restart = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+   /* GLES's primitives are native (xd_draw.c); st/mesa converts the rest
+    * (quads, polygons) into them. No primitive restart yet. */
+   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
+                                BITFIELD_BIT(MESA_PRIM_LINE_LOOP) |
+                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
+                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
+   caps->supported_prim_modes_with_restart = 0;
    caps->max_vertex_buffers = 16;
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
