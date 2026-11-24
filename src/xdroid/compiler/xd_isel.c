@@ -1027,6 +1027,26 @@ select_alu(struct isel *c, nir_alu_instr *alu)
       return;
    }
 
+   case nir_op_fsin_agx: {
+      /* sine of a quadrant angle in [0, 4) (xd_compile.c reduces x):
+       * sin_pt_1 (fop a) folds it to [-1, 1], sin_pt_2 (fop e) gives the
+       * sinc there, their product the sine, as Apple's compiler emits
+       * sin() (0a .. .. 54, 0a .. .. 74, fmul) and Asahi on the M1 */
+      if (bits != 32)
+         break;
+      struct xd_ins p1 = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = 0xa};
+      p1.src[0] = reg_of(c, srcv, user);
+      unsigned f = push_def(c, &p1, 32);
+      struct xd_ins p2 = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = 0xe};
+      p2.src[0] = xd_ssa(f, 32);
+      unsigned sinc = push_def(c, &p2, 32);
+      struct xd_ins m = {.op = XD_OP_FMUL, .nr_srcs = 2};
+      m.src[0] = xd_ssa(sinc, 32);
+      m.src[1] = xd_ssa(f, 32);
+      set_ssa(c, def, push_def(c, &m, 32));
+      return;
+   }
+
    case nir_op_mov:
       *dstv = *srcv;
       return;

@@ -6,6 +6,8 @@
  * allocation, packing.
  */
 
+#include <math.h>
+
 #include "xd_compiler.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_schedule.h"
@@ -148,6 +150,68 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * last optimisation, which would fold them back (vertex attributes of
  * normalized and scaled formats, xdroid's gallium driver).
  */
+/* sin and cos: the angle in quadrants, 4 * fract(x / tau) (+ a quarter
+ * turn for cos), into fsin_agx (sin_pt_1, sin_pt_2: xd_isel.c), as Apple's
+ * compiler reduces it */
+static bool
+lower_sincos(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_fsin && alu->op != nir_op_fcos) || alu->def.bit_size == 64)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   const unsigned bits = alu->def.bit_size;
+   nir_def *x = nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 0));
+   /* cos: x / tau + 1/4 in one fma, as Apple's (one rounding: the turn
+    * count is up to 16 for |x| <= 100, one of its ulps a visible error) */
+   b->exact = true;   /* NIR's algebraic pass would split an inexact ffma */
+   nir_def *turns = alu->op == nir_op_fcos
+                       ? nir_ffma(b, x, nir_imm_float(b, 0.5 / M_PI), nir_imm_float(b, 0.25f))
+                       : nir_fmul_imm(b, x, 0.5 / M_PI);
+   b->exact = false;
+   nir_def *s = nir_fsin_agx(b, nir_fmul_imm(b, nir_ffract(b, turns), 4.0));
+   nir_def_replace(&alu->def, bits == 32 ? s : nir_f2fN(b, s, bits));
+   return true;
+}
+
+/*
+ * 16-bit selects: the hardware's 16-bit compare-selects take fp
+ * comparisons only (fcmpsel16), so a 16-bit bcsel on any other condition
+ * (gl_FrontFacing, a bool from elsewhere) selects the values widened to 32
+ * bits and narrows the result, bit-exact for floats and integers alike;
+ * b2f16 / b2i16 come from their 32-bit forms.
+ */
+static bool
+fp_compare(nir_def *d)
+{
+   if (d->parent_instr->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(d->parent_instr)->op) {
+   case nir_op_flt: case nir_op_fge: case nir_op_feq: case nir_op_fneu:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+widen_select16(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   b->cursor = nir_before_instr(&alu->instr);
+   if ((alu->op == nir_op_b2f16 || alu->op == nir_op_b2i16) && alu->def.bit_size == 16) {
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def_replace(&alu->def, alu->op == nir_op_b2f16 ? nir_f2f16(b, nir_b2f32(b, c))
+                                                         : nir_u2u16(b, nir_b2i32(b, c)));
+      return true;
+   }
+   if (alu->op != nir_op_bcsel || alu->def.bit_size != 16 || fp_compare(alu->src[0].src.ssa))
+      return false;
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *y = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 2));
+   nir_def_replace(&alu->def, nir_u2u16(b, nir_bcsel(b, c, x, y)));
+   return true;
+}
+
 /* iabs as imax(x, -x) (nir_lower_idiv's signed division uses it; NIR's
  * own rule for lower_iabs is in the late algebraic pass) */
 static bool
@@ -254,9 +318,12 @@ xd_preprocess_nir(nir_shader *nir)
    /* integer division and remainder: NIR's reciprocal method (frcp and
     * umul_high, which is imadd's 64-bit product) */
    NIR_PASS(_, nir, nir_lower_idiv, &(nir_lower_idiv_options){ 0 });
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_sincos, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_iabs, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    optimize(nir);
+   /* after the last optimization, which would fold it back */
+   NIR_PASS(_, nir, nir_shader_alu_pass, widen_select16, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,
