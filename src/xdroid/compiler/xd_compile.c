@@ -340,6 +340,9 @@ xd_preprocess_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    NIR_PASS(_, nir, nir_lower_system_values);
+   /* texture2DProj: the projector divided out in the shader (the selection
+    * took no projector, and sampled the undivided coordinates) */
+   NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txp = ~0u });
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_global_id,
             nir_metadata_control_flow, NULL);
 
@@ -396,6 +399,10 @@ xd_preprocess_nir(nir_shader *nir)
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   /* undefined values as 0: a phi of one (a vector written component by
+    * component in a loop, dEQP's dynamic subscript writes) became a
+    * register read before any write */
+   NIR_PASS(_, nir, nir_lower_undef_to_zero);
    /* phis to registers (copied in and out by the instruction selection) */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
