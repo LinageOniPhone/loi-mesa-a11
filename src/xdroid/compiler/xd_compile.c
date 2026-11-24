@@ -138,11 +138,12 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_intrinsic_set_dest_type(h, nir_type_float16);
    b->cursor = nir_after_instr(&intr->instr);
    nir_builder_instr_insert(b, &h->instr);
-   nir_foreach_use_safe(src, &intr->def) {
-      nir_alu_instr *cvt = nir_instr_as_alu(nir_src_parent_instr(src));
-      nir_def_replace(&cvt->def, &h->def);
-   }
-   nir_instr_remove(&intr->instr);
+   /* the converts' uses only: removing them here (often the next
+    * instruction) cut the pass's walk short, and later inputs were read as
+    * 32 bits and converted, rounding differently from the halves read
+    * before them (dEQP's mediump compares of equal values); DCE follows */
+   nir_foreach_use_safe(src, &intr->def)
+      nir_def_rewrite_uses(&nir_instr_as_alu(nir_src_parent_instr(src))->def, &h->def);
    return true;
 }
 
@@ -389,9 +390,11 @@ xd_preprocess_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_shader_alu_pass, widen_select16, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_mixed_convert, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,
                nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* phis to registers (copied in and out by the instruction selection) */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
