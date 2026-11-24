@@ -12,10 +12,10 @@
 #define XD_MAX_GLOBALS 32
 /* constant buffer 0 per stage: up to four uniform loads of 32 words (the
  * compiler's uniform operands reach half 255) */
-#define XD_CB0_MAX     512
+#define XD_CB0_MAX     4096 /* a stage's uniforms (GLES 2: 128 vec4 vertex, 16 fragment) */
 #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
 #define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
-#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 2 + 8 words in 0x80 bytes */
+#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 3 + 8 words (xd_draw.c USC_PER_DRAW) */
 
 struct xd_cb {
    uint8_t data[XD_CB0_MAX];
@@ -40,6 +40,7 @@ struct xd_context {
    unsigned cull;                   /* PPP_CTRL cull mode */
    bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
    bool scissor_enable;             /* the rasterizer's scissor test */
+   bool front_ccw;                  /* GL's front faces wind counter-clockwise (st's view) */
    struct pipe_scissor_state scissor; /* its rectangle (framebuffer pixels) */
    bool offset_tri;                 /* GL_POLYGON_OFFSET_FILL */
    float offset[3];                 /* glPolygonOffset's units, factor, then the clamp */
@@ -64,7 +65,8 @@ struct xd_context {
    uint32_t clear_rgba[4];
    struct util_dynarray draws;      /* struct xd_draw */
    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
-   struct util_dynarray retired;    /* struct xd_bo *: buffers' old storage the draws read */
+   struct util_dynarray retired;
+   struct util_dynarray uniforms;   /* the pass's uniform copies read from memory (xd_gl.c) */    /* struct xd_bo *: buffers' old storage the draws read */
 };
 
 static inline struct xd_context *

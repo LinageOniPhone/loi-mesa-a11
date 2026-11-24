@@ -21,6 +21,7 @@ const nir_shader_compiler_options xd_nir_options = {
    .lower_flrp32 = true,
    .lower_fmod = true,
    .lower_isign = true,
+   .lower_iabs = true, /* keeps imax(x, -x) from turning back into iabs */
    .lower_fsign = true,
    .lower_uadd_carry = true,
    .lower_usub_borrow = true,
@@ -147,6 +148,19 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * last optimisation, which would fold them back (vertex attributes of
  * normalized and scaled formats, xdroid's gallium driver).
  */
+/* iabs as imax(x, -x) (nir_lower_idiv's signed division uses it; NIR's
+ * own rule for lower_iabs is in the late algebraic pass) */
+static bool
+lower_iabs(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_iabs)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def_replace(&alu->def, nir_imax(b, x, nir_ineg(b, x)));
+   return true;
+}
+
 static bool
 lower_small_int_convert(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -237,6 +251,10 @@ xd_preprocess_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    optimize(nir);
+   /* integer division and remainder: NIR's reciprocal method (frcp and
+    * umul_high, which is imadd's 64-bit product) */
+   NIR_PASS(_, nir, nir_lower_idiv, &(nir_lower_idiv_options){ 0 });
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_iabs, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    optimize(nir);
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);

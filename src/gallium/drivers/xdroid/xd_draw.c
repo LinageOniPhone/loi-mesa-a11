@@ -72,6 +72,9 @@ struct xd_gfx_shader {
    uint8_t vary_kind[XD_MAX_VARYINGS];  /* ... and interpolation: 0 perspective, 1 flat,
                                          * 2 noperspective (unknown: GL vertex shaders) */
    unsigned ntex;  /* textures sampled (fragment) */
+   bool frag_z;    /* a fragment shader with varyings reads gl_FragCoord.z */
+   bool discards;  /* a fragment shader that discards */
+   struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
    nir_shader *gl_nir;
    unsigned gl_attribs;
@@ -92,7 +95,12 @@ struct xd_draw {
    struct xd_gfx_shader *vs, *fs;
    uint64_t vs_code_va;
    unsigned vs_chunks;
-   struct xd_cb vcb, fcb;
+   struct {                   /* push constants: the uniform registers' contents */
+      uint8_t data[XD_PUSH_MAX];
+      unsigned size;
+      int mem_ptr;            /* where the uniforms' memory address goes, or -1 */
+      uint32_t mem_off;       /* the uniforms' copy in the pass's uniform memory */
+   } vcb, fcb;
    unsigned count, cull;
    unsigned topo;             /* the VDM's primitive topology (Rogue's) */
    bool psize;                /* points: the vertex's size after its varyings */
@@ -146,26 +154,32 @@ static unsigned
 put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
 {
    unsigned n = 0, total = fs->nvary, src[XD_MAX_VARYINGS], off = 0;
-   bool w = false;
+   bool w = false, z = fs->frag_z;
 
    for (unsigned i = 0; i < fs->nvarys; ++i)
       w |= fs->vary_kind[i] == 0;
+   /* coefficient registers: w's, z's (iOS's updateVaryingTable: a z input
+    * moves the varyings' sources up by one), then the varyings */
    for (unsigned k = 0; k < 3; ++k) {
       for (unsigned i = 0; i < fs->nvarys; ++i) {
          if (fs->vary_kind[i] == k) {
-            src[i] = 1 + off;
+            src[i] = 1 + z + off;
             off += fs->vary_comps[i];
          }
       }
    }
    for (unsigned c = 0; c < 3; ++c) {
-      uint32_t *t = (uint32_t *)out + c * (1 + w + fs->nvarys);
-      unsigned slot = w;
+      uint32_t *t = (uint32_t *)out + c * (1 + w + z + fs->nvarys);
+      unsigned slot = w + z;
 
       n = 0;
-      t[n++] = (1 + total) | (w + total) << 8;
+      t[n++] = (1 + z + total) | (w + z + total) << 8;
       if (w)
          t[n++] = 0x0c;
+      /* z, after w (its slot the compiler's z_slot): 0x10c, iOS's word
+       * for GPUs before G13 (0x12c from there on), coefficient 1 */
+      if (z)
+         t[n++] = 0x10c | (unsigned)w << 16;
       for (unsigned i = 0; i < fs->nvarys; ++i) {
          unsigned kind = fs->vary_kind[i];
 
@@ -230,9 +244,7 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
                if (instr->type == nir_instr_type_intrinsic &&
                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord &&
                    (nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4)) {
-                  mesa_loge("xdroid: a fragment shader with varyings that reads gl_FragCoord.z: "
-                            "not yet");
-                  return false;
+                  sh->frag_z = true;   /* its varying table entry (put_varying_table) */
                }
             }
          }
@@ -344,6 +356,33 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    return v;
 }
 
+/*
+ * A stage's push constants for a draw: the uniforms at the shader's
+ * layout (xd_gl.c), the room before them left to the caller (the vertex
+ * shader's draw block and attributes); uniforms the registers cannot hold
+ * or that are indexed come from a copy in the pass's uniform memory,
+ * whose address the flush puts at mem_ptr.
+ */
+static void
+push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const struct xd_cb *cb,
+              uint8_t *data, unsigned *size, int *mem_ptr, uint32_t *mem_off)
+{
+   const unsigned base = sh->ul.base;
+   const unsigned n = MIN2(cb->size, base < XD_PUSH_MAX ? XD_PUSH_MAX - base : 0);
+
+   memset(data, 0, base);
+   memcpy(data + base, cb->data, n);
+   *size = MAX2(base + n, sh->gl_nir ? 16 + 16 * sh->gl_attribs : 0);
+   *mem_ptr = sh->ul.mem_ptr;
+   *mem_off = 0;
+   if (sh->ul.mem_ptr >= 0) {
+      *size = MAX2(*size, (unsigned)sh->ul.mem_ptr + 8);
+      *mem_off = align(util_dynarray_num_elements(&ctx->uniforms, uint8_t), 16);
+      util_dynarray_resize(&ctx->uniforms, uint8_t, *mem_off + MAX2(cb->size, 16));
+      memcpy((uint8_t *)ctx->uniforms.data + *mem_off, cb->data, cb->size);
+   }
+}
+
 /* the pass reads this buffer at the address recorded now (a write to it
  * before the pass runs gets new storage: xd_buffer_map) */
 static void
@@ -413,6 +452,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
          xd_gl_normalize(nir);
          sh->gl_nir = nir;
          sh->gl_attribs = xd_gl_vertex_inputs(nir);
+         sh->ul = xd_gl_uniform_layout(nir);
          if (sh->gl_attribs > 10) {
             mesa_loge("xdroid: %u vertex attributes: at most 10 so far", sh->gl_attribs);
             ralloc_free(nir);
@@ -463,8 +503,12 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh->nvarys = vary.nvarys;
    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
+   sh->frag_z = vary.frag_z;
+   sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                  (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
+   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
    if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
@@ -539,6 +583,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
    /* the provoking vertex for flat varyings: GL's last unless asked */
    *cull |= rs->flatshade_first ? 0 : 1 << 8;
    *cull |= rs->scissor ? 1 << 9 : 0;
+   *cull |= rs->front_ccw ? 1 << 10 : 0;
    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
    r->offset[0] = rs->offset_units;
    r->offset[1] = rs->offset_scale;
@@ -555,6 +600,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
    xd_context(pctx)->cull = v & 3;
    xd_context(pctx)->flat_last = v >> 8 & 1;
    xd_context(pctx)->scissor_enable = v >> 9 & 1;
+   xd_context(pctx)->front_ccw = v >> 10 & 1;
    xd_context(pctx)->offset_tri = r && r->offset_tri;
    if (r)
       memcpy(xd_context(pctx)->offset, r->offset, sizeof(r->offset));
@@ -776,11 +822,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       vl.points = info->mode == MESA_PRIM_POINTS;
       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i)
          vl.vary_kind[i] = ctx->fs->vary_kind[i];
-      if (!ctx->ve || ctx->ve->count < n ||
-          16 + 16 * n + ctx->cb[MESA_SHADER_VERTEX].size > XD_CB0_MAX) {
-         mesa_loge("xdroid: vertex layout missing or push constants over %u bytes "
-                   "(elements %u, attributes %u, uniforms %u bytes)", XD_CB0_MAX,
-                   ctx->ve ? ctx->ve->count : 0, n, ctx->cb[MESA_SHADER_VERTEX].size);
+      if (!ctx->ve || ctx->ve->count < n) {
+         mesa_loge("xdroid: vertex layout missing (elements %u, attributes %u)",
+                   ctx->ve ? ctx->ve->count : 0, n);
          return;
       }
       for (unsigned a = 0; a < n; ++a) {
@@ -861,7 +905,13 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    const struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
    bool dtest = ctx->has_zs && dsa && dsa->depth_enabled;
    uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
-                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0) |
+                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) |
+                   /* the pass type (bits 24-26): translucent for blending
+                    * (a discard there selects the tile's colour, xd_gl.c);
+                    * punch-through for an opaque shader that discards, as
+                    * the PowerVR driver (measured: opaque, 0, and fast
+                    * punch-through, 4, ignore the discard) */
+                   (translucent ? 1u << 24 : ctx->fs->discards ? 2u << 24 : 0) |
                    (uint32_t)prims[info->mode].obj << 28;
 
    /*
@@ -919,7 +969,6 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                     ctx->has_viewport ? ctx->viewport.scale[2] * (ctx->vs->gl_nir ? 2.0f : 1.0f)
                                       : 1.0f },
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
-         .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
          .count = draws[i].count, .flat_last = ctx->flat_last,
          .topo = prims[info->mode].topo,
          .psize = info->mode == MESA_PRIM_POINTS && ctx->vs->gl_nir,
@@ -936,8 +985,22 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
 
       if (draws[i].count < prims[info->mode].min)
          continue;
+      push_uniforms(ctx, ctx->vs, &ctx->cb[MESA_SHADER_VERTEX], d.vcb.data, &d.vcb.size,
+                    &d.vcb.mem_ptr, &d.vcb.mem_off);
+      push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], d.fcb.data, &d.fcb.size,
+                    &d.fcb.mem_ptr, &d.fcb.mem_off);
+      /* gl_FrontFacing: the hardware's front (sr62 clear) is a clockwise
+       * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
+       * with counter-clockwise fronts (xd_create_rasterizer_state);
+       * points and lines are front */
+      if (ctx->fs->ul.face >= 0) {
+         const uint32_t w = prims[info->mode].obj ? XD_FACE_ALWAYS
+                                                  : ctx->front_ccw ? XD_FACE_SWAP : 0;
+         memcpy(d.fcb.data + ctx->fs->ul.face, &w, 4);
+         d.fcb.size = MAX2(d.fcb.size, (unsigned)ctx->fs->ul.face + 4);
+      }
       if (ctx->vs->gl_nir) {
-         uint8_t blk[XD_CB0_MAX] = {0};
+         uint8_t blk[16 + 16 * 16];
          uint64_t ib_va = 0;
          uint32_t first = draws[i].start;
          int32_t base = info->index_size ? draws[i].index_bias : 0;
@@ -958,9 +1021,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          memcpy(blk + 8, &first, 4);
          memcpy(blk + 12, &base, 4);
          memcpy(blk + 16, attrs, 16 * n);
-         memcpy(blk + 16 + 16 * n, d.vcb.data, d.vcb.size);
-         d.vcb.size += 16 + 16 * n;
-         memcpy(d.vcb.data, blk, d.vcb.size);
+         memcpy(d.vcb.data, blk, 16 + 16 * n); /* before the uniforms (push_uniforms) */
       } else if (draws[i].start) {
          continue; /* the hardware's index list counts from vertex 0 */
       }
@@ -987,7 +1048,8 @@ put64(uint8_t *p, uint64_t v)
    memcpy(p, &v, 8);
 }
 
-#define USC_PER_DRAW   0x100 /* vertex state program, fragment state program, varying block */
+#define USC_PER_DRAW   0x140 /* vertex state program, fragment state program, varying block
+                               * (3 copies of up to 1 + w + z + 8 words) */
 #define PPP_PER_DRAW   0x800 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
                               * texture states (0x500, 24 bytes each) and samplers (0x680,
                               * 8 bytes each) */
@@ -1063,7 +1125,11 @@ xd_draw_flush(struct xd_context *ctx)
    vdm_size = align64(4 * (1 + 24 * ndraws + 3), 0x100);
    ppp_base = vdm_size + 0x100;        /* the PPP terminate chunk sits in between */
    usc = xd_bo_create(dev, MAX2(ndraws, 1) * USC_PER_DRAW, XD_HEAP_USC);
-   stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 0x10000, XD_HEAP_GENERAL);
+   /* the stream's tail: the scissor and depth-bias tables, then the
+    * uniforms read from memory */
+   const unsigned nuni = util_dynarray_num_elements(&ctx->uniforms, uint8_t);
+   stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 2 * XD_RENDER_TABLE_SIZE +
+                                 align(nuni, 16) + 0x10000, XD_HEAP_GENERAL);
    if (!usc || !stream) {
       mesa_loge("xdroid: no memory for the render pass");
       goto out;
@@ -1078,6 +1144,9 @@ xd_draw_flush(struct xd_context *ctx)
     * factor, clamp as floats, Rogue's) */
    db_off = sc_off + XD_RENDER_TABLE_SIZE;
    db_table = (float *)((uint8_t *)stream->map + db_off);
+   const uint64_t uni_off = db_off + XD_RENDER_TABLE_SIZE;
+   if (nuni)
+      memcpy((uint8_t *)stream->map + uni_off, ctx->uniforms.data, nuni);
    {
       uint32_t term[3] = { 0x02000000, (tx - 1) << 18 | (ty - 1), 0 };
       memcpy((uint8_t *)stream->map + vdm_size, term, sizeof(term));
@@ -1143,6 +1212,8 @@ xd_draw_flush(struct xd_context *ctx)
 
       /* the vertex state program */
       memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
+      if (dr->vcb.mem_ptr >= 0)
+         put64(pp + PPP_VCB + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
       off = put_uniform_loads(u, off, 0x03, vcb_va, dr->vcb.size);
       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
       put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
@@ -1177,6 +1248,8 @@ xd_draw_flush(struct xd_context *ctx)
                        dr->tex_state[t][1], dr->tex_state[t][2], dr->sampler[t]);
       }
       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
+      if (dr->fcb.mem_ptr >= 0)
+         put64(pp + PPP_FCB + dr->fcb.mem_ptr, stream->va + uni_off + dr->fcb.mem_off);
       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
       put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);
@@ -1213,8 +1286,12 @@ xd_draw_flush(struct xd_context *ctx)
          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
                           DIV_ROUND_UP(dr->ntex, 8) << 4 | DIV_ROUND_UP(dr->ntex, 4) << 9,
            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
-         /* OUTPUT_SEL: the vertex's size, w (bit 16), a point size (bit 18) */
-         { 0x00020000, (4 + nv + dr->psize) << 24 | 0x010000 | (dr->psize ? 1u << 18 : 0) },
+         /* OUTPUT_SEL: the vertex's size, w (bit 16), a point size (bit 18),
+          * z for the fragment shader (Rogue's tsp_unclamped_z_pres, bit 21:
+          * the TSP's data becomes w, z, the varyings, as the PowerVR
+          * driver's coefficient program and iOS's varying table count) */
+         { 0x00020000, (4 + nv + dr->psize) << 24 | 0x010000 | (dr->psize ? 1u << 18 : 0) |
+                          (nv && dr->fs->frag_z ? 1u << 21 : 0) },
          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
          { 0x0000001f, ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
@@ -1407,6 +1484,7 @@ out:
    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
       pipe_resource_reference(r, NULL);
    util_dynarray_clear(&ctx->pass_bufs);
+   util_dynarray_clear(&ctx->uniforms);
    util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
       xd_bo_destroy(dev, *b);
    util_dynarray_clear(&ctx->retired);
@@ -1446,6 +1524,7 @@ xd_draw_init(struct xd_context *ctx)
 
    util_dynarray_init(&ctx->draws, NULL);
    util_dynarray_init(&ctx->pass_bufs, NULL);
+   util_dynarray_init(&ctx->uniforms, NULL);
    util_dynarray_init(&ctx->retired, NULL);
    p->create_vs_state = xd_create_gfx_state;
    p->create_fs_state = xd_create_gfx_state;
@@ -1478,5 +1557,6 @@ xd_draw_fini(struct xd_context *ctx)
       pipe_sampler_view_reference(&ctx->fs_views[t], NULL);
    util_dynarray_fini(&ctx->draws);
    util_dynarray_fini(&ctx->pass_bufs);
+   util_dynarray_fini(&ctx->uniforms);
    util_dynarray_fini(&ctx->retired);
 }

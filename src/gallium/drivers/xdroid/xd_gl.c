@@ -38,22 +38,109 @@
 #include "xd_gl.h"
 
 struct uniform_lower {
-   unsigned base_bytes;
+   struct xd_uniform_layout l;
+   unsigned size;     /* the uniforms' bytes */
 };
+
+/* the bytes a uniform load reaches (packed storage: base and offset count
+ * 32-bit slots), and whether its offset is known */
+static unsigned
+uniform_end(nir_intrinsic_instr *intr, bool *direct)
+{
+   *direct = nir_src_is_const(intr->src[0]);
+   if (*direct)
+      return 4 * (nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0])) +
+             intr->def.num_components * intr->def.bit_size / 8;
+   return 4 * (nir_intrinsic_base(intr) + MAX2(nir_intrinsic_range(intr), 1));
+}
+
+static bool
+scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct uniform_lower *ul = data;
+   bool direct;
+
+   if (intr->intrinsic == nir_intrinsic_load_front_face)
+      ul->l.face = 1;   /* marked */
+   if (intr->intrinsic != nir_intrinsic_load_uniform)
+      return false;
+   ul->size = MAX2(ul->size, uniform_end(intr, &direct));
+   if (!direct)
+      ul->l.mem_ptr = 1;   /* marked: an indexed array */
+   return false;
+}
+
+/*
+ * The uniforms' place: push constants after the shader's own block
+ * (the vertex shader's draw block and attributes), in the 512 bytes of
+ * uniform registers. Uniforms past those and dynamically indexed arrays
+ * come from a copy in memory, its address pushed first (mem_ptr), the
+ * uniforms after it. The same for every variant of a shader.
+ */
+struct xd_uniform_layout
+xd_gl_uniform_layout(nir_shader *nir)
+{
+   struct uniform_lower ul = { .l = { .mem_ptr = -1 } };
+
+   ul.l.base = nir->info.stage == MESA_SHADER_VERTEX ? 16 + 16 * xd_gl_vertex_inputs(nir) : 0;
+   ul.l.mem_ptr = 0;
+   ul.l.face = 0;
+   nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
+   /* gl_FrontFacing: a word first */
+   if (ul.l.face) {
+      ul.l.face = ul.l.base;
+      ul.l.base += 16;
+   } else {
+      ul.l.face = -1;
+   }
+   if (!ul.l.mem_ptr && ul.l.base + ul.size <= XD_PUSH_MAX) {
+      ul.l.mem_ptr = -1;
+   } else {
+      ul.l.mem_ptr = ul.l.base;
+      ul.l.base += 16;
+   }
+   return ul.l;
+}
 
 static bool
 lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const struct uniform_lower *ul = data;
+   bool direct;
 
+   /* gl_FrontFacing: the compiler's (sr62 clear), swapped or forced by the
+    * draw's front-face word */
+   if (intr->intrinsic == nir_intrinsic_load_front_face && ul->l.face >= 0) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *w = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = ul->l.face,
+                                          .range = 4);
+      /* (front ^ swap) | always, as 0/1 integers */
+      nir_def *x = nir_ixor(b, nir_b2i32(b, &intr->def), nir_iand_imm(b, w, XD_FACE_SWAP));
+      nir_def *f = nir_ine_imm(b, nir_ior(b, x, nir_ushr_imm(b, w, 1)), 0);
+      nir_def_rewrite_uses_after(&intr->def, f);
+      return true;
+   }
    if (intr->intrinsic != nir_intrinsic_load_uniform)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
-   /* packed storage: base and offset count 32-bit slots */
    nir_def *off = nir_imul_imm(b, intr->src[0].ssa, 4);
-   nir_def *v = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size, off,
-                                       .base = ul->base_bytes + 4 * nir_intrinsic_base(intr),
-                                       .range = 4 * MAX2(nir_intrinsic_range(intr), 1));
+   nir_def *v;
+   const unsigned end = uniform_end(intr, &direct);
+   if (direct && ul->l.base + end <= XD_PUSH_MAX) {
+      v = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size, off,
+                                 .base = ul->l.base + 4 * nir_intrinsic_base(intr),
+                                 .range = 4 * MAX2(nir_intrinsic_range(intr), 1));
+   } else {
+      /* from memory: the offset kept inside the uniforms (GL leaves an
+       * index past the array undefined, the GPU must not fault) */
+      const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+      nir_def *ptr = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = ul->l.mem_ptr,
+                                            .range = 8);
+      nir_def *at = nir_iadd_imm(b, off, 4 * nir_intrinsic_base(intr));
+      at = nir_umin(b, at, nir_imm_int(b, ul->size > bytes ? ul->size - bytes : 0));
+      v = nir_load_global(b, nir_iadd(b, ptr, nir_u2u64(b, at)), 4, intr->def.num_components,
+                          intr->def.bit_size);
+   }
    nir_def_replace(&intr->def, v);
    return true;
 }
@@ -177,6 +264,22 @@ clip_minus_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *pos = intr->src[0].ssa;
    nir_def *z = nir_fmul_imm(b, nir_fadd(b, nir_channel(b, pos, 2), nir_channel(b, pos, 3)), 0.5);
    nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
+   return true;
+}
+
+/*
+ * gl_PointCoord: points are one pixel (max_point_size 1), so the only
+ * sample, at the pixel's centre, is the point's centre: (0.5, 0.5)
+ * exactly, as GL computes it.
+ */
+static bool
+point_coord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_point_coord &&
+       intr->intrinsic != nir_intrinsic_load_point_coord_maybe_flipped)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_vec2(b, 0.5f, 0.5f));
    return true;
 }
 
@@ -310,6 +413,76 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
 }
 
 /*
+ * A discard in a blending shader (translucent pass): on the A10 the
+ * hardware discard dropped pixels it should keep when other objects shared
+ * the tile (Orchard, MESA.md "Discard in blending shaders keeps the tile's
+ * colour"; not reproduced on the A11, the same design assumed). So the
+ * shader stores the tile's own colour where it discards: the discard
+ * conditions gathered (straight-line code), the colour's store moved to
+ * the end, the tile read and selected there. Discards inside control flow
+ * keep the hardware discard.
+ */
+static void
+discard_to_select(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *stores[4];
+   nir_def *disc = NULL;
+   unsigned ns = 0;
+
+   if (exec_list_length(&impl->body) != 1)
+      return;
+   nir_block *block = nir_start_block(impl);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_instr_safe(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      b.cursor = nir_before_instr(instr);
+      nir_def *c;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_terminate_if:
+      case nir_intrinsic_demote_if:
+         c = nir_b2i32(&b, intr->src[0].ssa);
+         break;
+      case nir_intrinsic_terminate:
+      case nir_intrinsic_demote:
+         c = nir_imm_int(&b, 1);
+         break;
+      case nir_intrinsic_store_output:
+         if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_DATA0 && ns < 4)
+            stores[ns++] = intr;
+         continue;
+      default:
+         continue;
+      }
+      disc = disc ? nir_ior(&b, disc, c) : c;
+      nir_instr_remove(instr);
+   }
+   if (!disc)
+      return;
+   for (unsigned i = 0; i < ns; ++i) {
+      nir_intrinsic_instr *st = stores[i];
+      nir_def *v = st->src[0].ssa, *ch[4];
+      nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+
+      nir_instr_remove(&st->instr);
+      b.cursor = nir_after_block(block);
+      sem.fb_fetch_output = true;
+      nir_def *tile = nir_load_output(&b, 4, v->bit_size, nir_imm_int(&b, 0),
+                                      .dest_type = nir_intrinsic_src_type(st),
+                                      .io_semantics = sem);
+      nir_def *off = nir_ine_imm(&b, disc, 0);
+      for (unsigned c = 0; c < v->num_components; ++c)
+         ch[c] = nir_bcsel(&b, off, nir_channel(&b, tile, nir_intrinsic_component(st) + c),
+                           nir_channel(&b, v, c));
+      nir_def *sel = nir_vec(&b, ch, v->num_components);
+      nir_builder_instr_insert(&b, &st->instr);
+      nir_src_rewrite(&st->src[0], sel);
+   }
+}
+
+/*
  * The 16-bit packed colour buffers (565, 4444, 5551): the render job's
  * end-of-tile store copies tile bytes (the PBE's selects pick bytes; it
  * converts nothing), so the shader packs the pixel itself and stores its
@@ -420,18 +593,27 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
    struct uniform_lower ul = { 0 };
 
    xd_gl_normalize(nir);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on)
+   ul.l = xd_gl_uniform_layout(nir);
+   {
+      struct uniform_lower scan = { 0 };
+      nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &scan);
+      ul.size = scan.size;
+   }
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on) {
       lower_blend(nir, bk);
+      discard_to_select(nir);
+   }
    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->tile == XD_TILE_PACK16)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_pack16, nir_metadata_control_flow,
                (void *)&bk->format);
    if (nir->info.stage == MESA_SHADER_VERTEX) {
-      ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
                (void *)vl);
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, point_coord, nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
                NULL);

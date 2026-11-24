@@ -279,6 +279,15 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_vertex_buffers = 16;
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
+   /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as
+    * load_point_coord (xd_gl.c) */
+   caps->fs_face_is_integer_sysval = true;
+   /* gl_FragCoord: the pixel from sr80/81 + 0.5, row 0 at the top (st/mesa
+    * flips y for GL's lower-left origin) */
+   caps->fs_position_is_sysval = true;
+   caps->fs_coord_origin_upper_left = true;
+   caps->fs_coord_pixel_center_half_integer = true;
+   caps->fs_point_is_sysval = true;
    /* EGL_EXT_image_dma_buf_import: render into other drivers' buffers (resource_from_handle) */
    caps->dmabuf = DRM_PRIME_CAP_IMPORT; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
    /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */

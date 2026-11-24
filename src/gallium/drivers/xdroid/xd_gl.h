@@ -52,6 +52,19 @@ unsigned xd_gl_vertex_inputs(const struct nir_shader *nir);
 /* vertex formats the pulling converts (others: u_vbuf translates them first) */
 bool xd_gl_vertex_format_supported(enum pipe_format f);
 /* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
+/* where a shader's uniforms are pushed (xd_gl.c) */
+#define XD_PUSH_MAX 512   /* the uniform registers: 256 halves */
+struct xd_uniform_layout {
+   unsigned base;   /* push offset of the first uniform */
+   int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
+   int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
+};
+/* the front-face word: the hardware's front (sr62 clear) is GL's back, or
+ * the primitive has no face (points, lines: always front) */
+#define XD_FACE_SWAP   1u
+#define XD_FACE_ALWAYS 2u
+struct xd_uniform_layout xd_gl_uniform_layout(struct nir_shader *nir);
+
 void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl,
                    const struct xd_blend_key *bk);
 

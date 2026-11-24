@@ -83,7 +83,7 @@ struct isel {
    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
    bool has_cf;       /* the program has control flow */
    int vertex_id;
-   int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
+   int keep; /* discard: the keep variable (a sample mask: 0 or 0xffff), -1 without */
    unsigned z_slot;
 };
 
@@ -210,6 +210,7 @@ mov_imm(struct isel *c, uint32_t v, unsigned bits)
 
 static xd_ref reg_of(struct isel *c, struct val *v, nir_instr *user);
 static void select_tex(struct isel *c, nir_tex_instr *tex);
+static void emit_discard(struct isel *c, bool pin_r0);
 static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y,
                             unsigned bits, nir_instr *user);
 
@@ -799,6 +800,22 @@ select_alu(struct isel *c, nir_alu_instr *alu)
       return;
    }
 
+   case nir_op_umul_high: {
+      /* the 64-bit product's high half: imadd with a 64-bit destination
+       * (byte 4 0e) and unsigned sources, Apple's mulhi(uint, uint):
+       * 8e 00 c0 ca 0e 00 (signed: byte 5 18) */
+      if (bits != 32)
+         break;
+      struct xd_ins t = {.op = XD_OP_IMAD, .nr_srcs = 3};
+      t.src[0] = reg_of(c, srcv, user);
+      t.src[1] = reg_of(c, get(c, &alu->src[1], user), user);
+      t.src[2] = xd_imm(0, 0);
+      unsigned p = push_def(c, &t, 64);
+      *dstv = ssa_val(p, 32);
+      dstv->offset = 2;
+      return;
+   }
+
    case nir_op_imul:
       if (bits == 64) {
          /* an index (32 bits extended) times a stride: deferred */
@@ -1061,6 +1078,17 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
          *val_of(c, &intr->def, i) = (struct val){
             .kind = VAL_UNIFORM, .bits = intr->def.bit_size,
             .index = off / 2 + i * intr->def.bit_size / 16, .moved = -1};
+      return;
+   }
+
+   case nir_intrinsic_load_front_face: {
+      /* sr62 is 1 for a back-facing triangle, 0 otherwise (Apple's
+       * front_facing: get_sr 62, then u[sr62] for ff ? u[0] : u[1]); the
+       * GL driver corrects it per draw for glFrontFace and points/lines */
+      struct val back = {.kind = VAL_SR, .bits = 32, .sr = 62, .moved = -1};
+      struct val one = {.kind = VAL_CONST, .bits = 32, .value = 1, .moved = -1};
+      struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
+      set_ssa(c, &intr->def, emit_select(c, &back, &zero, &one, 32, &intr->instr));
       return;
    }
 
@@ -1547,6 +1575,33 @@ select_if(struct isel *c, nir_if *nif)
    emit_mask(c, XD_MASK_POP, 1);
 }
 
+/*
+ * The discard (Apple's fs_discard): the keep flag's low half to the
+ * hardware, between wait_pix 01 and 58 01, before the colour's store.
+ * With a tile read it comes after the read, as Apple's compiler orders a
+ * discard with [[color(0)]] (wait 00c2, wait 08, the read, wait 01,
+ * c1 fe RR 23, 58 01, the blend, wait 04, the store), the flag in any
+ * register (r4l there), the tile in r0-r3.
+ */
+static void
+emit_discard(struct isel *c, bool pin_r0)
+{
+   unsigned k = new_ssa(c, 16);
+   if (pin_r0)
+      c->s->ssa_fixed[k] = 0;
+   struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
+   m.src[0] = xd_ssa_part(c->keep, 16, 0);
+   m.dst = xd_ssa(k, 16);
+   push(c, &m);
+   struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
+   push(c, &w01);
+   struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
+   sm.src[0] = xd_ssa(k, 16);
+   push(c, &sm);
+   struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
+   push(c, &w58);
+}
+
 static void
 select_loop(struct isel *c, nir_loop *loop)
 {
@@ -1967,10 +2022,12 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          }
       }
       if (discards) {
-         /* Apple's keep value: fp16 0.015625 (0x2400), 0 to discard */
+         /* the keep flag is the pixel's sample mask (bit 0 the one
+          * sample; measured on the GPU 2026-11-24: 0x2400, the fp16 reading
+          * of Apple's immediate 01, discarded every pixel), 0 to discard */
          c.keep = new_ssa(&c, 32);
          struct xd_ins t = {.op = XD_OP_MOV_IMM, .nr_srcs = 1};
-         t.src[0] = xd_imm(0x2400, 32);
+         t.src[0] = xd_imm(0xffff, 32);
          t.dst = xd_ssa(c.keep, 32);
          push(&c, &t);
       }
@@ -1984,25 +2041,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
        * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
-      if (c.keep >= 0 && c.tile >= 0) {
-         fail(&c, NULL, "discard with blending");
-         c.keep = -1;
-      }
-      if (c.keep >= 0) {
-         unsigned k = new_ssa(&c, 16);
-         s->ssa_fixed[k] = 0;
-         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
-         m.src[0] = xd_ssa_part(c.keep, 16, 0);
-         m.dst = xd_ssa(k, 16);
-         push(&c, &m);
-         struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
+      if (c.keep >= 0 && c.tile < 0) {
          push(&c, &w00);
-         push(&c, &w01);
-         struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
-         sm.src[0] = xd_ssa(k, 16);
-         push(&c, &sm);
-         struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
-         push(&c, &w58);
+         emit_discard(&c, true);
       }
       unsigned cbits = 32;
       for (unsigned i = 0; i < 4; ++i)
@@ -2049,11 +2090,15 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          push(&c, &t);
       }
       if (c.tile >= 0) {
+         /* a discard with a tile read: between the read and the store, as
+          * Apple's (only ALU work moves across it) */
+         if (c.keep >= 0)
+            emit_discard(&c, false);
          struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
          push(&c, &w04);
       } else {
          if (c.keep < 0)
-            push(&c, &w00);
+            push(&c, &w00);   /* (with a discard: issued before it) */
          struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
          push(&c, &w1);
       }
