@@ -82,6 +82,7 @@ struct isel {
    int tile;          /* the tile's colour read for blending (r0), or -1 */
    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
    bool has_cf;       /* the program has control flow */
+   unsigned ntex;     /* texture instructions in the program */
    int vertex_id;
    int keep; /* discard: the keep variable (a sample mask: 0 or 0xffff), -1 without */
    unsigned z_slot;
@@ -296,7 +297,7 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
       return xd_ssa(v->moved, 64);
    }
    case VAL_FRAGC: {
-      /* x, y: the pixel (sr80/81) + 0.5, as Apple's fs_fragcoord; z: 11 */
+      /* x, y: the pixel (sr80/81) + 0.5, as Apple's fs_fragcoord; z, w: 11 */
       if (!cached(c, v)) {
          if (v->sr == 2) {
             /* z: a varying slot of its own, read without perspective */
@@ -314,8 +315,14 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
             a.src[1] = xd_imm(0x20, 32); /* 0.5 */
             set_cached(c, v, push_def(c, &a, 32));
          } else {
-            fail(c, user, "fragment position w");
-            return xd_imm(0, 32);
+            /* w: slot 0, read without perspective, as z */
+            if (!c->s->frag_w) {
+               fail(c, user, "fragment position w");
+               return xd_imm(0, 32);
+            }
+            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = 0, .mode = 1,
+                               .format = 32};
+            set_cached(c, v, push_def(c, &t, 32));
          }
       }
       return xd_ssa(v->moved, 32);
@@ -1927,6 +1934,15 @@ select_tex(struct isel *c, nir_tex_instr *tex)
          continue;
       struct val r = ssa_val(d, rbits);
       r.offset = (rbits / 16) * k++;
+      if (c->ntex > 4) {
+         /* a texture's result lands in r0-r31 (the instruction's 6-bit
+          * field) and nothing there spills: with many samples live at
+          * once (dEQP's eight samplers in one struct) they filled the low
+          * registers. Copied out at once, the components live anywhere. */
+         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1, .keep = true};
+         m.src[0] = xd_ssa_part(d, rbits, r.offset);
+         r = ssa_val(push_def(c, &m, rbits), rbits);
+      }
       *val_of(c, &tex->def, i) = r;
    }
 }
@@ -1963,6 +1979,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
                     .keep = -1, .tile = -1,
                     .has_cf = exec_list_length(&impl->body) != 1};
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(instr, block)
+         c.ntex += instr->type == nir_instr_type_tex;
    c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
    c.parent = calloc(1, sizeof(uint32_t));
 
@@ -1976,12 +1995,15 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       if (c.stage == MESA_SHADER_FRAGMENT) {
          /* Apple's fragment layout: slot 0 = w if there are varyings, then
           * z if the program reads it, then the varyings */
-         bool z = false;
+         bool z = false, w = false;
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
                if (instr->type == nir_instr_type_intrinsic &&
-                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord)
-                  z |= nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4;
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord) {
+                  const unsigned r = nir_def_components_read(&nir_instr_as_intrinsic(instr)->def);
+                  z |= r & 4;
+                  w |= r & 8;
+               }
             }
          }
          /* w: only with perspective varyings (flat or noperspective alone:
@@ -1994,6 +2016,11 @@ xd_select(nir_shader *nir, struct xd_shader *s)
             s->frag_w |= var->data.interpolation != INTERP_MODE_FLAT &&
                          var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
          }
+         /* gl_FragCoord.w: w's slot even without perspective varyings (as
+          * Apple's position.w: 11 .. 40 80 from slot 0) */
+         if (s->frag_w_in)
+            w = s->frag_w_in > 0;
+         s->frag_w |= w;
          next = s->frag_w ? 1 : 0;
          if (s->frag_z_in)
             z = s->frag_z_in > 0;   /* the driver's varying table */

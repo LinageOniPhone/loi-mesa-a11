@@ -404,7 +404,9 @@ xd_preprocess_nir(nir_shader *nir)
     * register read before any write */
    NIR_PASS(_, nir, nir_lower_undef_to_zero);
    /* phis to registers (copied in and out by the instruction selection) */
-   NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+   /* all of them: a vector phi of texture results (an if choosing between
+    * two samples) became a vector register the selection does not take */
+   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
 
    /* schedule within blocks to keep register pressure down (loads close to
@@ -418,7 +420,7 @@ xd_preprocess_nir(nir_shader *nir)
 bool
 xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
-   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z};
+   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w};
    util_dynarray_init(&s.ins, NULL);
    bool ok = xd_select(nir, &s);
 

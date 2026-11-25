@@ -69,7 +69,7 @@ reads_part(const struct xd_ins *I, unsigned v, unsigned off, unsigned n)
 static bool
 whole_copy(const struct xd_ins *I)
 {
-   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
+   return I->op == XD_OP_MOV && !I->keep && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
           I->src[0].kind == XD_REF_SSA && I->dst.offset == 0 && I->src[0].offset == 0 &&
           !I->src[0].neg && !I->src[0].abs && I->dst.bits == I->src[0].bits &&
           I->dst.index != I->src[0].index;
@@ -79,7 +79,7 @@ whole_copy(const struct xd_ins *I)
 static bool
 part_copy(const struct xd_ins *I, const struct xd_shader *s)
 {
-   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
+   return I->op == XD_OP_MOV && !I->keep && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
           I->src[0].kind == XD_REF_SSA && I->src[0].offset == 0 && !I->src[0].neg &&
           !I->src[0].abs && I->dst.bits == I->src[0].bits &&
           s->ssa_bits[I->src[0].index] == I->src[0].bits && I->dst.index != I->src[0].index;

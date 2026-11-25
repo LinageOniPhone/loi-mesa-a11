@@ -140,6 +140,7 @@ struct xd_ins {
    /* graphics I/O: varying slot, components, the last vertex output */
    uint8_t slot, count;
    bool last;
+   bool keep;      /* MOV: a copy the coalescer leaves alone (xd_opt.c) */
 };
 
 struct xd_shader {
@@ -156,6 +157,7 @@ struct xd_shader {
    unsigned nr_labels;
    unsigned scratch_halves; /* thread-private scratch for spills, in halves */
    int frag_z_in;      /* fragment: xd_binary.frag_z */
+   int frag_w_in;      /* fragment: xd_binary.frag_w */
    bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
    bool frag_vary;     /* fragment: there are varyings (the first read is
                         * marked) */
@@ -176,6 +178,10 @@ struct xd_binary {
     * each variant optimized: they disagreed (the unoptimized program
     * builds a vec4 of all four components for the y flip). */
    int frag_z;
+   /* in, fragment shaders: whether the program reads gl_FragCoord.w (the
+    * varying table then has w's slot, 0, without perspective varyings
+    * too); 1 yes, -1 no, 0 decide from the program */
+   int frag_w;
 };
 
 void xd_preprocess_nir(nir_shader *nir);
