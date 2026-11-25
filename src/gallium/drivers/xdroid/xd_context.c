@@ -313,6 +313,15 @@ xd_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned f
    }
 }
 
+/* Called on a window surface's back buffer before it goes to the display
+ * (eglSwapBuffers, dri_flush) and on an EGL image's texture: the pending
+ * draws are flushed right after, and a render is in memory when its job
+ * returns, so there is nothing to resolve or write back. */
+static void
+xd_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
+{
+}
+
 static void
 xd_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
@@ -567,6 +576,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->priv = priv;
    p->destroy = xd_context_destroy;
    p->flush = xd_flush;
+   p->flush_resource = xd_flush_resource;
    p->buffer_map = xd_buffer_map;
    p->invalidate_resource = xd_invalidate_resource;
    p->buffer_unmap = xd_buffer_unmap;

@@ -18,6 +18,8 @@
 
 #include "xd_compiler.h"
 #include "util/half_float.h"
+#include "util/detect_os.h"
+#include "util/log.h"
 
 enum val_kind {
    VAL_NONE,
@@ -136,6 +138,10 @@ fail(struct isel *c, nir_instr *instr, const char *why)
    if (instr)
       nir_print_instr(instr, stderr);
    fprintf(stderr, "\n");
+#if DETECT_OS_ANDROID
+   /* an Android process's stderr goes nowhere; logcat gets the reason */
+   mesa_loge("xd: unsupported (%s)", why);
+#endif
    c->failed = true;
 }
 
@@ -1776,7 +1782,10 @@ select_tex(struct isel *c, nir_tex_instr *tex)
    unsigned dim, flag = 0;
    switch (tex->sampler_dim) {
    case GLSL_SAMPLER_DIM_1D: dim = 0; break;
-   case GLSL_SAMPLER_DIM_2D: dim = 1; break;
+   /* an EGL image (samplerExternalOES) in an RGB format: st/mesa binds it
+    * as a 2D view and leaves only the dimension external */
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_EXTERNAL: dim = 1; break;
    case GLSL_SAMPLER_DIM_3D: dim = 2; flag = 1; break; /* Apple: a1 02 */
    case GLSL_SAMPLER_DIM_CUBE: dim = 3; break;
    default: fail(c, user, "texture dimension"); return;
