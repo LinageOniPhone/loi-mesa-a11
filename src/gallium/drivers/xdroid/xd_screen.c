@@ -208,14 +208,16 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "formats"))
       fprintf(stderr, "xdroid: is_format_supported %s target %u bind %#x\n",
               util_format_name(format), target, bind);
+   /* render targets: the formats the render job stores (a sampled format
+    * that cannot be drawn into was taken for one, and its draws refused) */
+   if ((bind & PIPE_BIND_RENDER_TARGET) && !xd_format_renderable(format))
+      return false;
    if (target == PIPE_TEXTURE_CUBE)
       return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
              !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
    if (target != PIPE_TEXTURE_2D)
       return false;
-   /* sampled: twiddled (xd_twiddled_texture), render targets too (st/mesa
-    * needs GLES's renderable formats so; drawing into those other than
-    * RGBA8 and BGRA8 is refused at the draw) */
+   /* sampled: twiddled (xd_twiddled_texture), render targets too */
    /* depth textures: the depth plane, sampled in place (xd_texture.h) */
    if (xd_format_depth(format) && (bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)))
       return !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR));

@@ -53,22 +53,27 @@ xd_format_depth(enum pipe_format f)
           f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
 }
 
-/* the 16-bit packed colour buffers (kernel patch 0040): the kernel's format
- * code (0: none) */
+/* the colour buffers the shader packs into the tile's first bytes, which
+ * the end of tile copies: the 16-bit packed ones (kernel patch 0040), and
+ * one and two bytes per pixel (patch 0049: format 7 copies one byte; RG8
+ * is a 16-bit copy like 565's). The kernel's format code (0: none). */
 static inline unsigned
 xd_format_rt16(enum pipe_format f)
 {
    switch (f) {
    case PIPE_FORMAT_B5G6R5_UNORM: return 3;
+   case PIPE_FORMAT_R8G8_UNORM: return 3;
    case PIPE_FORMAT_A4B4G4R4_UNORM: return 4;
    case PIPE_FORMAT_A1B5G5R5_UNORM: return 5;
    case PIPE_FORMAT_B5G5R5A1_UNORM: return 6;
+   case PIPE_FORMAT_R8_UNORM: return 7;
+   case PIPE_FORMAT_A8_UNORM: return 7;
    default: return 0;
    }
 }
 
 /* the render-target formats the kernel's render job stores (formats 1 BGRA8,
- * 2 RGBA8, 3-6 the 16-bit packed ones) */
+ * 2 RGBA8, 3-7 the packed ones above) */
 static inline bool
 xd_format_renderable(enum pipe_format f)
 {
