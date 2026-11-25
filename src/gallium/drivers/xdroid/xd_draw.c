@@ -1604,6 +1604,40 @@ xd_draw_flush(struct xd_context *ctx)
       }
       if (err)
          mesa_loge("xdroid: render job failed: %d", err);
+      /* XD_DUMP_PASSES=DIR: each pass's colour target as DIR/pass-N-WxH.pam
+       * (RGBA, top row first), for finding which pass went wrong */
+      const char *dump = getenv("XD_DUMP_PASSES");
+      const unsigned bpp = util_format_get_blocksize(ctx->target->format);
+      if (dump && !err && bpp == 4) {
+         static unsigned npass;
+         uint8_t *px = malloc((size_t)W * H * 4);
+         char path[512];
+         snprintf(path, sizeof(path), "%s/pass-%04u-%ux%u.pam", dump, npass++, W, H);
+         FILE *f = px ? fopen(path, "wb") : NULL;
+         if (f) {
+            if (rt->twiddled) {
+               const struct pipe_box box = { .z = ctx->target_layer, .width = W, .height = H,
+                                             .depth = 1 };
+               xd_tex_copy_box(rt, ctx->target_level, &box, px, W * 4, false);
+            } else {
+               for (unsigned y = 0; y < H; ++y)
+                  memcpy(px + (size_t)y * W * 4, (uint8_t *)rt->bo->map + (size_t)y * rt->stride,
+                         W * 4);
+            }
+            const bool bgra = ctx->target->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                              ctx->target->format == PIPE_FORMAT_B8G8R8X8_UNORM;
+            for (size_t i = 0; bgra && i < (size_t)W * H; ++i) {
+               const uint8_t t = px[4 * i];
+               px[4 * i] = px[4 * i + 2];
+               px[4 * i + 2] = t;
+            }
+            fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+                    W, H);
+            fwrite(px, 4, (size_t)W * H, f);
+            fclose(f);
+         }
+         free(px);
+      }
    }
 
 out:
