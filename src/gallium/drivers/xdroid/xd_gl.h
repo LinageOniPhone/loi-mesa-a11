@@ -25,6 +25,9 @@ struct xd_vertex_layout {
    bool points;                   /* a point draw: the vertex writes its size (1.0) */
    uint16_t unaligned;            /* attributes whose address or stride is not 4-byte
                                    * aligned: read byte by byte */
+   uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
+                                   * VARYING_SLOT_VAR0): the vertex shader's others are
+                                   * dropped */
 };
 
 /* the blend state a fragment shader variant is compiled for (compared

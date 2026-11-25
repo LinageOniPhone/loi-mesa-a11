@@ -246,17 +246,31 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /* outputs the driver has no slot for yet: point size, clip vertex, layer... */
+struct drop_output_state {
+   bool point_size[2];   /* a point draw: keep the size; set when kept */
+   uint64_t fs_locs;     /* the varyings the fragment shader reads */
+};
+
 static bool
 drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   bool *point_size = data;   /* a point draw: keep the size, set when kept */
+   struct drop_output_state *st = data;
+   bool *point_size = st->point_size;
 
    if (intr->intrinsic != nir_intrinsic_store_output)
       return false;
    gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location;
-   if (b->shader->info.stage == MESA_SHADER_FRAGMENT || loc == VARYING_SLOT_POS ||
-       loc >= VARYING_SLOT_VAR0)
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT || loc == VARYING_SLOT_POS)
       return false;
+   if (loc >= VARYING_SLOT_VAR0) {
+      /* a varying the fragment shader does not read (GLSL allows it; dEQP's
+       * gl_FragData[int(v_index)] with one draw buffer leaves v_index unread):
+       * dropped, so both sides' lists match */
+      if (loc - VARYING_SLOT_VAR0 >= 64 || (st->fs_locs >> (loc - VARYING_SLOT_VAR0) & 1))
+         return false;
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    /* gl_PointSize, clamped to the sizes the screen advertises (as Mesa's
     * PowerVR driver: 1 to 511) */
    if (loc == VARYING_SLOT_PSIZ && point_size[0]) {
@@ -665,9 +679,17 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
                (void *)vl);
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
-   bool point_size[2] = { vl && vl->points, false };
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow,
-            point_size);
+   struct drop_output_state dos = { { vl && vl->points, false }, vl ? vl->fs_locs : ~0ull };
+   bool *point_size = dos.point_size;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, &dos);
+   if (nir->info.stage == MESA_SHADER_VERTEX && vl) {
+      /* and their variables: the compiler lays the outputs out from them */
+      nir_foreach_variable_with_modes_safe(var, nir, nir_var_shader_out) {
+         const int l = var->data.location - VARYING_SLOT_VAR0;
+         if (l >= 0 && l < 64 && !(vl->fs_locs >> l & 1))
+            exec_node_remove(&var->node);
+      }
+   }
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
                NULL);

@@ -69,12 +69,14 @@ struct xd_gfx_shader {
    unsigned nvary; /* f32 varying components written (vertex) or read (fragment) */
    unsigned nvarys;              /* varyings, in location order ... */
    uint8_t vary_comps[XD_MAX_VARYINGS]; /* ... and their components */
+   uint8_t vary_loc[XD_MAX_VARYINGS];   /* ... their locations (- VARYING_SLOT_VAR0) */
    uint8_t vary_kind[XD_MAX_VARYINGS];  /* ... and interpolation: 0 perspective, 1 flat,
                                          * 2 noperspective (unknown: GL vertex shaders) */
    unsigned ntex;  /* textures sampled (fragment) */
-   bool frag_z;    /* a fragment shader with varyings reads gl_FragCoord.z */
+   bool frag_z;    /* a fragment shader reads gl_FragCoord.z (z's entry) */
    bool reads_z;   /* a fragment shader reads gl_FragCoord.z (unoptimized: the
                     * compiler takes this for every variant) */
+   bool reads_w;   /* ... and gl_FragCoord.w (w's slot, 0) */
    bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
    bool discards;  /* a fragment shader that discards */
    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
@@ -157,7 +159,7 @@ static unsigned
 put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
 {
    unsigned n = 0, total = fs->nvary, src[XD_MAX_VARYINGS], off = 0;
-   bool w = false, z = fs->frag_z, p = fs->pntc;
+   bool w = fs->reads_w, z = fs->frag_z, p = fs->pntc;
 
    for (unsigned i = 0; i < fs->nvarys; ++i)
       w |= fs->vary_kind[i] == 0;
@@ -239,13 +241,14 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
          sh->vary_kind[sh->nvarys] = var->data.interpolation == INTERP_MODE_FLAT ? 1
                                      : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ? 2
                                      : 0;
+         sh->vary_loc[sh->nvarys] = loc - VARYING_SLOT_VAR0;
          sh->vary_comps[sh->nvarys++] = glsl_get_components(var->type);
          sh->nvary += glsl_get_components(var->type);
       }
    }
    /* a fragment shader that reads gl_PointCoord gets the sprite's entry
     * in the varying table, one that reads z (with a table) z's entry */
-   bool z = false;
+   bool z = false, w = false;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_foreach_function_impl(impl, nir) {
          nir_foreach_block(block, impl) {
@@ -255,6 +258,8 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                z |= intr->intrinsic == nir_intrinsic_load_frag_coord &&
                     (nir_def_components_read(&intr->def) & 4);
+               w |= intr->intrinsic == nir_intrinsic_load_frag_coord &&
+                    (nir_def_components_read(&intr->def) & 8);
                sh->pntc |= intr->intrinsic == nir_intrinsic_load_point_coord ||
                            intr->intrinsic == nir_intrinsic_load_point_coord_maybe_flipped;
             }
@@ -262,7 +267,10 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
       }
    }
    sh->reads_z = z;
-   sh->frag_z = z && (sh->nvarys || sh->pntc);   /* its entry (put_varying_table) */
+   sh->reads_w = w;
+   /* their entries (put_varying_table), with varyings or without (Apple's
+    * position.z/w alone: slot 0) */
+   sh->frag_z = z;
    return true;
 }
 
@@ -309,11 +317,14 @@ xd_target_tile(enum pipe_format f)
 }
 
 static bool
-xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, struct xd_bo **code,
+xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool reads_w,
+               struct xd_bo **code,
                unsigned *size, unsigned *chunks)
 {
    struct xd_binary bin = {.frag_z = nir->info.stage == MESA_SHADER_FRAGMENT ?
-                                     (reads_z ? 1 : -1) : 0};
+                                     (reads_z ? 1 : -1) : 0,
+                           .frag_w = nir->info.stage == MESA_SHADER_FRAGMENT ?
+                                     (reads_w ? 1 : -1) : 0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
 
    if (xd_trace())
@@ -366,7 +377,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
 
    xd_gl_prepare(nir, vl, NULL);
-   if (!xd_compile_gfx(pctx, nir, false, &v->code, &size, &v->chunks))
+   if (!xd_compile_gfx(pctx, nir, false, false, &v->code, &size, &v->chunks))
       return NULL;
    v->key = *vl;
    sh->nvariants++;
@@ -436,7 +447,7 @@ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
       nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
 
       xd_gl_prepare(nir, NULL, bk);
-      if (!xd_compile_gfx(pctx, nir, sh->reads_z, &sh->fs_variants[i].code, &size,
+      if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->fs_variants[i].code, &size,
                           &sh->fs_variants[i].chunks))
          return false;
       sh->fs_variants[i].key = *bk;
@@ -484,6 +495,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
          /* the varyings, from a variant with every attribute complete */
          memset(&all4, 0, sizeof(all4));
          all4.count = sh->gl_attribs;
+         all4.fs_locs = ~0ull;   /* every varying kept */
          for (unsigned a = 0; a < all4.count; ++a)
             all4.format[a] = PIPE_FORMAT_R32G32B32A32_FLOAT;
          probe = nir_shader_clone(NULL, nir);
@@ -525,15 +537,17 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh->nvarys = vary.nvarys;
    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
+   memcpy(sh->vary_loc, vary.vary_loc, sizeof(vary.vary_loc));
    sh->frag_z = vary.frag_z;
    sh->reads_z = vary.reads_z;
+   sh->reads_w = vary.reads_w;
    sh->pntc = vary.pntc;
    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
    sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
-   if (!xd_compile_gfx(pctx, nir, sh->reads_z, &sh->code, &sh->size, &sh->chunks)) {
+   if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
       return NULL;
@@ -818,9 +832,23 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                 info->mode, info->instance_count, info->primitive_restart, info->index_size);
       return;
    }
-   if (ctx->vs->nvarys != ctx->fs->nvarys ||
-       memcmp(ctx->vs->vary_comps, ctx->fs->vary_comps, ctx->vs->nvarys) ||
-       (!ctx->vs->gl_nir && memcmp(ctx->vs->vary_kind, ctx->fs->vary_kind, ctx->vs->nvarys))) {
+   /* OpenGL vertex shaders: every fragment varying from a vertex output of
+    * the same location and size; outputs the fragment shader does not
+    * read are dropped from the vertex variant (fs_locs). Others: equal. */
+   bool vary_ok = true;
+   if (ctx->vs->gl_nir) {
+      for (unsigned i = 0; i < ctx->fs->nvarys && vary_ok; ++i) {
+         unsigned j = 0;
+         while (j < ctx->vs->nvarys && ctx->vs->vary_loc[j] != ctx->fs->vary_loc[i])
+            ++j;
+         vary_ok = j < ctx->vs->nvarys && ctx->vs->vary_comps[j] == ctx->fs->vary_comps[i];
+      }
+   } else {
+      vary_ok = ctx->vs->nvarys == ctx->fs->nvarys &&
+                !memcmp(ctx->vs->vary_comps, ctx->fs->vary_comps, ctx->vs->nvarys) &&
+                !memcmp(ctx->vs->vary_kind, ctx->fs->vary_kind, ctx->vs->nvarys);
+   }
+   if (!vary_ok) {
       mesa_loge("xdroid: the vertex shader's %u varyings (%u components) differ from the "
                 "fragment shader's %u (%u)", ctx->vs->nvarys, ctx->vs->nvary, ctx->fs->nvarys,
                 ctx->fs->nvary);
@@ -850,8 +878,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       vl.count = n;
       vl.index_size = info->index_size;
       vl.points = info->mode == MESA_PRIM_POINTS;
-      for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i)
+      for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i) {
          vl.vary_kind[i] = ctx->fs->vary_kind[i];
+         vl.fs_locs |= 1ull << (ctx->fs->vary_loc[i] & 63);
+      }
       if (!ctx->ve || ctx->ve->count < n) {
          mesa_loge("xdroid: vertex layout missing (elements %u, attributes %u)",
                    ctx->ve ? ctx->ve->count : 0, n);
@@ -1239,7 +1269,10 @@ xd_draw_flush(struct xd_context *ctx)
       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
       uint8_t *pp = (uint8_t *)stream->map + pbase;
       uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
-      unsigned nv = dr->vs->nvary, off = 0, scindex = 0, dbindex = 0;
+      /* the vertex outputs: the fragment shader's varyings (an OpenGL
+       * vertex variant drops the others) */
+      unsigned nv = dr->vs->gl_nir ? dr->fs->nvary : dr->vs->nvary, off = 0, scindex = 0,
+               dbindex = 0;
       uint32_t ispctl = dr->ispctl;
 
       /* the scissor test: the draw's rectangle in the table (ISPDBSC picks
@@ -1348,7 +1381,7 @@ xd_draw_flush(struct xd_context *ctx)
       }
       /* the varying table; the PDS-state chunk's last word counts its
        * entries (iOS's 2 with one varying; a fixed 2 fails with eight) */
-      const bool table = nv || dr->fs->pntc;
+      const bool table = nv || dr->fs->pntc || dr->fs->frag_z || dr->fs->reads_w;
       unsigned vt_words = table ? put_varying_table(u + 0x80, dr->fs) : 0;
       uint32_t vt = varying + (dr->flat_last ? 2 * 4 * vt_words : 0);
       if (xd_trace() && nv) {
@@ -1371,7 +1404,7 @@ xd_draw_flush(struct xd_context *ctx)
           * the TSP's data becomes w, z, the varyings, as the PowerVR
           * driver's coefficient program and iOS's varying table count) */
          { 0x00020000, (4 + nv + dr->psize) << 24 | 0x010000 | (dr->psize ? 1u << 18 : 0) |
-                          (nv && dr->fs->frag_z ? 1u << 21 : 0) },
+                          (dr->fs->frag_z ? 1u << 21 : 0) },
          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
          { 0x0000001f, ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
