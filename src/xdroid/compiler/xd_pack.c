@@ -227,6 +227,14 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
    util_dynarray_init(&jumps, NULL);
 
    bool first_var = true;
+   /* the first read's 10: Apple sets it in programs without texture
+    * samples only (fs_col: 51 02 01 80 00 00 10 00; a cube or 2D sample's
+    * program: 51 03 c1 00): it lets helper invocations stop there, and
+    * a coordinate computed after it came out wrong in them (the level
+    * along triangle edges: dEQP's cube specification cases) */
+   bool samples = false;
+   xd_foreach_ins(s, I)
+      samples |= I->op == XD_OP_TEX;
    xd_foreach_ins(s, I) {
       unsigned hi;
       switch (I->op) {
@@ -270,7 +278,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
                         ((uint64_t)(dh & 0x3f) << 10) |
                         ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
-         unsigned flags = I->tt | (first_var && s->frag_vary ? 0x10 : 0);
+         unsigned flags = I->tt | (first_var && s->frag_vary && !samples ? 0x10 : 0);
          first_var = false;
          if (flags) {
             raw |= (0x80ull << 24) | ((uint64_t)flags << 48);

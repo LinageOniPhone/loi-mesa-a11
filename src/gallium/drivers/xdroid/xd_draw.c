@@ -347,6 +347,12 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
       return false;
    }
    ralloc_free(nir);
+   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa")) {
+      fprintf(stderr, "-- code (%u bytes):", bin.size);
+      for (unsigned i = 0; i < bin.size; ++i)
+         fprintf(stderr, " %02x", bin.code[i]);
+      fprintf(stderr, "\n");
+   }
    if (xd_trace())
       fprintf(stderr, "xdroid: compiled: %u bytes, %u register halves\n", bin.size, bin.nr_halves);
    *code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
