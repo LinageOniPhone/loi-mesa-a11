@@ -143,7 +143,7 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    struct pipe_transfer *t;
 
    if (box->depth > 1 || !res->bo->map)
-      return NULL; /* imported buffers are not CPU-mapped */
+      return NULL; /* an imported buffer its exporter would not map */
    /* a recorded pass that samples a texture, or renders into a target,
     * runs first; other uploads leave the pass (and its tile depth) alone */
    if (res->twiddled) {

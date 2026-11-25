@@ -186,6 +186,15 @@ xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap)
       free(bo);
       return NULL;
    }
+   /* A CPU mapping as well, through the dma-buf (the exporter's own): the
+    * blits, copies and readbacks that read a window's buffer (Skia's
+    * save-behind copies what it will draw behind, glReadPixels) map it.
+    * Without one they did nothing. */
+   bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (bo->map == MAP_FAILED)
+      bo->map = mmap(NULL, bo->size, PROT_READ, MAP_SHARED, fd, 0);
+   if (bo->map == MAP_FAILED)
+      bo->map = NULL;
    return bo;
 }
 
