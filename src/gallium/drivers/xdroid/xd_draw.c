@@ -772,6 +772,10 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
 {
    struct xd_context *ctx = xd_context(pctx);
 
+   if (xd_trace())
+      fprintf(stderr, "xdroid: clear %#x: colour %g %g %g %g, depth %g, stencil %u%s\n", buffers,
+              color->f[0], color->f[1], color->f[2], color->f[3], depth, stencil,
+              ctx->draws.size ? " (after draws)" : "");
    if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
       return;
    /* without the clear_scissored cap st/mesa draws scissored clears as

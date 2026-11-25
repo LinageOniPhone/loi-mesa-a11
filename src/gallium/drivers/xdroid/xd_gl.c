@@ -425,10 +425,42 @@ blend_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * Apple's compiler appends the blend, reading the tile's colour): Mesa's
  * nir_lower_blend, its framebuffer read becoming the tile read
  */
+static bool
+is_colour_store(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const unsigned l = nir_intrinsic_io_semantics(intr).location;
+   return l == FRAG_RESULT_COLOR || l == FRAG_RESULT_DATA0;
+}
+
 static void
 lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
 {
    nir_lower_blend_options o;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool stores = false;
+
+   /* A program that writes no colour (Skia's stencil passes) under a
+    * blend or colour mask: nir_lower_blend finds no store to blend, and
+    * the program's tail would store zeros into the tile. It gets a store
+    * of 0, which the blend then applies (with a colour mask of 0: keeps
+    * the tile). */
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(instr, block)
+         stores |= is_colour_store(instr);
+   if (!stores) {
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
+                       .io_semantics = (nir_io_semantics){ .location = FRAG_RESULT_DATA0,
+                                                           .num_slots = 1 },
+                       .src_type = nir_type_float32, .write_mask = 0xf);
+      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
 
    memset(&o, 0, sizeof(o));
    o.format[0] = bk->format;
