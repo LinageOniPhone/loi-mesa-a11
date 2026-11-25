@@ -408,17 +408,11 @@ xd_preprocess_nir(nir_shader *nir)
     * two samples) became a vector register the selection does not take */
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
-
-   /* schedule within blocks to keep register pressure down (loads close to
-    * their uses), as Apple's code is: fewer registers and spills (a
-    * threshold of 24 measured best on the register-heavy tests). After
-    * leaving SSA, as nir_schedule requires. */
-   const nir_schedule_options sched = {.threshold = 24};
-   NIR_PASS(_, nir, nir_schedule, &sched);
+   /* scheduled in xd_compile_nir */
 }
 
-bool
-xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+static bool
+compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
    struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w};
    util_dynarray_init(&s.ins, NULL);
@@ -455,5 +449,40 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
    util_dynarray_fini(&s.ins);
    free(s.ssa_bits);
    free(s.ssa_reg);
+   return ok;
+}
+
+bool
+xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+{
+   const struct xd_binary in = *out;
+   nir_shader *plain = nir_shader_clone(NULL, nir);
+
+   /* schedule within blocks to keep register pressure down (loads close to
+    * their uses), as Apple's code is: fewer registers and spills (a
+    * threshold of 24 measured best on the register-heavy tests). After
+    * leaving SSA, as nir_schedule requires. */
+   const nir_schedule_options sched = {.threshold = 24};
+   NIR_PASS(_, nir, nir_schedule, &sched);
+   bool ok = compile_scheduled(nir, out, debug);
+
+   /* It spills: try the program's own order. The schedule can strand
+    * values: Skia's perlin noise computed all 32 sample coordinates, then
+    * sampled 32 times, then used the results (250 halves live), where the
+    * source samples and uses each result in turn. */
+   if (ok && out->scratch_bytes) {
+      struct xd_binary again = in;
+
+      again.code = NULL;
+      if (debug)
+         fprintf(debug, "-- it spills (%u bytes): the unscheduled order\n", out->scratch_bytes);
+      if (compile_scheduled(plain, &again, debug) && again.scratch_bytes < out->scratch_bytes) {
+         free(out->code);
+         *out = again;
+      } else {
+         free(again.code);
+      }
+   }
+   ralloc_free(plain);
    return ok;
 }
