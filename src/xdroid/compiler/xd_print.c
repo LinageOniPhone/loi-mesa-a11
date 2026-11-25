@@ -22,6 +22,12 @@ static const char *const names[] = {
    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
 };
 
+const char *
+xd_op_name(enum xd_op op)
+{
+   return op < sizeof(names) / sizeof(names[0]) && names[op] ? names[op] : "?";
+}
+
 static void
 ref(FILE *fp, xd_ref r)
 {

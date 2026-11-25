@@ -1722,6 +1722,7 @@ tex_reg16(struct isel *c, struct val *v, bool to_fp16, nir_instr *user)
       xd_ref x = reg_of(c, v, user);
       x.bits = 16;
       m.src[0] = x;
+      m.keep = c->ntex > 4;
    }
    m.dst = xd_ssa_part(r, 16, 0);
    push(c, &m);
@@ -1741,6 +1742,10 @@ tex_put(struct isel *c, unsigned vec, unsigned part, unsigned bits, struct val *
       m.op = XD_OP_MOV;
       m.src[0] = reg_of(c, v, user);
    }
+   /* many samples: the coordinates' copies stay right before the sample
+    * (the coalescer otherwise had the computation write the low-register
+    * vector, which then lived from there on: dEQP and Skia spilled) */
+   m.keep = c->ntex > 4;
    m.dst = xd_ssa_part(vec, bits, part);
    push(c, &m);
 }
@@ -1828,6 +1833,8 @@ select_tex(struct isel *c, nir_tex_instr *tex)
                v->offset == c0->offset + 2 * i;
    }
    unsigned cv = 0, cvoff = 0;
+   if (c->ntex > 4)
+      shared = false; /* a vector of its own, short-lived in r0-r31 (tex_put) */
    if (shared) {
       cv = c0->index;
       cvoff = c0->offset;

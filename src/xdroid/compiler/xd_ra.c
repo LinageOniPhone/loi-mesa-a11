@@ -105,8 +105,10 @@ high_ok(const struct xd_ins *I)
 
 struct interval {
    int start, end;
-   bool multi; /* written more than once */
+   bool multi; /* written more than once (a part written again, or after a read) */
    bool low;   /* touched by an instruction without extension bits */
+   bool read;  /* read so far (building the intervals) */
+   uint32_t written; /* halves written so far (building the intervals) */
 };
 
 /* Does putting v at halves h..h+need-1 collide with a pinned value whose
@@ -163,14 +165,21 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
          if (I->src[i].kind == XD_REF_SSA) {
             iv[I->src[i].index].end = idx;
             iv[I->src[i].index].low |= !hi;
+            iv[I->src[i].index].read = true;
          }
       if (I->dst.kind == XD_REF_SSA) {
          struct interval *v = &iv[I->dst.index];
+         /* the halves this write covers: a vector put together part by part
+          * before its first read is one definition (texture coordinates; a
+          * loop extended each to the whole loop, and they filled r0-r31) */
+         const unsigned h0 = I->dst.offset, hn = halves(I->dst.bits);
+         const uint32_t parts = h0 + hn >= 32 ? ~0u : ((1u << hn) - 1) << h0;
          v->low |= !hi;
          if (v->start < 0)
             v->start = idx;
-         else
+         else if (v->read || (v->written & parts))
             v->multi = true;
+         v->written |= parts;
          if (v->end < idx)
             v->end = idx;
       }
@@ -447,6 +456,41 @@ xd_allocate(struct xd_shader *s)
       }
       /* spill the value live where allocation failed that lives longest */
       int p = iv[failed].start, best = -1;
+      if (round == 0 && getenv("XD_RA_DEBUG")) {
+         /* what is live where the first allocation failed (finding pressure) */
+         unsigned tot = 0, low = 0, n = 0;
+         for (unsigned w = 0; w < s->nr_ssa; ++w) {
+            if (iv[w].start < 0 || iv[w].start > p || iv[w].end < p)
+               continue;
+            const struct xd_ins *def = NULL;
+            xd_foreach_ins(s, I)
+               if (I->dst.kind == XD_REF_SSA && I->dst.index == w) {
+                  def = I;
+                  break;
+               }
+            const struct xd_ins *lowuse = NULL;
+            if (iv[w].low)
+               xd_foreach_ins(s, I) {
+                  bool touches = I->dst.kind == XD_REF_SSA && I->dst.index == w;
+                  for (unsigned i = 0; i < I->nr_srcs; ++i)
+                     touches |= I->src[i].kind == XD_REF_SSA && I->src[i].index == w;
+                  if (touches && !high_ok(I)) {
+                     lowuse = I;
+                     break;
+                  }
+               }
+            if (lowuse && n < 400)
+               fprintf(stderr, "xd-ra: %%%u low because of %s\n", w, xd_op_name(lowuse->op));
+            tot += halves(s->ssa_bits[w]);
+            low += iv[w].low ? halves(s->ssa_bits[w]) : 0;
+            if (n++ < 400)
+               fprintf(stderr, "xd-ra: %%%u %u bits%s%s [%d, %d] def %s\n", w, s->ssa_bits[w],
+                       iv[w].low ? " low" : "", spillable(s, w, temp) ? "" : " fixed",
+                       iv[w].start, iv[w].end, def ? xd_op_name(def->op) : "?");
+         }
+         fprintf(stderr, "xd-ra: at %d: %u values, %u halves live (%u must be low)\n", p, n,
+                 tot, low);
+      }
       temp = realloc(temp, s->nr_ssa);
       for (unsigned w = 0; w < s->nr_ssa; ++w) {
          if (iv[w].start < 0 || iv[w].start > p || iv[w].end < p || !spillable(s, w, temp))

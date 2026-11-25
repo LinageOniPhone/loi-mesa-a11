@@ -205,6 +205,7 @@ bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
 
 /* xd_print.c */
 void xd_print(struct xd_shader *s, FILE *fp);
+const char *xd_op_name(enum xd_op op);
 
 static inline xd_ref
 xd_ssa(unsigned index, unsigned bits)
