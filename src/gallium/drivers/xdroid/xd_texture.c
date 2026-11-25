@@ -96,6 +96,8 @@ xd_zs_materialize(struct xd_resource *res)
 
    if (!res->bo->map)
       return;
+   if (!res->depth_valid || (res->stencil && !res->stencil_valid))
+      xd_bo_wait(&xd_screen(res->base.screen)->dev, res->bo);
    if (!res->depth_valid) {
       const uint64_t n = (res->depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h)) /
                          (res->depth16 ? 2 : 4);

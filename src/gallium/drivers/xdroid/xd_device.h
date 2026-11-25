@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 #include "util/vma.h"
 
 /* the heaps the kernel reports for the A11 (drivers/gpu/drm/imagination/pvr_apple.h) */
@@ -158,6 +159,16 @@ struct xd_device {
    struct util_vma_heap heap[XD_HEAP_COUNT];
    uint64_t heap_base[XD_HEAP_COUNT], heap_size[XD_HEAP_COUNT];
    bool fresh_va; /* XD_DEBUG=fresh-va: never reuse a GPU address (cache experiments) */
+   /*
+    * Queued jobs (x-droid kernel K2c-4): renders go to a render context,
+    * which the kernel's scheduler runs while the submitting thread goes
+    * on; job n signals point n of the timeline syncobj. rctx 0: every job
+    * runs in its ioctl, as before (an older kernel, or XD_DEBUG=sync).
+    */
+   uint32_t rctx, timeline;
+   simple_mtx_t sync_lock;        /* submitted, done, zombies */
+   uint64_t submitted, done;      /* the last point queued, the last known reached */
+   struct util_dynarray zombies;  /* struct xd_zombie: buffers freed while jobs used them */
 };
 
 struct xd_bo {
@@ -171,6 +182,7 @@ struct xd_bo {
    uint64_t va_size;
    uint64_t *pages;
    unsigned npages;
+   uint64_t busy;  /* the last queued job that uses it (0: none) */
 };
 
 bool xd_device_init(struct xd_device *dev, int fd);
@@ -180,16 +192,44 @@ struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap he
 void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
 
 /*
- * A dma-buf (e.g. the display's scanout buffer) mapped into the GPU VM;
- * not CPU-mapped (map NULL).
+ * A dma-buf (e.g. the display's scanout buffer) mapped into the GPU VM,
+ * and for the CPU through the dma-buf where the exporter allows it.
  */
 struct xd_bo *xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap);
 
-/* Run a CDM control stream at stream_va to completion (synchronous). 0 or -errno. */
+/* Run a CDM control stream at stream_va to completion (synchronous; queued
+ * renders finish first). 0 or -errno. */
 int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
 
-/* Run a render (VDM stream, target) to completion (synchronous). 0 or -errno. */
-int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r);
+/* Submit a render (VDM stream, target). With queued jobs it runs later:
+ * *point is its timeline point, which the caller marks on every buffer the
+ * render uses (xd_bo_use); without, it has run and *point is 0. 0 or -errno
+ * (the kernel refused it, or a hung job ended the context's jobs). */
+int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_t *point);
+
+/* The job at point (0: none) has run, waiting at most timeout_ns (negative:
+ * no limit). */
+bool xd_wait_point(struct xd_device *dev, uint64_t point, int64_t timeout_ns);
+/* the last point queued (what a fence for "everything so far" waits for) */
+uint64_t xd_last_point(struct xd_device *dev);
+/* a sync_file that signals when the job at point has run (-1: it has; or
+ * the export failed, after waiting for it) */
+int xd_export_point(struct xd_device *dev, uint64_t point);
+
+static inline void
+xd_bo_use(struct xd_bo *bo, uint64_t point)
+{
+   if (bo && point > bo->busy)
+      bo->busy = point;
+}
+
+/* The CPU is about to access bo: the queued jobs using it have run. */
+static inline void
+xd_bo_wait(struct xd_device *dev, struct xd_bo *bo)
+{
+   if (bo && bo->busy)
+      xd_wait_point(dev, bo->busy, -1);
+}
 /* a depth (and stencil) buffer for a w x h render: the render job's tile
  * layout, with only the pages the image touches backed (as iOS's) */
 struct xd_bo *xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil,

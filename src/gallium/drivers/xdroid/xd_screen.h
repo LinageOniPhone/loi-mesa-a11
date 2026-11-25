@@ -85,7 +85,11 @@ xd_format_renderable(enum pipe_format f)
 /* every submission is synchronous so far: a fence is always signalled */
 struct pipe_fence_handle {
    struct pipe_reference reference;
+   uint64_t point;   /* the queued jobs up to this timeline point (0: none) */
+   int fd;           /* or another's fence: a sync_file (-1: none) */
 };
+
+struct pipe_fence_handle *xd_fence_create(uint64_t point, int fd);
 
 static inline struct xd_screen *
 xd_screen(struct pipe_screen *s)

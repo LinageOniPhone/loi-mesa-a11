@@ -15,7 +15,13 @@
 #include "util/u_screen.h"
 #include "drm-uapi/drm.h"
 #include "frontend/winsys_handle.h"
+#include "util/detect_os.h"
+#include "util/libsync.h"
+#include "util/os_file.h"
+#include "util/os_time.h"
+#include <unistd.h>
 #include "xd_compiler.h"
+#include "xd_context.h"
 #include "xd_gl.h"
 #include "xd_public.h"
 #include "xd_texture.h"
@@ -178,16 +184,47 @@ static void
 xd_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
                    struct pipe_fence_handle *fence)
 {
-   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL, fence ? &fence->reference : NULL))
+   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL, fence ? &fence->reference : NULL)) {
+      if ((*ptr)->fd >= 0)
+         close((*ptr)->fd);
       FREE(*ptr);
+   }
    *ptr = fence;
+}
+
+struct pipe_fence_handle *
+xd_fence_create(uint64_t point, int fd)
+{
+   struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
+
+   if (f) {
+      pipe_reference_init(&f->reference, 1);
+      f->point = point;
+      f->fd = fd;
+   }
+   return f;
+}
+
+/* EGL_ANDROID_native_fence_sync: our fence as a sync_file (-1: signalled) */
+static int
+xd_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fence)
+{
+   if (fence->fd >= 0)
+      return os_dupfd_cloexec(fence->fd);
+   return xd_export_point(&xd_screen(pscreen)->dev, fence->point);
 }
 
 static bool
 xd_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
                 struct pipe_fence_handle *fence, uint64_t timeout)
 {
-   return true;
+   if (ctx)
+      xd_draw_flush(xd_context(ctx));
+   if (fence->fd >= 0)
+      return !sync_wait(fence->fd, timeout == OS_TIMEOUT_INFINITE ? -1
+                                   : (int)MIN2(DIV_ROUND_UP(timeout, 1000000), INT32_MAX));
+   return xd_wait_point(&xd_screen(pscreen)->dev, fence->point,
+                        timeout == OS_TIMEOUT_INFINITE ? -1 : (int64_t)MIN2(timeout, INT64_MAX));
 }
 
 static bool
@@ -260,6 +297,13 @@ xd_init_caps(struct xd_screen *screen)
 
    caps->compute = true;
    caps->graphics = true;
+   /*
+    * Android: renders are handed on with fences (EGL_ANDROID_native_fence_sync,
+    * the buffer queue's acquire fences) instead of finishing at each
+    * eglSwapBuffers. Elsewhere nothing passes them on, and a frame's end
+    * waits (xd_flush).
+    */
+   caps->native_fence_fd = DETECT_OS_ANDROID && screen->dev.rctx;
    /* GLES's primitives are native (xd_draw.c); st/mesa converts the rest
     * (quads, polygons) into them. No primitive restart yet. */
    caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
@@ -383,6 +427,7 @@ xd_screen_create(int fd)
    ps->resource_destroy = xd_resource_destroy;
    ps->fence_reference = xd_fence_reference;
    ps->fence_finish = xd_fence_finish;
+   ps->fence_get_fd = xd_fence_get_fd;
    ps->is_format_supported = xd_is_format_supported;
    ps->resource_get_address = xd_resource_get_address;
    ps->resource_from_handle = xd_resource_from_handle;

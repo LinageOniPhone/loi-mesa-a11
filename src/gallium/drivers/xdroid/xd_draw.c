@@ -1224,6 +1224,53 @@ uniform_chunks(unsigned size)
    return MAX2(DIV_ROUND_UP(size, 4 * XD_ULOAD_WORDS), 1) << 1;
 }
 
+/* the code buffer of sh that holds va: busy until point */
+static void
+mark_code(struct xd_gfx_shader *sh, uint64_t va, uint64_t point)
+{
+#define XD_MARK(b) \
+   if ((b) && (b)->va <= va && va < (b)->va + (b)->size) xd_bo_use((b), point)
+   if (!sh)
+      return;
+   XD_MARK(sh->code);
+   for (unsigned i = 0; i < sh->nvariants; ++i)
+      XD_MARK(sh->variants[i].code);
+   for (unsigned i = 0; i < sh->nfs_variants; ++i)
+      XD_MARK(sh->fs_variants[i].code);
+#undef XD_MARK
+}
+
+/*
+ * A queued render's buffers (xd_device.h): the CPU waits for point before
+ * it touches one, and a freed one lives until then. Everything the pass
+ * reads or writes: its own stream and USC memory, the target, depth and
+ * stencil, the draws' textures, index buffers, vertex and uniform
+ * buffers, shader code, and storage a write replaced meanwhile (retired).
+ */
+static void
+mark_pass(struct xd_context *ctx, uint64_t point, struct xd_bo *usc, struct xd_bo *stream)
+{
+   xd_bo_use(usc, point);
+   xd_bo_use(stream, point);
+   if (ctx->target)
+      xd_bo_use(xd_resource(ctx->target)->bo, point);
+   if (ctx->zs)
+      xd_bo_use(xd_resource(ctx->zs)->bo, point);
+   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
+      for (unsigned t = 0; t < dr->ntex; ++t)
+         if (dr->tex[t])
+            xd_bo_use(xd_resource(dr->tex[t])->bo, point);
+      if (dr->ib)
+         xd_bo_use(xd_resource(dr->ib)->bo, point);
+      mark_code(dr->vs, dr->vs_code_va, point);
+      mark_code(dr->fs, dr->fs_code_va, point);
+   }
+   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
+      xd_bo_use(xd_resource(*r)->bo, point);
+   util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
+      xd_bo_use(*b, point);
+}
+
 void
 xd_draw_flush(struct xd_context *ctx)
 {
@@ -1237,6 +1284,7 @@ xd_draw_flush(struct xd_context *ctx)
    float *db_table;
    unsigned nsc = 0, ndb = 0;
    bool any_scissor = false, any_dbias = false;
+   uint64_t point = 0;
    int err;
 
    if (!ndraws && !ctx->clear)
@@ -1540,7 +1588,7 @@ xd_draw_flush(struct xd_context *ctx)
       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace") && zs)
          fprintf(stderr, "xdroid: depth buffer %#" PRIx64 ": %s, stored\n", zs->bo->va,
                  r.flags & XD_RENDER_DEPTH_LOAD ? "loaded" : "cleared");
-      err = xd_submit_render(dev, &r);
+      err = xd_submit_render(dev, &r, &point);
       if (err == -EINVAL && r.flags) {
          static bool warned;
          if (!warned)
@@ -1548,12 +1596,17 @@ xd_draw_flush(struct xd_context *ctx)
                       "0035, 0036): clearing instead");
          warned = true;
          r.flags = 0;
-         err = xd_submit_render(dev, &r);
+         err = xd_submit_render(dev, &r, &point);
       }
       if (!err && zs && (r.flags & XD_RENDER_DEPTH_STORE))
          zs->depth_valid = true;
       if (!err && zs && (r.flags & XD_RENDER_STENCIL_STORE))
          zs->stencil_valid = true;
+      if (!err && point)
+         mark_pass(ctx, point, usc, stream);
+      /* the debugging readbacks below read what the render wrote */
+      if (point && (getenv("XD_DEPTH_PAD") || getenv("XD_DUMP_PASSES")))
+         xd_wait_point(dev, point, -1);
       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
          const uint32_t *m = zs->bo->map;
          const uint64_t dsize = zs->depth16 ? XD_DEPTH16_SIZE(W, H) : XD_DEPTH_SIZE(W, H);

@@ -28,7 +28,9 @@
 #include <string.h>
 
 #include "compiler/nir/nir.h"
+#include "util/libsync.h"
 #include "util/log.h"
+#include "util/os_file.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_surface.h"
@@ -48,7 +50,7 @@ struct xd_compute {
    unsigned size, chunks;
 };
 
-/* ---- transfers: buffers are CPU-mapped and coherent, jobs synchronous ---- */
+/* ---- transfers: buffers are CPU-mapped and coherent; renders may be queued ---- */
 
 static void *
 xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
@@ -77,6 +79,32 @@ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned le
          res->bo = bo;
       } else {
          xd_draw_flush(xd_context(pctx));
+      }
+   }
+   /*
+    * Queued renders only read buffers (compute jobs, which write them, run
+    * synchronously after the queue): a read needs no wait, and a write
+    * while one still reads gets new storage the same way, the old freed
+    * once that render ran. Too large to copy: wait for it.
+    */
+   if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+       xd_resource(pres)->bo->busy) {
+      struct xd_device *dev = xd_dev(pctx);
+      struct xd_resource *res = xd_resource(pres);
+
+      if (!xd_wait_point(dev, res->bo->busy, 0)) {
+         bool discard = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+         struct xd_bo *bo = discard || pres->width0 <= XD_RENAME_COPY_MAX
+                               ? xd_bo_create(dev, res->bo->size, res->bo->heap) : NULL;
+
+         if (bo) {
+            if (!discard)
+               memcpy(bo->map, res->bo->map, pres->width0);
+            xd_bo_destroy(dev, res->bo);
+            res->bo = bo;
+         } else {
+            xd_bo_wait(dev, res->bo);
+         }
       }
    }
    t = CALLOC_STRUCT(pipe_transfer);
@@ -144,6 +172,11 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
 
    if (box->depth > 1 || !res->bo->map)
       return NULL; /* an imported buffer its exporter would not map */
+   /* queued renders that write it (a target) or read it run first */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) && xd_draw_uses(xd_context(pctx), pres))
+      xd_draw_flush(xd_context(pctx));
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      xd_bo_wait(xd_dev(pctx), res->bo);
    /* a recorded pass that samples a texture, or renders into a target,
     * runs first; other uploads leave the pass (and its tile depth) alone */
    if (res->twiddled) {
@@ -303,14 +336,45 @@ xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 static void
 xd_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned flags)
 {
-   xd_draw_flush(xd_context(pctx));
-   if (fence) {
-      struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
+   struct xd_device *dev = xd_dev(pctx);
 
-      pipe_reference_init(&f->reference, 1);
+   xd_draw_flush(xd_context(pctx));
+   const uint64_t point = xd_last_point(dev);
+   /*
+    * The end of a frame for the display (eglSwapBuffers): another process
+    * (SurfaceFlinger) or the display reads the buffer once it is queued.
+    * With native fences (Android) the buffer goes with a fence for the
+    * render (ST_FLUSH_FENCE_FD next); without, the render runs to the end
+    * here. Other flushes return with their renders queued.
+    */
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) && !pctx->screen->caps.native_fence_fd)
+      xd_wait_point(dev, point, -1);
+   if (fence) {
       pctx->screen->fence_reference(pctx->screen, fence, NULL);
-      *fence = f;
+      *fence = xd_fence_create(point, -1);
    }
+}
+
+/* another's fence (a sync_file): EGL_ANDROID_native_fence_sync, the buffer
+ * queue's fences */
+static void
+xd_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **fence, int fd,
+                   enum pipe_fd_type type)
+{
+   *fence = type == PIPE_FD_TYPE_NATIVE_SYNC ? xd_fence_create(0, os_dupfd_cloexec(fd)) : NULL;
+}
+
+/*
+ * The GPU should wait for a fence before the next job: another's is
+ * waited for here (renders queued meanwhile run in order anyway); ours
+ * are on the same queue, in order.
+ */
+static void
+xd_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *fence,
+                     uint64_t value)
+{
+   if (fence->fd >= 0)
+      sync_wait(fence->fd, -1);
 }
 
 /* Called on a window surface's back buffer before it goes to the display
@@ -576,6 +640,8 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    p->priv = priv;
    p->destroy = xd_context_destroy;
    p->flush = xd_flush;
+   p->create_fence_fd = xd_create_fence_fd;
+   p->fence_server_sync = xd_fence_server_sync;
    p->flush_resource = xd_flush_resource;
    p->buffer_map = xd_buffer_map;
    p->invalidate_resource = xd_invalidate_resource;

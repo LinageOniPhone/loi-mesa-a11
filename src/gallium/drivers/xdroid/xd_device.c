@@ -14,7 +14,16 @@
 #include "drm-uapi/pvr_drm.h"
 #include "util/macros.h"
 #include "util/log.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
+
+/* a buffer freed while a queued job still used it: freed once point is reached */
+struct xd_zombie {
+   struct xd_bo *bo;
+   uint64_t point;
+};
+
+static void xd_bo_free(struct xd_device *dev, struct xd_bo *bo);
 
 static int
 xd_ioctl(struct xd_device *dev, unsigned long req, void *arg)
@@ -82,8 +91,130 @@ xd_device_init(struct xd_device *dev, int fd)
    dev->vm = vm.handle;
    dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
    simple_mtx_init(&dev->lock, mtx_plain);
+   simple_mtx_init(&dev->sync_lock, mtx_plain);
+   util_dynarray_init(&dev->zombies, NULL);
    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
       util_vma_heap_init(&dev->heap[h], dev->heap_base[h], dev->heap_size[h]);
+
+   /* queued renders: a render context and the timeline its jobs signal */
+   if (!(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "sync"))) {
+      struct drm_pvr_ioctl_create_context_args c = {
+         .type = DRM_PVR_CTX_TYPE_RENDER,
+         .priority = DRM_PVR_CTX_PRIORITY_NORMAL,
+         .vm_context_handle = dev->vm,
+      };
+      struct drm_syncobj_create sc = {0};
+
+      if (!xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_CONTEXT, &c)) {
+         if (!xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_CREATE, &sc)) {
+            dev->rctx = c.handle;
+            dev->timeline = sc.handle;
+         } else {
+            struct drm_pvr_ioctl_destroy_context_args d = { .handle = c.handle };
+            xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_CONTEXT, &d);
+         }
+      }
+   }
+   return true;
+}
+
+/* the timeline's point reached (0 if it cannot be read) */
+static uint64_t
+xd_query_point(struct xd_device *dev)
+{
+   uint64_t v = 0;
+   struct drm_syncobj_timeline_array a = {
+      .handles = (uintptr_t)&dev->timeline,
+      .points = (uintptr_t)&v,
+      .count_handles = 1,
+   };
+
+   return xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_QUERY, &a) ? 0 : v;
+}
+
+/* free the buffers whose jobs have run; caller holds sync_lock */
+static void
+xd_reap(struct xd_device *dev)
+{
+   unsigned n = 0;
+   struct xd_zombie *z = dev->zombies.data;
+
+   for (unsigned i = 0; i < util_dynarray_num_elements(&dev->zombies, struct xd_zombie); ++i) {
+      if (z[i].point <= dev->done)
+         xd_bo_free(dev, z[i].bo);
+      else
+         z[n++] = z[i];
+   }
+   util_dynarray_resize(&dev->zombies, struct xd_zombie, n);
+}
+
+int
+xd_export_point(struct xd_device *dev, uint64_t point)
+{
+   struct drm_syncobj_create c = {0};
+
+   if (!point || !dev->rctx)
+      return -1;
+   simple_mtx_lock(&dev->sync_lock);
+   const bool reached = point <= dev->done;
+   simple_mtx_unlock(&dev->sync_lock);
+   if (reached)
+      return -1;
+   /* the timeline point's fence into a binary syncobj, exported from there */
+   if (!xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_CREATE, &c)) {
+      struct drm_syncobj_transfer t = {
+         .src_handle = dev->timeline, .dst_handle = c.handle, .src_point = point,
+         .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+      };
+      struct drm_syncobj_handle h = {
+         .handle = c.handle, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1,
+      };
+      struct drm_syncobj_destroy d = { .handle = c.handle };
+      int err = xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_TRANSFER, &t);
+
+      if (!err)
+         err = xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h);
+      xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+      if (!err && h.fd >= 0)
+         return h.fd;
+   }
+   xd_wait_point(dev, point, -1);
+   return -1;
+}
+
+uint64_t
+xd_last_point(struct xd_device *dev)
+{
+   simple_mtx_lock(&dev->sync_lock);
+   uint64_t p = dev->submitted;
+   simple_mtx_unlock(&dev->sync_lock);
+   return p;
+}
+
+bool
+xd_wait_point(struct xd_device *dev, uint64_t point, int64_t timeout_ns)
+{
+   if (!point || !dev->rctx)
+      return true;
+   simple_mtx_lock(&dev->sync_lock);
+   const bool reached = point <= dev->done;
+   simple_mtx_unlock(&dev->sync_lock);
+   if (reached)
+      return true;
+
+   struct drm_syncobj_timeline_wait w = {
+      .handles = (uintptr_t)&dev->timeline,
+      .points = (uintptr_t)&point,
+      .timeout_nsec = timeout_ns < 0 ? INT64_MAX : (int64_t)os_time_get_absolute_timeout(timeout_ns),
+      .count_handles = 1,
+      .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+   };
+   if (xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w))
+      return false;
+   simple_mtx_lock(&dev->sync_lock);
+   dev->done = MAX2(dev->done, point);
+   xd_reap(dev);
+   simple_mtx_unlock(&dev->sync_lock);
    return true;
 }
 
@@ -92,6 +223,20 @@ xd_device_fini(struct xd_device *dev)
 {
    struct drm_pvr_ioctl_destroy_vm_context_args vm = { .handle = dev->vm };
 
+   if (dev->rctx) {
+      struct drm_pvr_ioctl_destroy_context_args c = { .handle = dev->rctx };
+      struct drm_syncobj_destroy t = { .handle = dev->timeline };
+
+      xd_wait_point(dev, xd_last_point(dev), -1);
+      simple_mtx_lock(&dev->sync_lock);
+      dev->done = dev->submitted;
+      xd_reap(dev);
+      simple_mtx_unlock(&dev->sync_lock);
+      xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_CONTEXT, &c);
+      xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_DESTROY, &t);
+   }
+   util_dynarray_fini(&dev->zombies);
+   simple_mtx_destroy(&dev->sync_lock);
    xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
       util_vma_heap_finish(&dev->heap[h]);
@@ -300,11 +445,30 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
    return bo;
 }
 
+/* A buffer a queued job still uses is freed once that job has run. */
 void
 xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
 {
    if (!bo)
       return;
+   if (bo->busy && dev->rctx) {
+      simple_mtx_lock(&dev->sync_lock);
+      if (bo->busy > dev->done)
+         dev->done = MAX2(dev->done, xd_query_point(dev));
+      if (bo->busy > dev->done) {
+         struct xd_zombie z = { bo, bo->busy };
+         util_dynarray_append(&dev->zombies, struct xd_zombie, z);
+         simple_mtx_unlock(&dev->sync_lock);
+         return;
+      }
+      simple_mtx_unlock(&dev->sync_lock);
+   }
+   xd_bo_free(dev, bo);
+}
+
+static void
+xd_bo_free(struct xd_device *dev, struct xd_bo *bo)
+{
    if (bo->va_size) {   /* mapped page by page */
       for (unsigned i = 0; i < bo->npages; ++i) {
          struct drm_pvr_ioctl_vm_unmap_args pu = {
@@ -348,6 +512,8 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
 int
 xd_submit_compute(struct xd_device *dev, uint64_t stream_va)
 {
+   /* compute jobs run in their ioctl: the queued renders go first */
+   xd_wait_point(dev, xd_last_point(dev), -1);
    struct xd_apple_compute cmd = {
       .magic = XD_APPLE_COMPUTE_MAGIC,
       .vm_context_handle = dev->vm,
@@ -367,7 +533,7 @@ xd_submit_compute(struct xd_device *dev, uint64_t stream_va)
 }
 
 int
-xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
+xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_t *point)
 {
    struct xd_apple_render cmd = *r;
    struct drm_pvr_job job = {
@@ -388,6 +554,35 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
    };
 
    cmd.magic = XD_APPLE_RENDER_MAGIC;
-   cmd.vm_context_handle = dev->vm;
-   return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
+   *point = 0;
+   if (!dev->rctx) {
+      cmd.vm_context_handle = dev->vm;
+      return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
+   }
+
+   /* queued: the context's VM; the job signals the next timeline point.
+    * Points must be queued in order, so the lock spans the ioctl. */
+   struct drm_pvr_sync_op op = {
+      .handle = dev->timeline,
+      .flags = DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ | DRM_PVR_SYNC_OP_FLAG_SIGNAL,
+   };
+   int err;
+
+   cmd.vm_context_handle = 0;
+   job.context_handle = dev->rctx;
+   job.sync_ops.count = 1;
+   job.sync_ops.array = (uintptr_t)&op;
+   simple_mtx_lock(&dev->sync_lock);
+   op.value = dev->submitted + 1;
+   err = xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
+   if (!err) {
+      dev->submitted = op.value;
+      *point = op.value;
+      if (util_dynarray_num_elements(&dev->zombies, struct xd_zombie)) {
+         dev->done = MAX2(dev->done, xd_query_point(dev));
+         xd_reap(dev);
+      }
+   }
+   simple_mtx_unlock(&dev->sync_lock);
+   return err;
 }
