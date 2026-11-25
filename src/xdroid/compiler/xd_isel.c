@@ -2188,6 +2188,11 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          } else {
             t.op = XD_OP_MOV;
             t.src[0] = reg_of(&c, v, NULL);
+            /* with a tile read the tile and the colour share r0-r3: the
+             * coalescer moved a component's computation onto the colour's
+             * register, ahead of the tile's last read (alpha 0.25 read back
+             * as the destination's alpha, dEQP's DST_ALPHA cases) */
+            t.keep = c.tile >= 0;
          }
          t.dst = xd_ssa_part(col, cbits, step * i);
          push(&c, &t);
