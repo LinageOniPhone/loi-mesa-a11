@@ -17,6 +17,8 @@ libxdroid_compiler = static_library(
   gnu_symbol_visibility : 'hidden',
 )
 
+# the offline compiler (-Dtools=xdroid): not part of a driver build
+if with_tools.contains('xdroid')
 xd_compile = executable(
   'xd_compile',
   files('xd_compile_tool.c'),
@@ -26,3 +28,4 @@ xd_compile = executable(
   c_args : [no_override_init_args],
   build_by_default : true,
 )
+endif

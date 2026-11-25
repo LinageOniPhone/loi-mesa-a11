@@ -26,6 +26,10 @@ driver_xdroid = declare_dependency(
   link_with : [libxdroidgallium, libxdroid_compiler],
 )
 
+# The test tools for phase-1 Linux (-Dtools=xdroid): not part of a driver
+# build, an Android one included (bionic)
+if with_tools.contains('xdroid')
+
 # OpenCL kernels through the driver, for the phone (stage 2)
 xd_cl_run = executable(
   'xd-cl-run',
@@ -47,3 +51,5 @@ xd_draw_run = executable(
   c_args : [no_override_init_args],
   build_by_default : true,
 )
+
+endif
