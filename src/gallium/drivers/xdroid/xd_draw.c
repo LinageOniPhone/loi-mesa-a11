@@ -130,6 +130,10 @@ struct xd_draw {
 };
 
 /* iOS's sampler for the lab's textures (nearest, clamp) */
+/* vertices per render pass (xd_draw_vbo): at about 64 bytes of parameter
+ * memory each with their tile lists, well inside the tiler's 48 MiB */
+#define XD_PASS_VERTICES (256 * 1024)
+
 #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
 
 /*
@@ -809,6 +813,19 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
               num_draws ? draws[0].count : 0);
    if (!ctx->vs || !ctx->fs || !ctx->target)
       return;
+   /*
+    * The tiler's parameter memory (48 MiB) holds a pass's vertices and tile
+    * lists; past it the tiler stalls (the render job sets up no partial
+    * renders): Skia's longpathdash GM, 1025 draws and 4.7 million vertices
+    * in one pass, hung the GPU. A pass ends before a draw would take it past
+    * XD_PASS_VERTICES; the next one loads the target, depth and stencil.
+    */
+   unsigned nverts = 0;
+   for (unsigned i = 0; i < num_draws; ++i)
+      nverts += draws[i].count;
+   if (ctx->draws.size && ctx->pass_vertices + nverts > XD_PASS_VERTICES)
+      xd_draw_flush(ctx);
+   ctx->pass_vertices += nverts;
    /*
     * The primitive (Rogue's VDM topology in the index list, bits 8-11, and
     * ISPA's object type, bits 28-31, as Mesa's PowerVR driver sets them:
@@ -1594,6 +1611,7 @@ out:
       pipe_resource_reference(&dr->ib, NULL);
    }
    util_dynarray_clear(&ctx->draws);
+   ctx->pass_vertices = 0;
    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
       pipe_resource_reference(r, NULL);
    util_dynarray_clear(&ctx->pass_bufs);

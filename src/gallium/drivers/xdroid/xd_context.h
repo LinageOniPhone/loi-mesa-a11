@@ -65,6 +65,7 @@ struct xd_context {
    bool clear;
    uint32_t clear_rgba[4];
    struct util_dynarray draws;      /* struct xd_draw */
+   unsigned pass_vertices;          /* the recorded draws' vertices (XD_PASS_VERTICES) */
    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
    struct util_dynarray retired;
    struct util_dynarray uniforms;   /* the pass's uniform copies read from memory (xd_gl.c) */    /* struct xd_bo *: buffers' old storage the draws read */
