@@ -700,6 +700,15 @@ select_alu(struct isel *c, nir_alu_instr *alu)
                               .moved = -1};
          return;
       }
+      /* (v.x, v.y) of one 32-bit vector: its two registers as a 64-bit
+       * pair (vectors start at a full register, as 64-bit values do) */
+      if (srcv->kind == VAL_SSA && srcv->bits == 32 && hi->kind == VAL_SSA &&
+          hi->bits == 32 && hi->index == srcv->index && hi->offset == srcv->offset + 2 &&
+          srcv->offset % 2 == 0) {
+         *dstv = (struct val){.kind = VAL_SSA, .bits = 64, .index = srcv->index,
+                              .offset = srcv->offset, .moved = -1};
+         return;
+      }
       break;
    }
 

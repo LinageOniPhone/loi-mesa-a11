@@ -355,8 +355,10 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_point_size_aa = 1;
    caps->max_texture_anisotropy = 1;
    caps->max_texture_lod_bias = 0;
-   caps->max_constant_buffer_size = 128;   /* the uniform block one load brings in */
-   caps->constant_buffer_offset_alignment = 4;
+   /* a uniform buffer is read where it is, at most this much of it
+    * (OpenGL ES 3.0: at least 16 KB); its offset 16-byte aligned */
+   caps->max_constant_buffer_size = 65536;
+   caps->constant_buffer_offset_alignment = 16;
    caps->min_map_buffer_alignment = 64;
    caps->max_texel_buffer_elements = 0;
 
@@ -394,7 +396,8 @@ xd_init_caps(struct xd_screen *screen)
       g->max_inputs = st ? 8 : 16;
       g->max_outputs = st ? 1 : 9;
       g->max_const_buffer0_size = 4096;
-      g->max_const_buffers = 1;
+      g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
+      g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
       g->max_temps = 128;
       g->cont_supported = true;
       g->integers = true;

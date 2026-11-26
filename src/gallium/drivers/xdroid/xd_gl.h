@@ -13,6 +13,9 @@
 struct nir_shader;
 
 #define XD_GL_MAX_VARYINGS 8
+/* constant buffers per stage: 0 the default uniform block, 1-12 uniform
+ * buffers (OpenGL ES 3.0's minimum of 12 blocks per stage) */
+#define XD_MAX_UBOS 13
 
 /* the vertex layout a vertex shader variant is compiled for (compared whole) */
 struct xd_vertex_layout {
@@ -64,7 +67,11 @@ struct xd_uniform_layout {
    unsigned base;   /* push offset of the first uniform */
    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
+   int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
 };
+/* the uniform buffers' table in the pass's uniform memory: per constant
+ * buffer index, its GPU address (u64) and size in bytes (u32), 16 bytes */
+#define XD_UBO_ENTRY 16
 /* the front-face word: the hardware's front (sr62 clear) is GL's back, or
  * the primitive has no face (points, lines: always front) */
 #define XD_FACE_SWAP   1u

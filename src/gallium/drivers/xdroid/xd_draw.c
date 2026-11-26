@@ -105,6 +105,8 @@ struct xd_draw {
       unsigned size;
       int mem_ptr;            /* where the uniforms' memory address goes, or -1 */
       uint32_t mem_off;       /* the uniforms' copy in the pass's uniform memory */
+      int ubo_ptr;            /* where the uniform buffers' table address goes, or -1 */
+      uint32_t ubo_off;       /* that table in the pass's uniform memory */
    } vcb, fcb;
    unsigned count, cull;
    unsigned topo;             /* the VDM's primitive topology (Rogue's) */
@@ -401,6 +403,35 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
  * or that are indexed come from a copy in the pass's uniform memory,
  * whose address the flush puts at mem_ptr.
  */
+static void pass_buffer(struct xd_context *ctx, struct pipe_resource *pres);
+
+/* the uniform buffers' table for a draw (xd_gl.c: XD_UBO_ENTRY), in the
+ * pass's uniform memory; the buffers are kept for the pass */
+static void
+push_ubos(struct xd_context *ctx, const struct xd_gfx_shader *sh, mesa_shader_stage stage,
+          int *ubo_ptr, uint32_t *ubo_off, unsigned *size)
+{
+   *ubo_ptr = sh->ul.ubo_ptr;
+   *ubo_off = 0;
+   if (sh->ul.ubo_ptr < 0)
+      return;
+   *size = MAX2(*size, (unsigned)sh->ul.ubo_ptr + 8);
+   *ubo_off = align(util_dynarray_num_elements(&ctx->uniforms, uint8_t), 16);
+   util_dynarray_resize(&ctx->uniforms, uint8_t, *ubo_off + XD_MAX_UBOS * XD_UBO_ENTRY);
+   uint8_t *t = (uint8_t *)ctx->uniforms.data + *ubo_off;
+   memset(t, 0, XD_MAX_UBOS * XD_UBO_ENTRY);
+   for (unsigned i = 1; i < XD_MAX_UBOS; ++i) {
+      const struct xd_ubo *u = &ctx->ubo[stage][i];
+      if (!u->res || !u->size)
+         continue;
+      const uint64_t va = xd_resource(u->res)->bo->va + u->offset;
+      const uint32_t sz = u->size;
+      memcpy(t + i * XD_UBO_ENTRY, &va, 8);
+      memcpy(t + i * XD_UBO_ENTRY + 8, &sz, 4);
+      pass_buffer(ctx, u->res);
+   }
+}
+
 static void
 push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const struct xd_cb *cb,
               uint8_t *data, unsigned *size, int *mem_ptr, uint32_t *mem_off)
@@ -556,7 +587,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
+   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1 };
    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
@@ -1118,6 +1149,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                     &d.vcb.mem_ptr, &d.vcb.mem_off);
       push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], d.fcb.data, &d.fcb.size,
                     &d.fcb.mem_ptr, &d.fcb.mem_off);
+      push_ubos(ctx, ctx->vs, MESA_SHADER_VERTEX, &d.vcb.ubo_ptr, &d.vcb.ubo_off, &d.vcb.size);
+      push_ubos(ctx, ctx->fs, MESA_SHADER_FRAGMENT, &d.fcb.ubo_ptr, &d.fcb.ubo_off, &d.fcb.size);
       /* gl_FrontFacing: the hardware's front (sr62 clear) is a clockwise
        * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
        * with counter-clockwise fronts (xd_create_rasterizer_state);
@@ -1398,6 +1431,8 @@ xd_draw_flush(struct xd_context *ctx)
       memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
       if (dr->vcb.mem_ptr >= 0)
          put64(pp + PPP_VCB + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
+      if (dr->vcb.ubo_ptr >= 0)
+         put64(pp + PPP_VCB + dr->vcb.ubo_ptr, stream->va + uni_off + dr->vcb.ubo_off);
       off = put_uniform_loads(u, off, 0x03, vcb_va, dr->vcb.size);
       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
       put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
@@ -1434,6 +1469,8 @@ xd_draw_flush(struct xd_context *ctx)
       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
       if (dr->fcb.mem_ptr >= 0)
          put64(pp + PPP_FCB + dr->fcb.mem_ptr, stream->va + uni_off + dr->fcb.mem_off);
+      if (dr->fcb.ubo_ptr >= 0)
+         put64(pp + PPP_FCB + dr->fcb.ubo_ptr, stream->va + uni_off + dr->fcb.ubo_off);
       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
       put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);

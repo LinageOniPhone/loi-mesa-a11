@@ -7,6 +7,7 @@
 #define XD_CONTEXT_H
 
 #include "util/u_dynarray.h"
+#include "xd_gl.h"
 #include "xd_screen.h"
 
 #define XD_MAX_GLOBALS 32
@@ -24,11 +25,19 @@ struct xd_cb {
 
 struct xd_gfx_shader;
 
+/* a uniform buffer: constant buffer 1-12 of a stage */
+struct xd_ubo {
+   struct pipe_resource *res;
+   unsigned offset, size;
+};
+
 struct xd_context {
    struct pipe_context base;
 
    /* constant buffer 0 per stage (MESA_SHADER_VERTEX .. COMPUTE) */
    struct xd_cb cb[MESA_SHADER_COMPUTE + 1];
+   /* uniform buffers of the vertex and fragment stages (index 0 unused) */
+   struct xd_ubo ubo[MESA_SHADER_FRAGMENT + 1][XD_MAX_UBOS];
 
    /* compute */
    struct xd_compute *cs;

@@ -473,7 +473,28 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
    struct xd_context *ctx = xd_context(pctx);
    const void *src = NULL;
 
-   if (shader >= ARRAY_SIZE(ctx->cb) || index != 0)
+   /* uniform buffers: the buffer itself, read where it is (a user buffer
+    * gets one) */
+   if (index > 0) {
+      if (shader > MESA_SHADER_FRAGMENT || index >= XD_MAX_UBOS)
+         return;
+      struct xd_ubo *u = &ctx->ubo[shader][index];
+      pipe_resource_reference(&u->res, NULL);
+      u->offset = u->size = 0;
+      if (!cb)
+         return;
+      if (cb->buffer) {
+         pipe_resource_reference(&u->res, cb->buffer);
+         u->offset = cb->buffer_offset;
+      } else if (cb->user_buffer) {
+         u->res = pipe_buffer_create_with_data(pctx, 0, PIPE_USAGE_STREAM, cb->buffer_size,
+                                               cb->user_buffer);
+      }
+      if (u->res)
+         u->size = MIN2(cb->buffer_size, u->res->width0 - MIN2(u->offset, u->res->width0));
+      return;
+   }
+   if (shader >= ARRAY_SIZE(ctx->cb))
       return;
    ctx->cb[shader].size = 0;
    if (!cb)
@@ -622,6 +643,9 @@ xd_context_destroy(struct pipe_context *pctx)
       u_upload_destroy(pctx->stream_uploader);
    for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
       pipe_resource_reference(&ctx->globals[i], NULL);
+   for (unsigned s = 0; s < ARRAY_SIZE(ctx->ubo); ++s)
+      for (unsigned i = 0; i < XD_MAX_UBOS; ++i)
+         pipe_resource_reference(&ctx->ubo[s][i].res, NULL);
    xd_bo_destroy(dev, ctx->usc);
    xd_bo_destroy(dev, ctx->state);
    xd_bo_destroy(dev, ctx->stream);

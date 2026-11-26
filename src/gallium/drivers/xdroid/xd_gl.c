@@ -62,6 +62,8 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    if (intr->intrinsic == nir_intrinsic_load_front_face)
       ul->l.face = 1;   /* marked */
+   if (intr->intrinsic == nir_intrinsic_load_ubo)
+      ul->l.ubo_ptr = 1;   /* marked */
    if (intr->intrinsic != nir_intrinsic_load_uniform)
       return false;
    ul->size = MAX2(ul->size, uniform_end(intr, &direct));
@@ -85,6 +87,7 @@ xd_gl_uniform_layout(nir_shader *nir)
    ul.l.base = nir->info.stage == MESA_SHADER_VERTEX ? 16 + 16 * xd_gl_vertex_inputs(nir) : 0;
    ul.l.mem_ptr = 0;
    ul.l.face = 0;
+   ul.l.ubo_ptr = 0;
    nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
    /* gl_FrontFacing: a word first */
    if (ul.l.face) {
@@ -92,6 +95,13 @@ xd_gl_uniform_layout(nir_shader *nir)
       ul.l.base += 16;
    } else {
       ul.l.face = -1;
+   }
+   /* uniform buffers: their table's address */
+   if (ul.l.ubo_ptr) {
+      ul.l.ubo_ptr = ul.l.base;
+      ul.l.base += 16;
+   } else {
+      ul.l.ubo_ptr = -1;
    }
    if (!ul.l.mem_ptr && ul.l.base + ul.size <= XD_PUSH_MAX) {
       ul.l.mem_ptr = -1;
@@ -118,6 +128,44 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def *x = nir_ixor(b, nir_b2i32(b, &intr->def), nir_iand_imm(b, w, XD_FACE_SWAP));
       nir_def *f = nir_ine_imm(b, nir_ior(b, x, nir_ushr_imm(b, w, 1)), 0);
       nir_def_rewrite_uses_after(&intr->def, f);
+      return true;
+   }
+   /* a uniform buffer: its address and size from the table, the offset
+    * kept inside the buffer; an unbound or too small buffer (size 0)
+    * reads the table itself, so the GPU never faults */
+   if (intr->intrinsic == nir_intrinsic_load_ubo && ul->l.ubo_ptr >= 0) {
+      b->cursor = nir_before_instr(&intr->instr);
+      const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+      nir_def *tbl = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = ul->l.ubo_ptr,
+                                            .range = 8);
+      /* block i is constant buffer 1 + i (st/mesa: cb0 holds the uniforms) */
+      nir_def *idx = nir_umin(b, nir_iadd_imm(b, intr->src[0].ssa, 1),
+                              nir_imm_int(b, XD_MAX_UBOS - 1));
+      nir_def *e = nir_iadd(b, tbl, nir_u2u64(b, nir_imul_imm(b, idx, XD_UBO_ENTRY)));
+      /* the address as two words (the compiler loads 32 bits at most);
+       * read-only memory: constant loads, which NIR may merge and move
+       * (plain global loads kept every block access's table reads apart:
+       * 123 loads ran a vertex shader out of registers) */
+      nir_def *w = nir_load_global_constant(b, e, 8, 2, 32);
+      nir_def *va = nir_pack_64_2x32_split(b, nir_channel(b, w, 0), nir_channel(b, w, 1));
+      nir_def *size = nir_load_global_constant(b, nir_iadd_imm(b, e, 8), 4, 1, 32);
+      nir_def *ok = nir_uge_imm(b, size, bytes);
+      nir_def *last = nir_bcsel(b, ok, nir_iadd_imm(b, size, -(int)bytes), nir_imm_int(b, 0));
+      nir_def *at = nir_umin(b, intr->src[1].ssa, last);
+      /* the 64-bit base per buffer (shared by its loads), the offset 32-bit
+       * (spillable) and added at each load: per-load 64-bit addresses
+       * cannot be spilled and filled the registers */
+      nir_def *base = nir_bcsel(b, ok, va, tbl);
+      /* one load per component: scalars the register allocator can spill
+       * (it spills values up to 64 bits read whole; dEQP's struct block
+       * arrays kept 32 vec3 loads live and ran out of registers), and
+       * components nothing reads are not loaded */
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      const unsigned cb = intr->def.bit_size / 8;
+      for (unsigned i = 0; i < intr->def.num_components; ++i)
+         c[i] = nir_load_global_constant(b, nir_iadd(b, base, nir_u2u64(b, nir_iadd_imm(b, at, i * cb))),
+                                         MIN2(cb, 4), 1, intr->def.bit_size);
+      nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
       return true;
    }
    if (intr->intrinsic != nir_intrinsic_load_uniform)
