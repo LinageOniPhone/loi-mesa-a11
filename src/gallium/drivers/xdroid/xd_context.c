@@ -127,17 +127,78 @@ struct xd_transfer {
    uint8_t *staging;
 };
 
+/* a layered depth texture's pixels: GL's format in staging memory, 32-bit
+ * floats in the texture for the Z24 formats and Z32F_S8X24 (16-bit and
+ * 32-bit float depth are stored as they are) */
+static bool
+xd_depth_converts(enum pipe_format f)
+{
+   return util_format_is_depth_or_stencil(f) && f != PIPE_FORMAT_Z16_UNORM &&
+          f != PIPE_FORMAT_Z32_FLOAT;
+}
+
+static void
+xd_depth_convert(enum pipe_format f, uint8_t *gl, float *tex, unsigned n, bool to_texture)
+{
+   const unsigned bpp = util_format_get_blocksize(f);
+
+   for (unsigned i = 0; i < n; ++i, gl += bpp) {
+      uint32_t v;
+      memcpy(&v, gl, 4);
+      if (to_texture) {
+         switch (f) {
+         case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: memcpy(&tex[i], &v, 4); break;
+         case PIPE_FORMAT_X8Z24_UNORM:
+         case PIPE_FORMAT_S8_UINT_Z24_UNORM: tex[i] = (v >> 8) / 16777215.0f; break;
+         default: tex[i] = (v & 0xffffff) / 16777215.0f; break; /* Z24X8, Z24S8 */
+         }
+      } else {
+         const uint32_t z = xd_unorm24(tex[i]);
+         memset(gl, 0, bpp);
+         switch (f) {
+         case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: memcpy(gl, &tex[i], 4); break;
+         case PIPE_FORMAT_X8Z24_UNORM:
+         case PIPE_FORMAT_S8_UINT_Z24_UNORM: v = z << 8; memcpy(gl, &v, 4); break;
+         default: memcpy(gl, &z, 4); break;
+         }
+      }
+   }
+}
+
 /* a box of layers between the texture and staging memory, layer by layer */
 static void
 xd_twiddled_copy_layers(struct xd_resource *res, unsigned level, const struct pipe_box *box,
                         uint8_t *lin, unsigned stride, uintptr_t layer_stride, bool to_texture)
 {
+   const enum pipe_format f = res->base.format;
+   const bool conv = xd_depth_converts(f);
+   const unsigned n = box->width * box->height;
+   float *tmp = conv ? malloc(sizeof(float) * MAX2(n, 1)) : NULL;
+
+   if (conv && !tmp)
+      return;
    for (int z = 0; z < MAX2(box->depth, 1); ++z) {
       struct pipe_box b = *box;
       b.z = box->z + z;
       b.depth = 1;
-      xd_tex_copy_box(res, level, &b, lin + z * layer_stride, stride, to_texture);
+      if (!conv) {
+         xd_tex_copy_box(res, level, &b, lin + z * layer_stride, stride, to_texture);
+         continue;
+      }
+      /* rows of the staging image are `stride` apart, the floats packed */
+      if (to_texture) {
+         for (int y = 0; y < box->height; ++y)
+            xd_depth_convert(f, lin + z * layer_stride + (size_t)y * stride, tmp + y * box->width,
+                             box->width, true);
+         xd_tex_copy_box(res, level, &b, (uint8_t *)tmp, box->width * 4, true);
+      } else {
+         xd_tex_copy_box(res, level, &b, (uint8_t *)tmp, box->width * 4, false);
+         for (int y = 0; y < box->height; ++y)
+            xd_depth_convert(f, lin + z * layer_stride + (size_t)y * stride, tmp + y * box->width,
+                             box->width, false);
+      }
    }
+   free(tmp);
 }
 
 static void *
@@ -145,7 +206,9 @@ xd_twiddled_map(struct xd_resource *res, unsigned level, unsigned usage,
                 const struct pipe_box *box, struct pipe_transfer **out)
 {
    struct xd_transfer *t = CALLOC_STRUCT(xd_transfer);
-   const unsigned bpp = xd_tex_format(res->base.format)->bpp;
+   /* the staging image in the resource's own format (a layered depth
+    * texture's differs from what it stores: xd_depth_convert) */
+   const unsigned bpp = util_format_get_blocksize(res->base.format);
 
    if (!t)
       return NULL;

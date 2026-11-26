@@ -50,7 +50,8 @@ xd_format_depth(enum pipe_format f)
 {
    return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
           f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
-          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
+          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT ||
+          f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
 }
 
 /* the colour buffers the shader packs into the tile's first bytes, which

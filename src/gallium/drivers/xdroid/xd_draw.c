@@ -701,14 +701,15 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
                        const struct pipe_sampler_view *templ)
 {
    struct xd_resource *res = xd_resource(tex);
-   const bool zs = tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format);
+   const bool zs = tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && !res->twiddled;
    const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(templ->format);
    struct xd_sampler_view *v;
 
    if (!f || tex->target != templ->target ||
        (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE &&
         tex->target != PIPE_TEXTURE_2D_ARRAY && tex->target != PIPE_TEXTURE_3D) ||
-       (!zs && f->bpp != util_format_get_blocksize(tex->format)) ||
+       (!zs && f->bpp != util_format_get_blocksize(tex->format) &&
+        !(xd_format_depth(tex->format) && res->twiddled)) ||
        (!zs && !res->twiddled && (res->stride & 15))) {
       mesa_loge("xdroid: a view of %s as %s (target %u) is not supported yet",
                 util_format_name(tex->format), util_format_name(templ->format), templ->target);
@@ -801,8 +802,15 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    pipe_resource_reference(&ctx->target, t);
    ctx->target_level = level;
    ctx->target_layer = layer;
-   pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
-   ctx->has_zs = fb->zsbuf.texture != NULL;
+   /* a twiddled depth texture (mipmapped, cube, array) has no depth plane
+    * the render job could use: drawn without depth */
+   if (fb->zsbuf.texture && xd_resource(fb->zsbuf.texture)->twiddled) {
+      mesa_logw("xdroid: a mipmapped or layered depth texture as depth buffer: not supported");
+      pipe_resource_reference(&ctx->zs, NULL);
+   } else {
+      pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
+   }
+   ctx->has_zs = ctx->zs != NULL;
 }
 
 static void
@@ -1204,7 +1212,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       for (unsigned t = 0; t < d.ntex; ++t) {
          struct pipe_resource *tex = ctx->fs_views[t]->texture;
          /* a depth texture that was only cleared: its values into memory */
-         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs)
+         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
+             !xd_resource(tex)->twiddled)
             xd_zs_materialize(xd_resource(tex));
          pipe_resource_reference(&d.tex[t], tex);
          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);

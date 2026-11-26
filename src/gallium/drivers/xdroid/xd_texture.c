@@ -127,6 +127,17 @@ static const struct xd_tex_format formats[] = {
    { PIPE_FORMAT_R10G10B10A2_UINT, 0x26, 2, 4 },
    { PIPE_FORMAT_R11G11B10_FLOAT, 0x25, 4, 4 },
    { PIPE_FORMAT_R9G9B9E5_FLOAT, 0x27, 4, 4 },
+   /* depth cube maps and 2D arrays (sampled, not drawn into): twiddled like
+    * colour textures, 16-bit unorm or 32-bit float (Z24 converted to float
+    * on upload: xd_depth_convert), AGXMetalA11's Depth16Unorm and
+    * Depth32Float codes; 2D depth textures are the depth plane instead */
+   { PIPE_FORMAT_Z16_UNORM, 0x09, 0, 2 },
+   { PIPE_FORMAT_Z32_FLOAT, 0x21, 4, 4 },
+   { PIPE_FORMAT_Z24X8_UNORM, 0x21, 4, 4 },
+   { PIPE_FORMAT_Z24_UNORM_S8_UINT, 0x21, 4, 4 },
+   { PIPE_FORMAT_X8Z24_UNORM, 0x21, 4, 4 },
+   { PIPE_FORMAT_S8_UINT_Z24_UNORM, 0x21, 4, 4 },
+   { PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, 0x21, 4, 4 },
    /* sRGB: the linear format's code and the image state's gamma bits */
    { PIPE_FORMAT_R8G8B8A8_SRGB, 0x28, 0, 4, 3 },
    { PIPE_FORMAT_R8G8B8X8_SRGB, 0x28, 0, 4, 3 },
@@ -215,6 +226,7 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
             memcpy(&v, l, 4);
             switch (f) {
             case PIPE_FORMAT_Z32_FLOAT: memcpy(&d, &v, 4); break;
+            case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: memcpy(&d, &v, 4); s = l[4]; break;
             case PIPE_FORMAT_X8Z24_UNORM:
             case PIPE_FORMAT_S8_UINT_Z24_UNORM: d = (v >> 8) / 16777215.0f; s = v & 0xff; break;
             default: d = (v & 0xffffff) / 16777215.0f; s = v >> 24; break; /* Z24X8, Z24S8 */
@@ -224,8 +236,14 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
                stencil[i] = s;
          } else {
             memcpy(&d, depth + 4 * i, 4);
-            const uint32_t z = (uint32_t)(CLAMP(d, 0.0f, 1.0f) * 16777215.0f + 0.5f);
+            const uint32_t z = xd_unorm24(d);
             s = res->stencil ? stencil[i] : 0;
+            if (f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+               memcpy(l, &d, 4);
+               l[4] = s;
+               l[5] = l[6] = l[7] = 0;
+               continue;
+            }
             switch (f) {
             case PIPE_FORMAT_Z32_FLOAT: memcpy(&v, &d, 4); break;
             case PIPE_FORMAT_X8Z24_UNORM:
@@ -319,7 +337,8 @@ void
 xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
 {
    const struct xd_resource *res = xd_resource(v->base.texture);
-   const bool zs = xd_format_depth(res->base.format);
+   /* the depth plane: 2D depth textures (layered ones are twiddled) */
+   const bool zs = xd_format_depth(res->base.format) && !res->twiddled;
    const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(v->base.format);
    const uint64_t levels = res->twiddled ? res->base.last_level + 1 : 1;
    const uint64_t width = res->base.width0, height = res->base.height0;
@@ -390,7 +409,21 @@ xd_sampler_word(const struct pipe_sampler_state *ss)
    w |= wrap(ss->wrap_s) << 29 | wrap(ss->wrap_t) << 32 | wrap(ss->wrap_r) << 35;
    if (ss->unnormalized_coords)
       w |= 1ull << 38;
-   return w | 0x300ull << 32; /* compare function 6, not enabled: iOS's default */
+   /* depth compare (shadow samplers): enable bit 42, the function at bits
+    * 39-41 in the hardware's order, found on the phone with dEQP-GLES3's
+    * texture.shadow cases (each code tried per function): less 0, greater
+    * 1, lequal 2, gequal 3, equal 4, notequal 5, always 6, never 7 (dEQP
+    * cannot tell less from lequal: its references never equal the depth).
+    * Otherwise function 6 (always), not enabled: iOS's default. */
+   if (ss->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE) {
+      static const uint8_t fn[8] = {
+         [PIPE_FUNC_NEVER] = 7, [PIPE_FUNC_LESS] = 0, [PIPE_FUNC_EQUAL] = 4,
+         [PIPE_FUNC_LEQUAL] = 2, [PIPE_FUNC_GREATER] = 1, [PIPE_FUNC_NOTEQUAL] = 5,
+         [PIPE_FUNC_GEQUAL] = 3, [PIPE_FUNC_ALWAYS] = 6,
+      };
+      return w | (uint64_t)fn[ss->compare_func & 7] << 39 | 1ull << 42;
+   }
+   return w | 0x300ull << 32;
 }
 
 /*

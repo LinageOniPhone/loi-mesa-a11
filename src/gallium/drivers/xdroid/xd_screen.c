@@ -60,7 +60,12 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
 static bool
 xd_twiddled_texture(const struct pipe_resource *t)
 {
-   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format);
+   /* depth: cube maps, 2D arrays, and mipmapped 2D textures (the render
+    * job's depth plane has one level) */
+   return (t->bind & PIPE_BIND_SAMPLER_VIEW) &&
+          (xd_format_sampled(t->format) || xd_layered_depth(t->format, t->target) ||
+           (t->target == PIPE_TEXTURE_2D && t->last_level > 0 &&
+            xd_layered_depth(t->format, PIPE_TEXTURE_CUBE)));
 }
 
 static struct pipe_resource *
@@ -134,7 +139,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    }
    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
     * finding faults: a whole marked buffer instead) */
-   if (xd_format_depth(templ->format) && !getenv("XD_DEPTH_PAD"))
+   /* (a layered depth texture is twiddled: an ordinary buffer of its size) */
+   if (xd_format_depth(templ->format) && !res->twiddled && !getenv("XD_DEPTH_PAD"))
       res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil,
                                 res->depth16);
    else
@@ -143,7 +149,7 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
       FREE(res);
       return NULL;
    }
-   if (xd_format_depth(templ->format) && getenv("XD_DEPTH_PAD"))
+   if (xd_format_depth(templ->format) && !res->twiddled && getenv("XD_DEPTH_PAD"))
       memset(res->bo->map, 0xab, size);
    return &res->base;
 }
@@ -259,7 +265,8 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return false;
    if (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_2D_ARRAY ||
        target == PIPE_TEXTURE_3D)
-      return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
+      return (bind & PIPE_BIND_SAMPLER_VIEW) &&
+             (xd_format_sampled(format) || xd_layered_depth(format, target)) &&
              !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
    if (target != PIPE_TEXTURE_2D)
       return false;

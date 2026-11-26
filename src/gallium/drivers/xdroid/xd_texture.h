@@ -7,6 +7,7 @@
 #define XD_TEXTURE_H
 
 #include "pipe/p_state.h"
+#include "util/format/u_format.h"
 #include "xd_screen.h"
 
 #define XD_MAX_TEXTURES 16 /* per fragment shader */
@@ -24,10 +25,21 @@ struct xd_tex_format {
 
 const struct xd_tex_format *xd_tex_format(enum pipe_format f);
 
+/* colour formats sampled as such (depth formats have entries for layered
+ * depth textures only) */
 static inline bool
 xd_format_sampled(enum pipe_format f)
 {
-   return xd_tex_format(f) != NULL;
+   return xd_tex_format(f) != NULL && !util_format_is_depth_or_stencil(f);
+}
+
+/* a depth texture stored as a twiddled colour-like texture: cube maps and
+ * 2D arrays of a depth format */
+static inline bool
+xd_layered_depth(enum pipe_format f, enum pipe_texture_target t)
+{
+   return util_format_is_depth_or_stencil(f) && xd_tex_format(f) &&
+          (t == PIPE_TEXTURE_CUBE || t == PIPE_TEXTURE_2D_ARRAY);
 }
 
 /*
@@ -42,6 +54,15 @@ const struct xd_tex_format *xd_tex_format_zs(const struct xd_resource *res);
 /* a depth plane that was only ever cleared, filled with its clear values
  * (the pass clears in the tile; memory holds nothing yet) */
 void xd_zs_materialize(struct xd_resource *res);
+/* a stored float depth as 24-bit unorm, rounded to nearest; in double, as
+ * 16777215.0f + 0.5f rounds up to 2^24 in float and 1.0 would carry into
+ * the stencil byte */
+static inline uint32_t
+xd_unorm24(float d)
+{
+   return (uint32_t)(CLAMP((double)d, 0.0, 1.0) * 16777215.0 + 0.5);
+}
+
 /* copy a box between a depth (and stencil) resource and linear memory in
  * the resource's own format */
 void xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin,
