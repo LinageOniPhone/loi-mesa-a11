@@ -587,7 +587,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1 };
+   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1 };
    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
@@ -883,7 +883,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    const bool prim_ok = info->mode < MESA_PRIM_COUNT &&
                         (info->mode == MESA_PRIM_TRIANGLES ||
                          (ctx->vs->gl_nir && (prims[info->mode].min != 0)));
-   if (indirect || !prim_ok || info->instance_count > 1 ||
+   if (indirect || !prim_ok || (info->instance_count > 1 && !ctx->vs->gl_nir) ||
        info->primitive_restart || (info->index_size && !ctx->vs->gl_nir)) {
       mesa_loge("xdroid: draw not supported yet: indirect %d, mode %u, instances %u, restart %d, "
                 "indexed %u (indexed draws: OpenGL vertex shaders only)", indirect != NULL,
@@ -928,6 +928,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    uint64_t vs_code_va = ctx->vs->code ? ctx->vs->code->va : 0;
    unsigned vs_chunks = ctx->vs->chunks;
    uint8_t attrs[16 * 16] = {0};
+   unsigned divisor[16] = {0};   /* per-instance attributes' divisors */
    unsigned n = ctx->vs->gl_attribs;
    if (ctx->vs->gl_nir) {
       struct xd_vertex_layout vl;
@@ -953,8 +954,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
 
          vl.format[a] = (enum pipe_format)e->src_format;
          if (!xd_gl_vertex_format_supported(vl.format[a]) ||
-             e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource ||
-             e->instance_divisor) {
+             e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource) {
             mesa_loge("xdroid: vertex attribute %u (%s) not supported yet", a,
                       util_format_name(vl.format[a]));
             return;
@@ -962,6 +962,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
          if ((addr | stride) & 3)
             vl.unaligned |= 1u << a;
+         if (e->instance_divisor) {
+            vl.per_instance |= 1u << a;
+            divisor[a] = e->instance_divisor;
+         }
          if (xd_trace() && a == 0 && xd_resource(b->buffer.resource)->bo->map) {
             const float *f = (const float *)((const uint8_t *)xd_resource(b->buffer.resource)->bo->map +
                                              b->buffer_offset + e->src_offset +
@@ -1196,7 +1200,36 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
          d.sampler[t] = ctx->fs_samplers[t] ? ctx->fs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP;
       }
-      util_dynarray_append(&ctx->draws, struct xd_draw, d);
+      /* instances: a draw each until the draw command's instance count is
+       * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the
+       * per-instance attributes' rows in its push constants */
+      for (unsigned inst = 0; inst < info->instance_count; ++inst) {
+         struct xd_draw di = d;
+         if (inst + 1 < info->instance_count) {
+            /* every copy holds its own references (released per draw) */
+            for (unsigned t = 0; t < di.ntex; ++t)
+               if (di.tex[t])
+                  p_atomic_inc(&di.tex[t]->reference.count);
+            if (di.ib)
+               p_atomic_inc(&di.ib->reference.count);
+         }
+         if (ctx->vs->gl_nir) {
+            for (unsigned a = 0; a < n; ++a) {
+               if (!divisor[a])
+                  continue;
+               const uint32_t row = info->start_instance + inst / divisor[a];
+               memcpy(di.vcb.data + 16 + 16 * a + 12, &row, 4);
+            }
+            if (ctx->vs->ul.inst >= 0)
+               memcpy(di.vcb.data + ctx->vs->ul.inst, &inst, 4);
+         }
+         util_dynarray_append(&ctx->draws, struct xd_draw, di);
+      }
+      if (!info->instance_count) {
+         for (unsigned t = 0; t < d.ntex; ++t)
+            pipe_resource_reference(&d.tex[t], NULL);
+         pipe_resource_reference(&d.ib, NULL);
+      }
    }
 }
 

@@ -314,6 +314,9 @@ xd_init_caps(struct xd_screen *screen)
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
    caps->supported_prim_modes_with_restart = 0;
    caps->max_vertex_buffers = 16;
+   /* instancing: a draw per instance (xd_draw.c) */
+   caps->vs_instanceid = true;
+   caps->vertex_element_instance_divisor = true;
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as

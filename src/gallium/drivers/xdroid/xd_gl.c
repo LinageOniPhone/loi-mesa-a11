@@ -64,6 +64,8 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       ul->l.face = 1;   /* marked */
    if (intr->intrinsic == nir_intrinsic_load_ubo)
       ul->l.ubo_ptr = 1;   /* marked */
+   if (intr->intrinsic == nir_intrinsic_load_instance_id)
+      ul->l.inst = 1;      /* marked */
    if (intr->intrinsic != nir_intrinsic_load_uniform)
       return false;
    ul->size = MAX2(ul->size, uniform_end(intr, &direct));
@@ -88,7 +90,15 @@ xd_gl_uniform_layout(nir_shader *nir)
    ul.l.mem_ptr = 0;
    ul.l.face = 0;
    ul.l.ubo_ptr = 0;
+   ul.l.inst = 0;
    nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
+   /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
+   if (ul.l.inst) {
+      ul.l.inst = ul.l.base;
+      ul.l.base += 16;
+   } else {
+      ul.l.inst = -1;
+   }
    /* gl_FrontFacing: a word first */
    if (ul.l.face) {
       ul.l.face = ul.l.base;
@@ -128,6 +138,13 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def *x = nir_ixor(b, nir_b2i32(b, &intr->def), nir_iand_imm(b, w, XD_FACE_SWAP));
       nir_def *f = nir_ine_imm(b, nir_ior(b, x, nir_ushr_imm(b, w, 1)), 0);
       nir_def_rewrite_uses_after(&intr->def, f);
+      return true;
+   }
+   /* gl_InstanceID: the draw's (each instance is a draw of its own) */
+   if (intr->intrinsic == nir_intrinsic_load_instance_id && ul->l.inst >= 0) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
+                                                         .base = ul->l.inst, .range = 4));
       return true;
    }
    /* a uniform buffer: its address and size from the table, the offset
@@ -274,8 +291,12 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                           .range = 8);
    nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 + 16 * a + 8,
                                             .range = 4);
-   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, pulled_vertex(b, vl->index_size),
-                                                           stride)));
+   /* a per-instance attribute: the row the draw sets (instance / divisor) */
+   nir_def *row = vl->per_instance >> a & 1
+                     ? nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
+                                              .base = 16 + 16 * a + 12, .range = 4)
+                     : pulled_vertex(b, vl->index_size);
+   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, row, stride)));
    nir_def *c[4];
 
    assert(intr->def.bit_size == 32 && nir_src_as_uint(intr->src[0]) == 0);

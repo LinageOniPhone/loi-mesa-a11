@@ -28,6 +28,8 @@ struct xd_vertex_layout {
    bool points;                   /* a point draw: the vertex writes its size (1.0) */
    uint16_t unaligned;            /* attributes whose address or stride is not 4-byte
                                    * aligned: read byte by byte */
+   uint16_t per_instance;         /* attributes read per instance (a divisor): their row
+                                   * is the u32 at push 16 + 16 * i + 12, set per draw */
    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
                                    * VARYING_SLOT_VAR0): the vertex shader's others are
                                    * dropped */
@@ -68,6 +70,7 @@ struct xd_uniform_layout {
    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
    int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
+   int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
 };
 /* the uniform buffers' table in the pass's uniform memory: per constant
  * buffer index, its GPU address (u64) and size in bytes (u32), 16 bytes */
