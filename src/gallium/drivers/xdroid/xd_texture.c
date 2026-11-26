@@ -325,8 +325,14 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
    const uint64_t width = res->base.width0, height = res->base.height0;
 
    const bool cube = res->base.target == PIPE_TEXTURE_CUBE;
+   const bool layered = cube || res->base.target == PIPE_TEXTURE_2D_ARRAY ||
+                        res->base.target == PIPE_TEXTURE_3D;
+   /* the dimension (ImageStateEncoderGen3<G10>): 2 2D, 3 2D array, 5 3D,
+    * 6 cube */
+   const uint64_t dim = cube ? 6 : res->base.target == PIPE_TEXTURE_2D_ARRAY ? 3 :
+                        res->base.target == PIPE_TEXTURE_3D ? 5 : 2;
 
-   w[0] = (cube ? 6 : 2) | (res->twiddled || zs ? 1 << 3 : 0) | f->channels << 5 | f->type << 12 |
+   w[0] = dim | (res->twiddled || zs ? 1 << 3 : 0) | f->channels << 5 | f->type << 12 |
           (uint64_t)v->swizzle[0] << 15 | (uint64_t)v->swizzle[1] << 18 |
           (uint64_t)v->swizzle[2] << 21 | (uint64_t)v->swizzle[3] << 24 | (width - 1) << 27 |
           (height - 1) << 41 | (levels - 1) << 59 | (uint64_t)(levels > 1) << 63;
@@ -335,8 +341,11 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
     * BGRA8, 3 for R8 and RG8 (whose last channel is a colour too) */
    if (f->gamma)
       w[1] |= (uint64_t)(f->gamma == 3 ? 1 : 3) << 44;
-   if (cube && res->layer_stride >= 16384)
-      w[1] |= 1ull << 62; /* faces 16 KiB aligned */
+   if (layered && res->layer_stride >= 16384)
+      w[1] |= 1ull << 62; /* faces, layers, slices 16 KiB aligned */
+   /* 2D arrays and 3D textures: slices - 1 (twiddled) */
+   if (!cube && layered)
+      w[1] |= (uint64_t)((xd_tex_layers(res) - 1) & 0xffff) << 46;
    w[2] = 0;
    if (!res->twiddled && !zs) {
       w[1] |= (((uint64_t)res->stride << 42) + 0x3ffffc0000000000ull) & 0x3fffc00000000000ull;
@@ -397,6 +406,7 @@ xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum p
    struct xd_resource *res = xd_resource(pres);
 
    if (!res->twiddled || !res->bo->map || format != pres->format ||
+       pres->target == PIPE_TEXTURE_3D ||
        last_layer >= xd_tex_layers(res))
       return false;
    if (xd_draw_uses(xd_context(pctx), pres))

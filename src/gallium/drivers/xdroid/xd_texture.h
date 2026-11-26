@@ -13,6 +13,9 @@
 
 /* a sampled format: the image state's channels (bits 5-11, Asahi's codes)
  * and type (bits 12-14), bytes per texel */
+#define XD_MAX_LAYERS   256   /* 2D array layers */
+#define XD_MAX_3D_SIZE  256   /* 3D textures' width, height and depth */
+
 struct xd_tex_format {
    enum pipe_format format;
    uint8_t channels, type, bpp;
@@ -71,11 +74,19 @@ uint32_t xd_pdep(uint32_t v, uint32_t m);
 void xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *box,
                      uint8_t *lin, unsigned lin_stride, bool to_texture);
 
-/* a twiddled texture's layers: one per cube face */
+/* a twiddled texture's layers, each holding all its levels: one per cube
+ * face, 2D array layer, or 3D slice (docs/G10-GLES3-FACTS.md: the image
+ * state has no layer stride, slices are 128 bytes or 16 KiB aligned; for
+ * a mipmapped 3D texture this layout is a guess) */
 static inline unsigned
 xd_tex_layers(const struct xd_resource *res)
 {
-   return res->base.target == PIPE_TEXTURE_CUBE ? 6 : 1;
+   switch (res->base.target) {
+   case PIPE_TEXTURE_CUBE: return 6;
+   case PIPE_TEXTURE_2D_ARRAY: return MAX2(res->base.array_size, 1);
+   case PIPE_TEXTURE_3D: return MAX2(res->base.depth0, 1);
+   default: return 1;
+   }
 }
 
 /* the twiddled textures the render job can draw into (kernel patch 0039) */

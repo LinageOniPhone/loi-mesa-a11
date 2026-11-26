@@ -72,10 +72,18 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
 
    if (templ->target == PIPE_BUFFER) {
       size = templ->width0;
-   } else if (((templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1) ||
-               (templ->target == PIPE_TEXTURE_CUBE && templ->array_size == 6)) &&
+   } else if (((templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1 &&
+                templ->depth0 <= 1) ||
+               (templ->target == PIPE_TEXTURE_CUBE && templ->array_size == 6 &&
+                templ->depth0 <= 1) ||
+               /* 2D arrays and 3D textures (OpenGL ES 3.0): layers like cube
+                * faces; the image state's slice count has 16 bits */
+               (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->depth0 <= 1 &&
+                templ->array_size <= XD_MAX_LAYERS) ||
+               (templ->target == PIPE_TEXTURE_3D && templ->array_size <= 1 &&
+                templ->depth0 <= XD_MAX_3D_SIZE)) &&
               xd_twiddled_texture(templ) && templ->width0 <= 4096 && templ->height0 <= 4096 &&
-              templ->depth0 <= 1 && templ->nr_samples <= 1) {
+              templ->nr_samples <= 1) {
       size = 0; /* below: twiddled */
    } else if (templ->target == PIPE_TEXTURE_2D &&
               (xd_format_renderable(templ->format) ||
@@ -249,7 +257,8 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * that cannot be drawn into was taken for one, and its draws refused) */
    if ((bind & PIPE_BIND_RENDER_TARGET) && !xd_format_renderable(format))
       return false;
-   if (target == PIPE_TEXTURE_CUBE)
+   if (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_2D_ARRAY ||
+       target == PIPE_TEXTURE_3D)
       return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
              !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
    if (target != PIPE_TEXTURE_2D)
@@ -346,6 +355,9 @@ xd_init_caps(struct xd_screen *screen)
    caps->essl_feature_level = 100;
    caps->max_texture_2d_size = 4096;
    caps->max_texture_cube_levels = 13;
+   /* OpenGL ES 3.0's minimums (the image state's fields allow more) */
+   caps->max_texture_3d_levels = util_logbase2(XD_MAX_3D_SIZE) + 1;
+   caps->max_texture_array_layers = XD_MAX_LAYERS;
    caps->max_render_targets = 1;
    caps->max_viewports = 1;
    /* the rasterizer's vertex positions in 1/16 pixels (Rogue's, as Mesa's

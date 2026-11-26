@@ -127,6 +127,19 @@ struct xd_transfer {
    uint8_t *staging;
 };
 
+/* a box of layers between the texture and staging memory, layer by layer */
+static void
+xd_twiddled_copy_layers(struct xd_resource *res, unsigned level, const struct pipe_box *box,
+                        uint8_t *lin, unsigned stride, uintptr_t layer_stride, bool to_texture)
+{
+   for (int z = 0; z < MAX2(box->depth, 1); ++z) {
+      struct pipe_box b = *box;
+      b.z = box->z + z;
+      b.depth = 1;
+      xd_tex_copy_box(res, level, &b, lin + z * layer_stride, stride, to_texture);
+   }
+}
+
 static void *
 xd_twiddled_map(struct xd_resource *res, unsigned level, unsigned usage,
                 const struct pipe_box *box, struct pipe_transfer **out)
@@ -136,7 +149,9 @@ xd_twiddled_map(struct xd_resource *res, unsigned level, unsigned usage,
 
    if (!t)
       return NULL;
-   t->staging = malloc((size_t)box->width * box->height * bpp);
+   /* several layers (a 2D array's, a 3D texture's slices) at once: one
+    * staging image per layer, layer_stride apart */
+   t->staging = malloc((size_t)box->width * box->height * bpp * MAX2(box->depth, 1));
    if (!t->staging) {
       FREE(t);
       return NULL;
@@ -148,7 +163,8 @@ xd_twiddled_map(struct xd_resource *res, unsigned level, unsigned usage,
    t->base.stride = box->width * bpp;
    t->base.layer_stride = (uintptr_t)t->base.stride * box->height;
    if (usage & PIPE_MAP_READ)
-      xd_tex_copy_box(res, level, box, t->staging, t->base.stride, false);
+      xd_twiddled_copy_layers(res, level, box, t->staging, t->base.stride,
+                              t->base.layer_stride, false);
    *out = &t->base;
    return t->staging;
 }
@@ -157,8 +173,8 @@ static void
 xd_twiddled_unmap(struct xd_transfer *t)
 {
    if (t->base.usage & PIPE_MAP_WRITE)
-      xd_tex_copy_box(xd_resource(t->base.resource), t->base.level, &t->base.box, t->staging,
-                      t->base.stride, true);
+      xd_twiddled_copy_layers(xd_resource(t->base.resource), t->base.level, &t->base.box,
+                              t->staging, t->base.stride, t->base.layer_stride, true);
    free(t->staging);
 }
 
@@ -170,8 +186,11 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    struct xd_resource *res = xd_resource(pres);
    struct pipe_transfer *t;
 
-   if (box->depth > 1 || !res->bo->map)
+   if (!res->bo->map)
       return NULL; /* an imported buffer its exporter would not map */
+   /* several layers at once: twiddled textures only */
+   if (box->depth > 1 && !res->twiddled)
+      return NULL;
    /* queued renders that write it (a target) or read it run first */
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED) && xd_draw_uses(xd_context(pctx), pres))
       xd_draw_flush(xd_context(pctx));
@@ -180,7 +199,7 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
    /* a recorded pass that samples a texture, or renders into a target,
     * runs first; other uploads leave the pass (and its tile depth) alone */
    if (res->twiddled) {
-      if (level > pres->last_level || box->z >= (int)xd_tex_layers(res))
+      if (level > pres->last_level || box->z + MAX2(box->depth, 1) > (int)xd_tex_layers(res))
          return NULL;
       /* a pass that samples it runs before a write; one that renders into
        * it before any access */

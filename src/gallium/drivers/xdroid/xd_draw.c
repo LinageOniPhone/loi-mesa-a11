@@ -706,7 +706,8 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
    struct xd_sampler_view *v;
 
    if (!f || tex->target != templ->target ||
-       (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE) ||
+       (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE &&
+        tex->target != PIPE_TEXTURE_2D_ARRAY && tex->target != PIPE_TEXTURE_3D) ||
        (!zs && f->bpp != util_format_get_blocksize(tex->format)) ||
        (!zs && !res->twiddled && (res->stride & 15))) {
       mesa_loge("xdroid: a view of %s as %s (target %u) is not supported yet",
