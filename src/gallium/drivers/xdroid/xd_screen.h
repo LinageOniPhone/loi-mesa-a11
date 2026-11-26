@@ -68,6 +68,28 @@ xd_format_rt16(enum pipe_format f)
    case PIPE_FORMAT_B5G5R5A1_UNORM: return 6;
    case PIPE_FORMAT_R8_UNORM: return 7;
    case PIPE_FORMAT_A8_UNORM: return 7;
+   /* OpenGL ES 3.0's that fit four bytes (Mesa 0076): one byte (format 7),
+    * two (3, a 16-bit copy), four (2, RGBA8's byte order: bytes as they are) */
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_SINT: return 7;
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_SINT: return 3;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10X2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_SINT: return 2;
    default: return 0;
    }
 }

@@ -1619,8 +1619,8 @@ xd_draw_flush(struct xd_context *ctx)
       /* a 16-bit packed target: the clear colour as the pixel's two bytes
        * in the tile (xd_gl.c) */
       if (ctx->clear && xd_format_rt16(ctx->target->format)) {
-         const float c[4] = { uif(ctx->clear_rgba[0]), uif(ctx->clear_rgba[1]),
-                              uif(ctx->clear_rgba[2]), uif(ctx->clear_rgba[3]) };
+         const uint32_t c[4] = { ctx->clear_rgba[0], ctx->clear_rgba[1], ctx->clear_rgba[2],
+                                 ctx->clear_rgba[3] };
          xd_gl_pack16_clear(ctx->target->format, c, r.clear_rgba);
       }
       /* a twiddled texture: its level (and cube face), RGBA8 or BGRA8 */

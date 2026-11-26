@@ -53,7 +53,7 @@ struct xd_blend_key {
 #define XD_TILE_PACK16 3
 
 /* a 16-bit packed format's clear colour as the two bytes in the tile */
-void xd_gl_pack16_clear(enum pipe_format f, const float rgba[4], uint32_t out[4]);
+void xd_gl_pack16_clear(enum pipe_format f, const uint32_t raw[4], uint32_t out[4]);
 
 /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
 void xd_gl_normalize(struct nir_shader *nir);
