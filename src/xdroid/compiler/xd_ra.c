@@ -114,11 +114,14 @@ struct interval {
 /* Does putting v at halves h..h+need-1 collide with a pinned value whose
  * interval overlaps v's (touching ends allowed, as for other values)? */
 static bool
-pinned_conflict(struct xd_shader *s, const struct interval *iv, unsigned v, unsigned h,
-                unsigned need)
+pinned_conflict(struct xd_shader *s, const struct interval *iv, const unsigned *pinned,
+                unsigned npinned, unsigned v, unsigned h, unsigned need)
 {
-   for (unsigned w = 0; w < s->nr_ssa; ++w) {
-      if (w == v || s->ssa_fixed[w] < 0 || iv[w].start < 0)
+   /* the pinned values, listed once per attempt: a handful, where scanning
+    * every value for each candidate half made large shaders take minutes */
+   for (unsigned i = 0; i < npinned; ++i) {
+      unsigned w = pinned[i];
+      if (w == v)
          continue;
       unsigned f = s->ssa_fixed[w], fn = halves(s->ssa_bits[w]);
       if (f + fn <= h || h + need <= f)
@@ -249,6 +252,10 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
    int owner_end[XD_NUM_HALVES];
    bool owner_multi[XD_NUM_HALVES];
    int failed = ok ? -1 : -2;
+   unsigned *pinned = malloc((s->nr_ssa + 1) * sizeof(unsigned)), npinned = 0;
+   for (unsigned w = 0; w < s->nr_ssa; ++w)
+      if (s->ssa_fixed[w] >= 0 && iv[w].start >= 0)
+         pinned[npinned++] = w;
    for (unsigned pass = 0; pass < 3 && ok; ++pass) {
       memset(highlow, 0, (n + 1) * sizeof(int));
       bool done = true;
@@ -288,11 +295,13 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
          for (unsigned n = 0, h = start; n < 2 && found == ~0u; ++n, h = first) {
             unsigned end = n == 0 ? limit : start;
             for (; h + need <= end; h += align) {
-               bool free_ = !pinned_conflict(s, iv, v, h, need);
+               bool free_ = true;
                for (unsigned j = 0; j < need && free_; ++j)
                   free_ = owner_end[h + j] < iv[v].start ||
                           (owner_end[h + j] == iv[v].start && !owner_multi[h + j] &&
                            !iv[v].multi);
+               if (free_)
+                  free_ = !pinned_conflict(s, iv, pinned, npinned, v, h, need);
                if (free_) {
                   found = h;
                   break;
@@ -321,6 +330,7 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
 
    *ivp = iv;
    *max_half_out = max_half;
+   free(pinned);
    free(lowonly);
    free(highlow);
    free(order);
