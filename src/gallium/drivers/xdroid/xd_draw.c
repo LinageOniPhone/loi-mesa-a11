@@ -48,6 +48,7 @@
 #include "util/log.h"
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
+#include "util/u_prim_restart.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/format/u_format.h"
@@ -854,6 +855,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
               num_draws ? draws[0].count : 0);
    if (!ctx->vs || !ctx->fs || !ctx->target)
       return;
+   /* primitive restart (GLES 3: the fixed index): the index list split on
+    * the CPU into draws without it, until the hardware's is known
+    * (docs/MESA-G10.md "OpenGL ES 3.0") */
+   if (info->primitive_restart && info->index_size && !indirect) {
+      for (unsigned i = 0; i < num_draws; ++i)
+         util_draw_vbo_without_prim_restart(pctx, info, drawid_offset + i, NULL, &draws[i]);
+      return;
+   }
    /*
     * The tiler's parameter memory (48 MiB) holds a pass's vertices and tile
     * lists; past it the tiler stalls (the render job sets up no partial

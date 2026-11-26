@@ -312,7 +312,10 @@ xd_init_caps(struct xd_screen *screen)
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
-   caps->supported_prim_modes_with_restart = 0;
+   /* primitive restart: split on the CPU (xd_draw.c) */
+   caps->supported_prim_modes_with_restart = caps->supported_prim_modes;
+   caps->primitive_restart = true;
+   caps->primitive_restart_fixed_index = true;
    caps->max_vertex_buffers = 16;
    /* instancing: a draw per instance (xd_draw.c) */
    caps->vs_instanceid = true;
