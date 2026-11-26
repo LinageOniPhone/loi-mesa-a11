@@ -69,6 +69,71 @@ static const struct xd_tex_format formats[] = {
    { PIPE_FORMAT_I8_UNORM, 0x00, 0, 1 },
    { PIPE_FORMAT_R8G8_UNORM, 0x0a, 0, 2 },
    { PIPE_FORMAT_L8A8_UNORM, 0x0a, 0, 2 },
+   /* OpenGL ES 3.0's formats (docs/G10-GLES3-FACTS.md: AGXMetalA11's
+    * TextureFormatTable, type 0 unorm, 1 snorm, 2 uint, 3 sint, 4 float) */
+   { PIPE_FORMAT_R8_SNORM, 0x00, 1, 1 },
+   { PIPE_FORMAT_R8G8_SNORM, 0x0a, 1, 2 },
+   { PIPE_FORMAT_R8G8B8A8_SNORM, 0x28, 1, 4 },
+   { PIPE_FORMAT_R8G8B8X8_SNORM, 0x28, 1, 4 },
+   { PIPE_FORMAT_R8_UINT, 0x00, 2, 1 },
+   { PIPE_FORMAT_R8_SINT, 0x00, 3, 1 },
+   { PIPE_FORMAT_R8G8_UINT, 0x0a, 2, 2 },
+   { PIPE_FORMAT_R8G8_SINT, 0x0a, 3, 2 },
+   { PIPE_FORMAT_R8G8B8A8_UINT, 0x28, 2, 4 },
+   { PIPE_FORMAT_R8G8B8A8_SINT, 0x28, 3, 4 },
+   { PIPE_FORMAT_R8G8B8X8_UINT, 0x28, 2, 4 },
+   { PIPE_FORMAT_R8G8B8X8_SINT, 0x28, 3, 4 },
+   { PIPE_FORMAT_R16_UNORM, 0x09, 0, 2 },
+   { PIPE_FORMAT_R16_SNORM, 0x09, 1, 2 },
+   { PIPE_FORMAT_R16_UINT, 0x09, 2, 2 },
+   { PIPE_FORMAT_R16_SINT, 0x09, 3, 2 },
+   { PIPE_FORMAT_R16_FLOAT, 0x09, 4, 2 },
+   { PIPE_FORMAT_A16_FLOAT, 0x09, 4, 2 },
+   { PIPE_FORMAT_L16_FLOAT, 0x09, 4, 2 },
+   { PIPE_FORMAT_I16_FLOAT, 0x09, 4, 2 },
+   { PIPE_FORMAT_R16G16_UNORM, 0x23, 0, 4 },
+   { PIPE_FORMAT_R16G16_SNORM, 0x23, 1, 4 },
+   { PIPE_FORMAT_R16G16_UINT, 0x23, 2, 4 },
+   { PIPE_FORMAT_R16G16_SINT, 0x23, 3, 4 },
+   { PIPE_FORMAT_R16G16_FLOAT, 0x23, 4, 4 },
+   { PIPE_FORMAT_L16A16_FLOAT, 0x23, 4, 4 },
+   { PIPE_FORMAT_R16G16B16A16_UNORM, 0x32, 0, 8 },
+   { PIPE_FORMAT_R16G16B16A16_SNORM, 0x32, 1, 8 },
+   { PIPE_FORMAT_R16G16B16A16_UINT, 0x32, 2, 8 },
+   { PIPE_FORMAT_R16G16B16A16_SINT, 0x32, 3, 8 },
+   { PIPE_FORMAT_R16G16B16A16_FLOAT, 0x32, 4, 8 },
+   { PIPE_FORMAT_R16G16B16X16_FLOAT, 0x32, 4, 8 },
+   { PIPE_FORMAT_R16G16B16X16_UINT, 0x32, 2, 8 },
+   { PIPE_FORMAT_R16G16B16X16_SINT, 0x32, 3, 8 },
+   { PIPE_FORMAT_R32_UINT, 0x21, 2, 4 },
+   { PIPE_FORMAT_R32_SINT, 0x21, 3, 4 },
+   { PIPE_FORMAT_R32_FLOAT, 0x21, 4, 4 },
+   { PIPE_FORMAT_A32_FLOAT, 0x21, 4, 4 },
+   { PIPE_FORMAT_L32_FLOAT, 0x21, 4, 4 },
+   { PIPE_FORMAT_I32_FLOAT, 0x21, 4, 4 },
+   { PIPE_FORMAT_R32G32_UINT, 0x31, 2, 8 },
+   { PIPE_FORMAT_R32G32_SINT, 0x31, 3, 8 },
+   { PIPE_FORMAT_R32G32_FLOAT, 0x31, 4, 8 },
+   { PIPE_FORMAT_L32A32_FLOAT, 0x31, 4, 8 },
+   { PIPE_FORMAT_R32G32B32A32_UINT, 0x38, 2, 16 },
+   { PIPE_FORMAT_R32G32B32A32_SINT, 0x38, 3, 16 },
+   { PIPE_FORMAT_R32G32B32A32_FLOAT, 0x38, 4, 16 },
+   { PIPE_FORMAT_R32G32B32X32_FLOAT, 0x38, 4, 16 },
+   { PIPE_FORMAT_R32G32B32X32_UINT, 0x38, 2, 16 },
+   { PIPE_FORMAT_R32G32B32X32_SINT, 0x38, 3, 16 },
+   { PIPE_FORMAT_R10G10B10A2_UNORM, 0x26, 0, 4 },
+   { PIPE_FORMAT_R10G10B10X2_UNORM, 0x26, 0, 4 },
+   { PIPE_FORMAT_B10G10R10A2_UNORM, 0x26, 0, 4 },
+   { PIPE_FORMAT_R10G10B10A2_UINT, 0x26, 2, 4 },
+   { PIPE_FORMAT_R11G11B10_FLOAT, 0x25, 4, 4 },
+   { PIPE_FORMAT_R9G9B9E5_FLOAT, 0x27, 4, 4 },
+   /* sRGB: the linear format's code and the image state's gamma bits */
+   { PIPE_FORMAT_R8G8B8A8_SRGB, 0x28, 0, 4, 3 },
+   { PIPE_FORMAT_R8G8B8X8_SRGB, 0x28, 0, 4, 3 },
+   { PIPE_FORMAT_B8G8R8A8_SRGB, 0x28, 0, 4, 3 },
+   { PIPE_FORMAT_B8G8R8X8_SRGB, 0x28, 0, 4, 3 },
+   { PIPE_FORMAT_R8_SRGB, 0x00, 0, 1, 1 },
+   { PIPE_FORMAT_R8G8_SRGB, 0x0a, 0, 2, 2 },
 };
 
 const struct xd_tex_format *
@@ -266,6 +331,10 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
           (uint64_t)v->swizzle[2] << 21 | (uint64_t)v->swizzle[3] << 24 | (width - 1) << 27 |
           (height - 1) << 41 | (levels - 1) << 59 | (uint64_t)(levels > 1) << 63;
    w[1] = (res->bo->va >> 2) & 0x3ffffffffcull;
+   /* sRGB decode (ImageStateEncoderGen3<G10>): bits 44-45 = 1 for RGBA8 and
+    * BGRA8, 3 for R8 and RG8 (whose last channel is a colour too) */
+   if (f->gamma)
+      w[1] |= (uint64_t)(f->gamma == 3 ? 1 : 3) << 44;
    if (cube && res->layer_stride >= 16384)
       w[1] |= 1ull << 62; /* faces 16 KiB aligned */
    w[2] = 0;

@@ -16,6 +16,7 @@
 struct xd_tex_format {
    enum pipe_format format;
    uint8_t channels, type, bpp;
+   uint8_t gamma;   /* sRGB: AGXMetalA11's gamma code (1 R8, 2 RG8, 3 RGBA8/BGRA8), else 0 */
 };
 
 const struct xd_tex_format *xd_tex_format(enum pipe_format f);

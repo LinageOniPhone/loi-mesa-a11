@@ -335,6 +335,10 @@ xd_init_caps(struct xd_screen *screen)
    caps->dmabuf = DRM_PRIME_CAP_IMPORT; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
    /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
    caps->npot_textures = true;
+   /* half floats filter, 32-bit floats do not (AGXMetalA11's
+    * isFloat32FilteringSupported is 0) */
+   caps->texture_half_float_linear = true;
+   caps->texture_float_linear = false;
    caps->generate_mipmap = true; /* on the CPU (xd_texture.c) */
    caps->blend_equation_separate = true;
    caps->glsl_feature_level = 120;
