@@ -1960,7 +1960,9 @@ select_tex(struct isel *c, nir_tex_instr *tex)
    unsigned ngrad = 0;
    if (dxi >= 0 || dyi >= 0) {
       ngrad = 2 * nir_src_num_components(tex->src[dxi].src);
-      if (dxi < 0 || dyi < 0 || dim == 0 || tex->is_array || ngrad != 2 * nc) {
+      /* 2D arrays alike: Apple's gradient2d on a texture2d_array is the
+       * array sample (a1) with the same x and y gradients */
+      if (dxi < 0 || dyi < 0 || dim == 0 || ngrad != 2 * nc) {
          fail(c, user, "texture gradients");
          return;
       }

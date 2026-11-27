@@ -98,6 +98,75 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * come from a copy in memory, its address pushed first (mem_ptr), the
  * uniforms after it. The same for every variant of a shader.
  */
+/* the texture unit a texture instruction reads */
+static int
+tex_unit(const nir_tex_instr *tex)
+{
+   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (ti >= 0) {
+      nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[ti].src));
+      return var ? (int)var->data.binding : -1;
+   }
+   return (int)tex->texture_index;
+}
+
+/* the texture units whose size the shader asks for: 1 + the highest */
+static unsigned
+tex_query_units(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels) {
+               int u = tex_unit(tex);
+               if (u >= 0)
+                  n = MAX2(n, (unsigned)u + 1);
+            }
+         }
+   return n;
+}
+
+/* textureSize and textureQueryLevels: from the block the draw fills
+ * (xd_uniform_layout's texq: the view's sizes at its base level) */
+static bool
+lower_tex_query(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct xd_uniform_layout *l = data;
+
+   if (instr->type != nir_instr_type_tex || l->texq < 0)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
+      return false;
+   int u = tex_unit(tex);
+   if (u < 0 || (unsigned)u >= l->ntexq)
+      return false;
+   const unsigned base = l->texq + 16 * u;
+   b->cursor = nir_before_instr(instr);
+   nir_def *res;
+   if (tex->op == nir_texop_query_levels) {
+      res = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = base + 12, .range = 4);
+   } else {
+      int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      nir_def *lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
+      nir_def *c[4];
+      const unsigned n = tex->def.num_components;
+      for (unsigned i = 0; i < n; ++i) {
+         c[i] = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = base + 4 * i,
+                                       .range = 4);
+         if (!(tex->is_array && i == n - 1))   /* layers do not shrink */
+            c[i] = nir_umax(b, nir_ushr(b, c[i], lod), nir_imm_int(b, 1));
+      }
+      res = nir_vec(b, c, n);
+   }
+   nir_def_replace(&tex->def, res);
+   return true;
+}
+
 struct xd_uniform_layout
 xd_gl_uniform_layout(nir_shader *nir)
 {
@@ -115,6 +184,14 @@ xd_gl_uniform_layout(nir_shader *nir)
       ul.l.base += XD_XFB_BLOCK;
    } else {
       ul.l.xfb = -1;
+   }
+   /* texture sizes (textureSize), 16 bytes per unit */
+   ul.l.ntexq = tex_query_units(nir);
+   if (ul.l.ntexq) {
+      ul.l.texq = ul.l.base;
+      ul.l.base += 16 * ul.l.ntexq;
+   } else {
+      ul.l.texq = -1;
    }
    /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
    if (ul.l.inst) {
@@ -970,6 +1047,8 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
                (void *)vl);
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_tex_query, nir_metadata_control_flow,
+            &ul.l);
    /* transform feedback: before outputs are dropped and z moves */
    if (nir->info.stage == MESA_SHADER_VERTEX && vl && vl->xfb)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_xfb, nir_metadata_control_flow, &ul.l);

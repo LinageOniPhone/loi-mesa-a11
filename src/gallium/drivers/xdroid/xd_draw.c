@@ -605,7 +605,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
                    BITFIELD64_BIT(FRAG_RESULT_DEPTH));
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1 };
+   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1, -1, 0 };
    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
@@ -739,8 +739,6 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
                 util_format_name(tex->format), util_format_name(templ->format), templ->target);
       return NULL;
    }
-   if (templ->u.tex.first_level)
-      mesa_logw("xdroid: views from level %u: level 0 used", templ->u.tex.first_level);
    v = CALLOC_STRUCT(xd_sampler_view);
    if (!v)
       return NULL;
@@ -1386,6 +1384,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
        * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
        * with counter-clockwise fronts (xd_create_rasterizer_state);
        * points and lines are front */
+      /* textureSize: the views' sizes from their base levels */
+      for (unsigned t = 0; t < ctx->fs->ul.ntexq && ctx->fs->ul.texq >= 0; ++t) {
+         uint32_t sz[4] = { 0 };
+         if (t < XD_MAX_TEXTURES && ctx->fs_views[t])
+            xd_view_size((struct xd_sampler_view *)ctx->fs_views[t], sz);
+         memcpy(d.fcb.data + ctx->fs->ul.texq + 16 * t, sz, 16);
+         d.fcb.size = MAX2(d.fcb.size, (unsigned)ctx->fs->ul.texq + 16 * (t + 1));
+      }
       if (ctx->fs->ul.face >= 0) {
          const uint32_t w = prims[info->mode].obj ? XD_FACE_ALWAYS
                                                   : ctx->front_ccw ? XD_FACE_SWAP : 0;
@@ -1426,7 +1432,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
             xd_zs_materialize(xd_resource(tex));
          pipe_resource_reference(&d.tex[t], tex);
          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
-         d.sampler[t] = ctx->fs_samplers[t] ? ctx->fs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP;
+         d.sampler[t] = xd_sampler_levels((struct xd_sampler_view *)ctx->fs_views[t],
+                                          ctx->fs_samplers[t] ? ctx->fs_samplers[t]
+                                                              : XD_SAMPLER_NEAREST_CLAMP);
       }
       /* instances: a draw each until the draw command's instance count is
        * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the

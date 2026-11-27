@@ -126,6 +126,8 @@ struct xd_sampler_view {
 
 /* the image state (24 bytes) of a view */
 void xd_image_state(const struct xd_sampler_view *v, uint64_t w[3]);
+void xd_view_size(const struct xd_sampler_view *v, uint32_t out[4]);
+uint64_t xd_sampler_levels(const struct xd_sampler_view *v, uint64_t w);
 
 /* the sampler word */
 uint64_t xd_sampler_word(const struct pipe_sampler_state *ss);

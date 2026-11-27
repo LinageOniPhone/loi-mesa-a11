@@ -75,6 +75,10 @@ struct xd_uniform_layout {
    int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
    int xfb;         /* push offset of the transform feedback block, or -1: a shader
                      * that captures outputs (XD_XFB_*) */
+   int texq;        /* push offset of the texture sizes, or -1: per texture unit t at
+                     * texq + 16 t, the view's width, height, depth or layers, levels
+                     * from its base level (textureSize) */
+   unsigned ntexq;  /* ... how many units */
 };
 
 /*

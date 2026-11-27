@@ -340,8 +340,18 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
    /* the depth plane: 2D depth textures (layered ones are twiddled) */
    const bool zs = xd_format_depth(res->base.format) && !res->twiddled;
    const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(v->base.format);
-   const uint64_t levels = res->twiddled ? res->base.last_level + 1 : 1;
-   const uint64_t width = res->base.width0, height = res->base.height0;
+   /* 2D textures from the view's base level (GL's TEXTURE_BASE_LEVEL) to
+    * its last (MAX_LEVEL): that level's address and size, the levels after
+    * it (a level's place follows from the sizes before it). Layered ones
+    * keep the whole chain (the hardware finds the layers from it): their
+    * levels are clamped in the sampler word instead (xd_sampler_levels) */
+   const bool layered_tex = res->base.target != PIPE_TEXTURE_2D;
+   const unsigned bl = res->twiddled && !layered_tex
+                          ? MIN2(v->base.u.tex.first_level, res->base.last_level) : 0;
+   const unsigned ll = layered_tex ? res->base.last_level
+                                   : MAX2(MIN2(v->base.u.tex.last_level, res->base.last_level), bl);
+   const uint64_t levels = res->twiddled ? ll - bl + 1 : 1;
+   const uint64_t width = u_minify(res->base.width0, bl), height = u_minify(res->base.height0, bl);
 
    const bool cube = res->base.target == PIPE_TEXTURE_CUBE;
    const bool layered = cube || res->base.target == PIPE_TEXTURE_2D_ARRAY ||
@@ -355,7 +365,7 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
           (uint64_t)v->swizzle[0] << 15 | (uint64_t)v->swizzle[1] << 18 |
           (uint64_t)v->swizzle[2] << 21 | (uint64_t)v->swizzle[3] << 24 | (width - 1) << 27 |
           (height - 1) << 41 | (levels - 1) << 59 | (uint64_t)(levels > 1) << 63;
-   w[1] = (res->bo->va >> 2) & 0x3ffffffffcull;
+   w[1] = ((res->bo->va + (bl ? res->level_offset[bl] : 0)) >> 2) & 0x3ffffffffcull;
    /* sRGB decode (ImageStateEncoderGen3<G10>): bits 44-45 = 1 for RGBA8 and
     * BGRA8, 3 for R8 and RG8 (whose last channel is a colour too) */
    if (f->gamma)
@@ -371,6 +381,40 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
       w[1] |= 1ull << 63;
       w[2] = ((uint64_t)res->stride * height) >> 4;
    }
+}
+
+/* A layered view's levels (its image state has the whole chain): GL's
+ * lod clamp, relative to the base level, made absolute and limited to the
+ * view's levels in the sampler word's min/max lod (bits 0-9, 10-19, in
+ * 64ths). Only with a mip filter (without, the hardware samples level 0). */
+uint64_t
+xd_sampler_levels(const struct xd_sampler_view *v, uint64_t w)
+{
+   const struct xd_resource *res = xd_resource(v->base.texture);
+   const unsigned b = MIN2(v->base.u.tex.first_level, res->base.last_level);
+   const unsigned l = MAX2(MIN2(v->base.u.tex.last_level, res->base.last_level), b);
+
+   if (res->base.target == PIPE_TEXTURE_2D || !res->twiddled || !(w & (3ull << 27)) ||
+       (b == 0 && l == res->base.last_level))
+      return w;
+   const uint64_t lo = MIN2((w & 0x3ff) + 64 * b, 64 * l), hi = MIN2((w >> 10 & 0x3ff) + 64 * b, 64 * l);
+   return (w & ~0xfffffull) | lo | MAX2(hi, lo) << 10;
+}
+
+/* textureSize's block for the view (xd_uniform_layout's texq): width,
+ * height, depth or layers at the base level, the levels from it */
+void
+xd_view_size(const struct xd_sampler_view *v, uint32_t out[4])
+{
+   const struct xd_resource *res = xd_resource(v->base.texture);
+   const unsigned bl = res->twiddled ? MIN2(v->base.u.tex.first_level, res->base.last_level) : 0;
+   const unsigned ll = MAX2(MIN2(v->base.u.tex.last_level, res->base.last_level), bl);
+
+   out[0] = u_minify(res->base.width0, bl);
+   out[1] = u_minify(res->base.height0, bl);
+   out[2] = res->base.target == PIPE_TEXTURE_3D ? u_minify(res->base.depth0, bl)
+                                                : res->base.array_size;
+   out[3] = ll - bl + 1;
 }
 
 static uint64_t
