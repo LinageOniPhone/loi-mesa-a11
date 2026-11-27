@@ -12,7 +12,7 @@
 
 struct nir_shader;
 
-#define XD_GL_MAX_VARYINGS 8
+#define XD_GL_MAX_VARYINGS 16
 /* constant buffers per stage: 0 the default uniform block, 1-12 uniform
  * buffers (OpenGL ES 3.0's minimum of 12 blocks per stage) */
 #define XD_MAX_UBOS 13

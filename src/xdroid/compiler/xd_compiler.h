@@ -82,6 +82,8 @@ enum xd_op {
    /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
    XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
    XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
+   XD_OP_ST_VAR_FENCE, /* 08 00, before the first output to slot 32 and to 64
+                        * (Apple's, between the outputs sorted by slot) */
    XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32- or 16-bit
                     * components: format); mode 0 perspective (51), 1 linear
                     * (11, z), 2 flat (91); tt = centroid 02 / sample 01 */

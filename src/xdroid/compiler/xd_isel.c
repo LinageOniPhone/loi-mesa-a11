@@ -635,9 +635,11 @@ select_alu(struct isel *c, nir_alu_instr *alu)
       return;
    }
    case nir_op_b2f32:
-   case nir_op_b2i32: {
+   case nir_op_b2i32:
+   case nir_op_b2b32: { /* a 32-bit boolean: 0 or ~0 (a bool in a struct varying) */
       bool f = alu->op == nir_op_b2f32;
-      struct val one = {.kind = VAL_CONST, .bits = 32, .value = f ? 0x3f800000 : 1,
+      struct val one = {.kind = VAL_CONST, .bits = 32,
+                        .value = f ? 0x3f800000 : alu->op == nir_op_b2b32 ? 0xffffffff : 1,
                         .moved = -1};
       struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
       set_ssa(c, def, emit_select(c, srcv, &one, &zero, 32, user));
@@ -2248,6 +2250,54 @@ xd_select(nir_shader *nir, struct xd_shader *s)
             last = I;
       if (last)
          last->last = true;
+   }
+   if (c.stage == MESA_SHADER_VERTEX && !c.failed) {
+      /* past 32 output slots, Apple's programs store the outputs in slot
+       * order and put 08 00 before the first store to slot 32 and to 64
+       * (its compiler's output for 8 to 20 vec4 varyings, 2026-11-27). The
+       * stores are the program's last instructions (outputs lowered to
+       * temporaries): sorted, they move after the rest, before allocation */
+      struct xd_ins *ins = util_dynarray_begin(&s->ins);
+      const unsigned n = util_dynarray_num_elements(&s->ins, struct xd_ins);
+      unsigned nst = 0, last_cf = 0, first_st = n;
+      bool past32 = false;
+      for (unsigned i = 0; i < n; ++i) {
+         if (ins[i].op == XD_OP_MASK || ins[i].op == XD_OP_JMP_ANY ||
+             ins[i].op == XD_OP_JMP_NONE || ins[i].op == XD_OP_LABEL)
+            last_cf = i + 1;
+         if (ins[i].op == XD_OP_ST_VAR) {
+            first_st = MIN2(first_st, i);
+            past32 |= ins[i].slot >= 32;
+            nst++;
+         }
+      }
+      if (past32 && first_st < last_cf) {
+         fail(&c, NULL, "vertex outputs past slot 31 inside control flow");
+      } else if (past32) {
+         struct xd_ins *st = malloc(nst * sizeof(*st));
+         unsigned j = 0, k = 0;
+         for (unsigned i = 0; i < n; ++i) {
+            if (ins[i].op == XD_OP_ST_VAR)
+               st[k++] = ins[i];
+            else
+               ins[j++] = ins[i];
+         }
+         for (unsigned a = 1; a < nst; ++a)        /* insertion sort by slot */
+            for (unsigned b = a; b > 0 && st[b - 1].slot > st[b].slot; --b) {
+               struct xd_ins t = st[b];
+               st[b] = st[b - 1];
+               st[b - 1] = t;
+            }
+         s->ins.size = j * sizeof(struct xd_ins);
+         for (unsigned a = 0; a < nst; ++a) {
+            if (a && st[a - 1].slot / 32 != st[a].slot / 32) {
+               struct xd_ins f = {.op = XD_OP_ST_VAR_FENCE};
+               util_dynarray_append(&s->ins, struct xd_ins, f);
+            }
+            util_dynarray_append(&s->ins, struct xd_ins, st[a]);
+         }
+         free(st);
+      }
    }
    if (c.stage == MESA_SHADER_VERTEX) {
       /* bit 7 on the last output */

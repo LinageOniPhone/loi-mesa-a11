@@ -16,7 +16,7 @@
 #define XD_CB0_MAX     4096 /* a stage's uniforms (GLES 2: 128 vec4 vertex, 16 fragment) */
 #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
 #define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
-#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 3 + 8 words (xd_draw.c USC_PER_DRAW) */
+#define XD_MAX_VARYINGS 16 /* the varying table: 3 copies of 4 + 16 words (xd_draw.c USC_PER_DRAW) */
 
 struct xd_cb {
    uint8_t data[XD_CB0_MAX];
@@ -74,7 +74,7 @@ struct xd_context {
    bool clear;
    uint32_t clear_rgba[4];
    struct util_dynarray draws;      /* struct xd_draw */
-   unsigned pass_vertices;          /* the recorded draws' vertices (XD_PASS_VERTICES) */
+   uint64_t pass_vertices;          /* the recorded draws' vertex output words (XD_PASS_WORDS) */
    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
    struct util_dynarray pass_writes; /* struct pipe_resource *: buffers they write
                                       * (transform feedback), also in pass_bufs */

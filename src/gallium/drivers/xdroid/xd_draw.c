@@ -136,9 +136,10 @@ struct xd_draw {
 };
 
 /* iOS's sampler for the lab's textures (nearest, clamp) */
-/* vertices per render pass (xd_draw_vbo): at about 64 bytes of parameter
- * memory each with their tile lists, well inside the tiler's 48 MiB */
-#define XD_PASS_VERTICES (256 * 1024)
+/* vertex output words per render pass (xd_draw_vbo; a vertex counts at
+ * least 16, the 64 bytes of parameter memory the budget was set for with
+ * their tile lists): 256 Ki such vertices, well inside the tiler's 48 MiB */
+#define XD_PASS_WORDS (256 * 1024 * 16)
 
 #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
 
@@ -961,14 +962,17 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
     * lists; past it the tiler stalls (the render job sets up no partial
     * renders): Skia's longpathdash GM, 1025 draws and 4.7 million vertices
     * in one pass, hung the GPU. A pass ends before a draw would take it past
-    * XD_PASS_VERTICES; the next one loads the target, depth and stencil.
+    * XD_PASS_WORDS of vertex outputs (position, the varyings, a point
+    * size: 16 vec4 varyings make a vertex 69 words); the next one loads the
+    * target, depth and stencil.
     */
-   unsigned nverts = 0;
+   uint64_t nwords = 0;
    for (unsigned i = 0; i < num_draws; ++i)
-      nverts += draws[i].count;
-   if (ctx->draws.size && ctx->pass_vertices + nverts > XD_PASS_VERTICES)
+      nwords += draws[i].count;
+   nwords *= MAX2(16, 5 + (ctx->fs ? ctx->fs->nvary : 0));
+   if (ctx->draws.size && ctx->pass_vertices + nwords > XD_PASS_WORDS)
       xd_draw_flush(ctx);
-   ctx->pass_vertices += nverts;
+   ctx->pass_vertices += nwords;
    /*
     * The primitive (Rogue's VDM topology in the index list, bits 8-11, and
     * ISPA's object type, bits 28-31, as Mesa's PowerVR driver sets them:
@@ -1397,8 +1401,8 @@ put64(uint8_t *p, uint64_t v)
    memcpy(p, &v, 8);
 }
 
-#define USC_PER_DRAW   0x140 /* vertex state program, fragment state program, varying block
-                               * (3 copies of up to 1 + w + z + 8 words) */
+#define USC_PER_DRAW   0x180 /* vertex state program, fragment state program, varying block
+                               * (3 copies of up to 1 + w + z + 16 + sprite words) */
 #define PPP_PER_DRAW   0x800 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
                               * texture states (0x500, 24 bytes each) and samplers (0x680,
                               * 8 bytes each) */
@@ -1678,6 +1682,7 @@ xd_draw_flush(struct xd_context *ctx)
        * entries (iOS's 2 with one varying; a fixed 2 fails with eight) */
       const bool table = nv || dr->fs->pntc || dr->fs->frag_z || dr->fs->reads_w;
       unsigned vt_words = table ? put_varying_table(u + 0x80, dr->fs) : 0;
+      assert(0x80 + 3 * 4 * vt_words <= USC_PER_DRAW);
       uint32_t vt = varying + (dr->flat_last ? 2 * 4 * vt_words : 0);
       if (xd_trace() && nv) {
          fprintf(stderr, "xdroid: varying table at %#x (copy at %#x), %u words, counts %#x:",

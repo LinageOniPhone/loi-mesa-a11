@@ -95,6 +95,8 @@ high_ok(const struct xd_ins *I)
    case XD_OP_MOV:
    case XD_OP_LOAD:
    case XD_OP_STORE:
+   case XD_OP_ST_VAR:   /* their extension bits: register bits 7:6 */
+   case XD_OP_LD_VAR:
       return true;
    case XD_OP_IADD:
       return !I->b_sext;

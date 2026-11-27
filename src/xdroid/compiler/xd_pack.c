@@ -251,11 +251,15 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
 
       case XD_OP_ST_VAR: {
          /* 01 RR SS 80: the register (32-bit), slot | 0x40, bit 7 of byte 0
-          * on the last output (Apple: 81 09 45 80) */
+          * on the last output (Apple: 81 09 45 80); byte 3: the register's
+          * bits 7:6 (bits 24-25) and the slot's bit 6 (bit 26), as Apple's
+          * 20 vec4 outputs: the position from r80 is 01 81 40 82, slot 64
+          * 01 81 40 84 */
          xd_ref r = I->src[0];
-         check(r.kind == XD_REF_REG && r.index < 64 && r.bits == 32 && I->slot < 64);
+         check(r.kind == XD_REF_REG && r.index < XD_NUM_HALVES && r.bits == 32 && I->slot < 128);
          put(out, (I->last ? 0x81 : 0x01) | 0x100 | ((uint64_t)(r.index & 0x3f) << 10) |
-                     ((uint64_t)(0x40 | I->slot) << 16) | (0x80ull << 24), 4);
+                     ((uint64_t)(0x40 | (I->slot & 0x3f)) << 16) | (0x80ull << 24) |
+                     ((uint64_t)(r.index >> 6) << 24) | ((uint64_t)(I->slot >> 6) << 26), 4);
          break;
       }
 
@@ -267,7 +271,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          /* the first read of a pipeline with varyings, and centroid or
           * per-sample reads, in the long form: byte 6 = 10 (first) | 02
           * centroid | 01 sample (Apple: 51 02 01 80 00 00 12 00) */
-         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
+         check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES && I->slot < 128 &&
                I->count >= 1 && I->count <= 4);
          static const uint8_t ops[] = {0x51, 0x11, 0x91};
          /* a flat read (91) writes three 32-bit registers from its
@@ -277,11 +281,16 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          check(I->mode != 2 || I->dst.bits == 96);
          uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
                         ((uint64_t)(dh & 0x3f) << 10) |
-                        ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
+                        ((uint64_t)(((I->count & 3) << 6) | (I->slot & 0x3f)) << 16);
          unsigned flags = I->tt | (first_var && s->frag_vary && !samples ? 0x10 : 0);
          first_var = false;
-         if (flags) {
-            raw |= (0x80ull << 24) | ((uint64_t)flags << 48);
+         /* registers from r32 and slots from 64: the long form, byte 7 =
+          * the destination's bits 7:6 (bits 56-57) and the slot's bit 6
+          * (bit 58), as Apple's 20 vec4 varyings: r72 from slot 1 is 51 42
+          * 01 80 00 00 10 02, r38 from slot 65 51 62 01 80 00 00 00 04 */
+         if (flags || I->slot >= 64 || dh >= 64) {
+            raw |= (0x80ull << 24) | ((uint64_t)flags << 48) | ((uint64_t)(dh >> 6) << 56) |
+                   ((uint64_t)(I->slot >> 6) << 58);
             put(out, raw, 8);
          } else {
             put(out, raw, 4);
@@ -611,6 +620,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
 
       case XD_OP_STOP:
          put(out, 0x0108, 2);
+         break;
+
+      case XD_OP_ST_VAR_FENCE:
+         put(out, 0x0008, 2);
          break;
       }
    }

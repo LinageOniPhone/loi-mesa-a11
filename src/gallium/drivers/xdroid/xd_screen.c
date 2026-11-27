@@ -381,7 +381,10 @@ xd_init_caps(struct xd_screen *screen)
    /* core Mesa's buffer for current vertex attributes (glVertexAttrib*,
     * vbo_exec): 0 mapped an empty buffer (dEQP's state reset asserted) */
    caps->gl_begin_end_buffer_size = 512 * 1024;
-   caps->max_varyings = 8;
+   /* 16 vec4: vertex slots up to 4 + 64 + a point size, fragment slots up
+    * to w, z, 64 and the sprite's 2, inside the varying instructions' 7-bit
+    * slots and the varying table's 7-bit fields */
+   caps->max_varyings = XD_MAX_VARYINGS;
    caps->accelerated = 1;
    caps->uma = true;
    caps->max_line_width = 1;
@@ -429,8 +432,8 @@ xd_init_caps(struct xd_screen *screen)
       g->max_instructions = g->max_alu_instructions = 16384;
       g->max_tex_instructions = g->max_tex_indirections = st ? 16384 : 0;
       g->max_control_flow_depth = 32;
-      g->max_inputs = st ? 8 : 16;
-      g->max_outputs = st ? 1 : 9;
+      g->max_inputs = st ? XD_MAX_VARYINGS : 16;
+      g->max_outputs = st ? 1 : 1 + XD_MAX_VARYINGS;
       g->max_const_buffer0_size = 4096;
       g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
       g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
