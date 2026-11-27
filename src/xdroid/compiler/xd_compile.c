@@ -300,6 +300,26 @@ lower_mixed_convert(nir_builder *b, nir_alu_instr *alu, void *data)
          x = nir_f2f32(b, x);
       r = nir_i2i16(b, sign ? nir_f2i32(b, x) : nir_f2u32(b, x));
       break;
+   case nir_op_fround_even: {
+      /* |x| + 2^m - 2^m rounds to the nearest even integer in IEEE
+       * arithmetic (m = 23, fp16: 10) below 2^m; larger values are
+       * integers already. The sign put back keeps -0.3 at -0. Exact,
+       * so NIR does not fold the two adds away */
+      if (sb != 32 && sb != 16)
+         return false;
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      const double m = sb == 16 ? 1024.0 : 8388608.0;
+      const bool exact = b->exact;
+      b->exact = true;
+      nir_def *a = nir_fabs(b, x);
+      nir_def *big = nir_imm_floatN_t(b, m, sb);
+      nir_def *t = nir_fadd(b, nir_fadd(b, a, big), nir_imm_floatN_t(b, -m, sb));
+      b->exact = exact;
+      t = nir_bcsel(b, nir_flt(b, a, big), t, a);
+      r = nir_bcsel(b, nir_flt(b, x, nir_imm_floatN_t(b, 0.0, sb)), nir_fneg(b, t), t);
+      break;
+   }
    case nir_op_b2b1:
       b->cursor = nir_before_instr(&alu->instr);
       x = nir_ssa_for_alu_src(b, alu, 0);

@@ -51,6 +51,7 @@
 #include "util/u_inlines.h"
 #include "util/u_prim.h"
 #include "util/u_prim_restart.h"
+#include "indices/u_primconvert.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/format/u_format.h"
@@ -653,6 +654,7 @@ xd_bind_fs_state(struct pipe_context *pctx, void *cso)
  * scissor), then the polygon offset */
 struct xd_rasterizer {
    unsigned bits;
+   uint8_t line_width; /* ISPA's point/line width: 4.4 fixed point minus one */
    bool offset_tri;
    float offset[3];
 };
@@ -683,6 +685,9 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
    *cull |= rs->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT ? 1 << 11 : 0;
    *cull |= rs->rasterizer_discard ? 1 << 12 : 0;
    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
+   /* lines: their width in ISPA bits 8-15 (iOS's 0x0f: one pixel), up to
+    * 16 pixels */
+   r->line_width = (uint8_t)CLAMP((int)(rs->line_width * 16.0f + 0.5f) - 1, 0, 255);
    r->offset[0] = rs->offset_units;
    r->offset[1] = rs->offset_scale;
    r->offset[2] = rs->offset_clamp;
@@ -702,6 +707,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
    xd_context(pctx)->sprite_upper_left = v >> 11 & 1;
    xd_context(pctx)->rast_discard = v >> 12 & 1;
    xd_context(pctx)->offset_tri = r && r->offset_tri;
+   xd_context(pctx)->line_width = r ? r->line_width : 0x0f;
    if (r)
       memcpy(xd_context(pctx)->offset, r->offset, sizeof(r->offset));
 }
@@ -985,6 +991,21 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       if (reads)
          xd_draw_flush(ctx);
    }
+   /* a triangle strip with flat varyings from the last vertex (GL's): the
+    * hardware orders a strip's odd triangles so that the varying table's
+    * third copy is not GL's last vertex there (rasterization.flatshading.
+    * triangle_strip); as a triangle list with the provoking vertex kept
+    * (u_primconvert), each triangle's third vertex is */
+   if (info->mode == MESA_PRIM_TRIANGLE_STRIP && ctx->flat_last && ctx->primconvert && !indirect) {
+      bool flat = false;
+      for (unsigned i = 0; i < ctx->fs->nvarys; ++i)
+         flat |= ctx->fs->vary_kind[i] == 1;
+      if (flat) {
+         util_primconvert_save_flatshade_first(ctx->primconvert, false);
+         util_primconvert_draw_vbo(ctx->primconvert, info, drawid_offset, NULL, draws, num_draws);
+         return;
+      }
+   }
    /* primitive restart (GLES 3: the fixed index): the index list split on
     * the CPU into draws without it, until the hardware's is known
     * (docs/MESA-G10.md "OpenGL ES 3.0") */
@@ -1210,7 +1231,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
     * bit 21; point/line width 0x0f as iOS's) */
    const struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
    bool dtest = ctx->has_zs && dsa && dsa->depth_enabled;
-   uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
+   const bool lines = prims[info->mode].obj == 1;
+   uint32_t ispa = (lines ? ctx->line_width : 0x0f) << 8 |
+                   (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
                    (dtest && dsa->depth_writemask ? 0 : 1u << 21) |
                    /* the pass type (bits 24-26): translucent for blending
                     * (a discard there selects the tile's colour, xd_gl.c);
@@ -2249,6 +2272,15 @@ xd_draw_init(struct xd_context *ctx)
    struct pipe_context *p = &ctx->base;
 
    util_dynarray_init(&ctx->draws, NULL);
+   ctx->line_width = 0x0f;
+   /* triangle strips as lists (xd_draw_vbo, only for those): the list
+    * types the index generator produces */
+   const uint32_t lists = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
+                          BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+   struct primconvert_config pcc = {
+      .primtypes_mask = lists, .restart_primtypes_mask = lists, .fixed_prim_restart = true,
+   };
+   ctx->primconvert = util_primconvert_create_config(&ctx->base, &pcc);   /* one pixel until a rasterizer state says */
    util_dynarray_init(&ctx->pass_bufs, NULL);
    util_dynarray_init(&ctx->pass_writes, NULL);
    util_dynarray_init(&ctx->uniforms, NULL);
@@ -2295,6 +2327,8 @@ xd_draw_fini(struct xd_context *ctx)
       pipe_so_target_reference(&ctx->so[i], NULL);
    pipe_resource_reference(&ctx->xfb_spare, NULL);
    pipe_resource_reference(&ctx->oq_buf, NULL);
+   if (ctx->primconvert)
+      util_primconvert_destroy(ctx->primconvert);
    util_dynarray_fini(&ctx->draws);
    util_dynarray_fini(&ctx->pass_bufs);
    util_dynarray_fini(&ctx->pass_writes);

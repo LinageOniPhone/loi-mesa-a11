@@ -395,7 +395,7 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_varyings = XD_MAX_VARYINGS;
    caps->accelerated = 1;
    caps->uma = true;
-   caps->max_line_width = 1;
+   caps->max_line_width = 16;   /* ISPA's 8-bit 4.4 width (xd_draw.c) */
    caps->max_line_width_aa = 1;
    caps->min_point_size = 1;                 /* the shader clamps to these (xd_gl.c) */
    caps->max_point_size = XD_POINT_SIZE_MAX;

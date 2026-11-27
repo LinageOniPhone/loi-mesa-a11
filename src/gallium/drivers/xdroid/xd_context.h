@@ -53,6 +53,8 @@ struct xd_context {
    bool scissor_enable;             /* the rasterizer's scissor test */
    bool front_ccw;                  /* GL's front faces wind counter-clockwise (st's view) */
    bool sprite_upper_left;          /* gl_PointCoord's origin at the top (st's view) */
+   uint8_t line_width;              /* ISPA's line width (xd_draw.c) */
+   struct primconvert_context *primconvert; /* strips with flat varyings as lists */
    struct pipe_scissor_state scissor; /* its rectangle (framebuffer pixels) */
    bool offset_tri;                 /* GL_POLYGON_OFFSET_FILL */
    float offset[3];                 /* glPolygonOffset's units, factor, then the clamp */
