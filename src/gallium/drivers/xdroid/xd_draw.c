@@ -1216,9 +1216,12 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                     * (a discard there selects the tile's colour, xd_gl.c);
                     * punch-through for an opaque shader that discards, as
                     * the PowerVR driver (measured: opaque, 0, and fast
-                    * punch-through, 4, ignore the discard); depth feedback,
-                    * 5, for a shader that writes the depth, first, as there */
-                   (ctx->fs->writes_z ? 5u << 24 : translucent ? 1u << 24
+                    * punch-through, 4, ignore the discard). A shader that
+                    * writes the depth: punch-through with Rogue's
+                    * dfbztestenable (bit 20), which tests the shader's
+                    * depth, as iOS draws a [[depth(any)]] pipeline (capture
+                    * z-hi, 2026-11-28: ISPA 02120f00) */
+                   (ctx->fs->writes_z ? 2u << 24 | 1u << 20 : translucent ? 1u << 24
                     : ctx->fs->discards ? 2u << 24 : 0) |
                    /* points: sprites, gl_PointCoord (0, 0) at the top
                     * left (01UV, as the PowerVR driver for Vulkan's origin)
@@ -1235,6 +1238,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
     */
    static const uint8_t sop[8] = { 0, 1, 2, 3, 4, 6, 7, 5 };
    uint32_t ispas[2] = { ispa, ispa }, ispbs[2] = { 0x0e000000, 0x0e000000 }, ispctl = 0x40000;
+   /* ... and ISPCTL's validid (bits 26-31) 1 with it (iOS: 04000000) */
+   if (ctx->fs->writes_z)
+      ispctl |= 1u << 26;
    if (ctx->zs && xd_resource(ctx->zs)->stencil && dsa && dsa->stencil[0].enabled) {
       for (unsigned f = 0; f < 2; ++f) {
          /* the hardware's front words are for clockwise triangles (as
