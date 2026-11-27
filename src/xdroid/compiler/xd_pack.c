@@ -622,6 +622,16 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          put(out, 0x0108, 2);
          break;
 
+      case XD_OP_DEPTH_OUT: {
+         /* 41 fe RR 23: Apple's [[depth(any)]], the float's register as a
+          * header's destination (41 fe 20 23 = r4), all samples (fe); the
+          * discard's sample mask is c1 fe RR 23 */
+         xd_ref r = I->src[0];
+         check(r.kind == XD_REF_REG && r.index < 64 && r.bits == 32);
+         put(out, 0x41 | 0xfe << 8 | (uint64_t)((r.index & 0x3f) << 2) << 16 | 0x23ull << 24, 4);
+         break;
+      }
+
       case XD_OP_ST_VAR_FENCE:
          put(out, 0x0008, 2);
          break;

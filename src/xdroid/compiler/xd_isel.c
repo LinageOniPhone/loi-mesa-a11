@@ -81,6 +81,7 @@ struct isel {
     * per component (flat) */
    struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
    struct val *color[4];
+   struct val *frag_depth;   /* gl_FragDepth, emitted at the end (emit_zs) */
    int tile;          /* the tile's colour read for blending (r0), or -1 */
    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
    bool has_cf;       /* the program has control flow */
@@ -1254,6 +1255,10 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
          return;
       }
       if (c->stage == MESA_SHADER_FRAGMENT) {
+         if (sem.location == FRAG_RESULT_DEPTH && comp == 0) {
+            c->frag_depth = v; /* emitted at the end */
+            return;
+         }
          if (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) {
             fail(c, user, "fragment output");
             return;
@@ -1668,6 +1673,45 @@ emit_discard(struct isel *c, bool pin_r0)
    struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
    sm.src[0] = xd_ssa(k, 16);
    push(c, &sm);
+   struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
+   push(c, &w58);
+}
+
+/*
+ * The discard's sample mask and the depth output (Apple's [[depth(any)]],
+ * 2026-11-27): wait_pix 01, 41 fe RR 23, 58 01, where a discard alone has
+ * its c1; a discard with them goes first, right after wait_pix 00c2 or the
+ * tile read (Apple's fs_disc, fs_tiledisc). The depth is clamped to [0, 1]
+ * as ES 3.0 asks (Apple's code leaves it to Metal).
+ */
+static void
+emit_zs(struct isel *c, bool pin_r0)
+{
+   if (!c->frag_depth) {
+      emit_discard(c, pin_r0);
+      return;
+   }
+   if (c->keep >= 0) {
+      unsigned k = new_ssa(c, 16);
+      if (pin_r0)
+         c->s->ssa_fixed[k] = 0;
+      struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
+      m.src[0] = xd_ssa_part(c->keep, 16, 0);
+      m.dst = xd_ssa(k, 16);
+      push(c, &m);
+      struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
+      sm.src[0] = xd_ssa(k, 16);
+      push(c, &sm);
+   }
+   struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2, .sat = true};
+   t.src[0] = fp_operand(c, c->frag_depth, false, NULL);
+   t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+   unsigned d = push_def(c, &t, 32);
+   struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
+   push(c, &w01);
+   struct xd_ins z = {.op = XD_OP_DEPTH_OUT, .nr_srcs = 1};
+   z.src[0] = xd_ssa(d, 32);
+   push(c, &z);
    struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
    push(c, &w58);
 }
@@ -2168,9 +2212,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
        * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
-      if (c.keep >= 0 && c.tile < 0) {
+      if ((c.keep >= 0 || c.frag_depth) && c.tile < 0) {
          push(&c, &w00);
-         emit_discard(&c, true);
+         emit_zs(&c, true);
       }
       unsigned cbits = 32;
       for (unsigned i = 0; i < 4; ++i)
@@ -2180,7 +2224,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       /* the colour already one whole vector (a texture result) in a program
        * without control flow or discard (nothing else needs r0 meanwhile):
        * pin that vector to r0 instead of copying it there */
-      bool whole = exec_list_length(&impl->body) == 1 && c.keep < 0;
+      bool whole = exec_list_length(&impl->body) == 1 && c.keep < 0 && !c.frag_depth;
       for (unsigned i = 0; i < 4 && whole; ++i) {
          struct val *v = c.color[i];
          whole = v && v->kind == VAL_SSA && v->bits == cbits && v->offset == step * i &&
@@ -2227,13 +2271,13 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       if (c.tile >= 0) {
          /* a discard with a tile read: between the read and the store, as
           * Apple's (only ALU work moves across it) */
-         if (c.keep >= 0)
-            emit_discard(&c, false);
+         if (c.keep >= 0 || c.frag_depth)
+            emit_zs(&c, false);
          struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
          push(&c, &w04);
       } else {
-         if (c.keep < 0)
-            push(&c, &w00);   /* (with a discard: issued before it) */
+         if (c.keep < 0 && !c.frag_depth)
+            push(&c, &w00);   /* (with a discard or depth: issued before it) */
          struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
          push(&c, &w1);
       }

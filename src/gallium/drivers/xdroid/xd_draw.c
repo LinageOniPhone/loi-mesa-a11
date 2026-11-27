@@ -83,6 +83,7 @@ struct xd_gfx_shader {
    bool reads_w;   /* ... and gl_FragCoord.w (w's slot, 0) */
    bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
    bool discards;  /* a fragment shader that discards */
+   bool writes_z;  /* ... that writes gl_FragDepth */
    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
    nir_shader *gl_nir;
@@ -597,6 +598,9 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh->pntc = vary.pntc;
    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
+   sh->writes_z = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                  ((gl_fs ? gl_fs : nir)->info.outputs_written &
+                   BITFIELD64_BIT(FRAG_RESULT_DEPTH));
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
    sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1 };
@@ -1180,8 +1184,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                     * (a discard there selects the tile's colour, xd_gl.c);
                     * punch-through for an opaque shader that discards, as
                     * the PowerVR driver (measured: opaque, 0, and fast
-                    * punch-through, 4, ignore the discard) */
-                   (translucent ? 1u << 24 : ctx->fs->discards ? 2u << 24 : 0) |
+                    * punch-through, 4, ignore the discard); depth feedback,
+                    * 5, for a shader that writes the depth, first, as there */
+                   (ctx->fs->writes_z ? 5u << 24 : translucent ? 1u << 24
+                    : ctx->fs->discards ? 2u << 24 : 0) |
                    /* points: sprites, gl_PointCoord (0, 0) at the top
                     * left (01UV, as the PowerVR driver for Vulkan's origin)
                     * or bottom left (10UV) as st/mesa asks */
