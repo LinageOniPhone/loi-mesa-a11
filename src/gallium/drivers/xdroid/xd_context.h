@@ -10,6 +10,8 @@
 #include "xd_gl.h"
 #include "xd_screen.h"
 
+struct xd_query;
+
 #define XD_MAX_GLOBALS 32
 /* constant buffer 0 per stage: up to four uniform loads of 32 words (the
  * compiler's uniform operands reach half 255) */
@@ -85,6 +87,14 @@ struct xd_context {
    struct pipe_resource *xfb_spare;   /* stores of vertices not captured (xd_gl.h) */
    bool rast_discard;
    uint64_t prims_generated, prims_emitted;
+   /* occlusion queries (xd_draw.c): the result slots, which are taken, the
+    * active query (draws then set the visibility test), paused for
+    * st/mesa's own draws, a pass's draws use it; passes flushed */
+   struct pipe_resource *oq_buf;
+   uint32_t oq_taken[XD_OCCLUSION_SLOTS / 32];
+   struct xd_query *oq;
+   bool oq_paused, pass_oq;
+   uint64_t flush_seq;
    struct util_dynarray retired;
    struct util_dynarray uniforms;   /* the pass's uniform copies read from memory (xd_gl.c) */    /* struct xd_bo *: buffers' old storage the draws read */
 };

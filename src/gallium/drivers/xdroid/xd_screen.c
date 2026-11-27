@@ -348,6 +348,9 @@ xd_init_caps(struct xd_screen *screen)
     * array element into an output of its own (gl_nir_lower_xfb_varying),
     * which took a varying slot and shifted the fragment shader's */
    caps->packed_stream_output = true;
+   /* occlusion queries, counted by the hardware into a buffer the kernel
+    * takes from patch 0056 on (xd_draw.c) */
+   caps->occlusion_query = screen->dev.occlusion;
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as

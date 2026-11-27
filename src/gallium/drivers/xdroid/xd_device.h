@@ -72,6 +72,8 @@ struct xd_apple_render {
    /* x-droid kernel patch 0041: sent only with these flags (96 bytes) */
    uint64_t scissor_va;    /* XD_RENDER_SCISSOR: the scissor table */
    uint64_t dbias_va;      /* XD_RENDER_DEPTH_BIAS: the depth-bias table */
+   /* x-droid kernel patch 0056: sent only with this flag (104 bytes) */
+   uint64_t oclqry_va;     /* XD_RENDER_OCCLUSION: the occlusion query results */
 };
 
 /* the depth buffer: tiles load their depth from it (else depth_clear) and
@@ -94,6 +96,12 @@ struct xd_apple_render {
 #define XD_RENDER_SCISSOR    (1u << 7)
 #define XD_RENDER_DEPTH_BIAS (1u << 8)
 #define XD_RENDER_TABLE_SIZE 8192
+/* the occlusion query results (x-droid kernel patch 0056: ISP_OCLQRY_BASE):
+ * a draw whose ISPCTL has vistest (bit 15) adds its passing samples to the
+ * 32-bit slot visreg (bits 0-13), or sets it with visbool (bit 14) */
+#define XD_RENDER_OCCLUSION (1u << 9)
+#define XD_OCCLUSION_SIZE   65536
+#define XD_OCCLUSION_SLOTS  (XD_OCCLUSION_SIZE / 4)
 /*
  * A depth tile's place among the 32x32 tiles: the texture twiddle over the
  * tile grid (tx by ty tiles; Asahi's "twiddled" layout): Morton order, the
@@ -166,6 +174,7 @@ struct xd_device {
     * runs in its ioctl, as before (an older kernel, or XD_DEBUG=sync).
     */
    uint32_t rctx, timeline;
+   bool occlusion; /* the kernel takes occlusion query buffers (patch level 1, patch 0056) */
    simple_mtx_t sync_lock;        /* submitted, done, zombies */
    uint64_t submitted, done;      /* the last point queued, the last known reached */
    struct util_dynarray zombies;  /* struct xd_zombie: buffers freed while jobs used them */

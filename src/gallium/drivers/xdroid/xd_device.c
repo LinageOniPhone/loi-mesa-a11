@@ -89,6 +89,12 @@ xd_device_init(struct xd_device *dev, int fd)
       return false;
    }
    dev->vm = vm.handle;
+   /* occlusion queries: the driver's patch level 1 says render commands
+    * take a result buffer (x-droid kernel patch 0056). Without one the
+    * visibility test must stay off: its counts would go to address 0 */
+   struct drm_version ver = {0};
+   dev->occlusion = !ioctl(fd, DRM_IOCTL_VERSION, &ver) && ver.version_major == 1 &&
+                    (ver.version_minor > 0 || ver.version_patchlevel >= 1);
    dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->sync_lock, mtx_plain);
@@ -542,8 +548,10 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_
       .cmd_stream = (uintptr_t)&cmd,
       /* the 64-byte command unless there is a depth buffer (kernels before
        * patch 0036 take only that) */
-      .cmd_stream_len = r->flags & (XD_RENDER_SCISSOR | XD_RENDER_DEPTH_BIAS)
+      .cmd_stream_len = r->flags & XD_RENDER_OCCLUSION
                            ? sizeof(cmd)
+                           : r->flags & (XD_RENDER_SCISSOR | XD_RENDER_DEPTH_BIAS)
+                           ? offsetof(struct xd_apple_render, oclqry_va)
                            : r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE |
                                          XD_RENDER_STENCIL_LOAD | XD_RENDER_STENCIL_STORE)
                            ? offsetof(struct xd_apple_render, scissor_va)

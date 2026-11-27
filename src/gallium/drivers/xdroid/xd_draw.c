@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "compiler/nir/nir.h"
 #include "util/log.h"
@@ -868,6 +869,37 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
       ctx->clear_rgba[i] = fui(color->f[i]);
 }
 
+/* a query (the queries' code is at the end of this file) */
+struct xd_query {
+   unsigned type;
+   uint64_t begin, result;
+   /* occlusion: its result slot, draws recorded since begin, the pass
+    * count (ctx->flush_seq) when the last of them was recorded */
+   unsigned slot;
+   bool used;
+   uint64_t used_seq;
+};
+
+static bool
+is_occlusion(unsigned type)
+{
+   return type == PIPE_QUERY_OCCLUSION_COUNTER || type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+          type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
+}
+
+static uint32_t
+xd_query_ispctl(const struct xd_query *q)
+{
+   return 1u << 15 | (q->type != PIPE_QUERY_OCCLUSION_COUNTER ? 1u << 14 : 0) | q->slot;
+}
+
+static void
+xd_query_mark_used(struct xd_context *ctx, struct xd_query *q)
+{
+   q->used = true;
+   q->used_seq = ctx->flush_seq;
+}
+
 /* the pass writes this buffer (transform feedback): maps and later draws
  * that read it wait for the pass (xd_draw_writes) */
 static void
@@ -1230,6 +1262,17 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          ispbs[f] = 0x0e000000;
       }
       ispctl &= ~(1u << 19);
+   }
+
+   /* an active occlusion query: the visibility test into its slot (ISPCTL
+    * visreg 0-13, visbool 14 for the Boolean kinds, vistest 15: iOS's
+    * setVisibilityResultMode, docs/G10-GLES3-FACTS.md); the pass gives
+    * the kernel the result buffer */
+   if (ctx->oq && !ctx->oq_paused) {
+      ispctl |= xd_query_ispctl(ctx->oq);
+      xd_query_mark_used(ctx, ctx->oq);
+      ctx->pass_oq = true;
+      pass_write(ctx, ctx->oq_buf);
    }
 
    /*
@@ -1799,6 +1842,10 @@ xd_draw_flush(struct xd_context *ctx)
          r.dbias_va = stream->va + db_off;
          r.flags |= XD_RENDER_DEPTH_BIAS;
       }
+      if (ctx->pass_oq) {
+         r.oclqry_va = xd_resource(ctx->oq_buf)->bo->va;
+         r.flags |= XD_RENDER_OCCLUSION;
+      }
       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
       if (zs) {
          r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
@@ -1820,7 +1867,9 @@ xd_draw_flush(struct xd_context *ctx)
          fprintf(stderr, "xdroid: depth buffer %#" PRIx64 ": %s, stored\n", zs->bo->va,
                  r.flags & XD_RENDER_DEPTH_LOAD ? "loaded" : "cleared");
       err = xd_submit_render(dev, &r, &point);
-      if (err == -EINVAL && r.flags) {
+      /* (never without the query buffer: the draws' counts would go to
+       * address 0) */
+      if (err == -EINVAL && r.flags && !(r.flags & XD_RENDER_OCCLUSION)) {
          static bool warned;
          if (!warned)
             mesa_logw("xdroid: the kernel cannot load the target or keep depth (patches "
@@ -1943,6 +1992,8 @@ out:
    }
    util_dynarray_clear(&ctx->draws);
    ctx->pass_vertices = 0;
+   ctx->pass_oq = false;
+   ctx->flush_seq++;
    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
       pipe_resource_reference(r, NULL);
    util_dynarray_clear(&ctx->pass_bufs);
@@ -2041,13 +2092,15 @@ xd_set_so_targets(struct pipe_context *pctx, unsigned num, struct pipe_stream_ou
  *
  * Primitives generated and written (GLES 3.0's
  * TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN), counted on the CPU as the draws
- * are recorded, so results are ready at once. Occlusion and timer queries
- * need the hardware's counters (not known yet): refused.
+ * are recorded, so results are ready at once.
+ *
+ * Occlusion queries count in the hardware (x-droid kernel patch 0056):
+ * each query owns a 32-bit slot of the context's result buffer, zeroed by
+ * the CPU at begin; the draws between begin and end set the visibility
+ * test into it (xd_draw_vbo), the passes give the kernel the buffer. A
+ * slot is reused only after the passes that wrote it are done. Timer
+ * queries: refused.
  */
-struct xd_query {
-   unsigned type;
-   uint64_t begin, result;
-};
 
 static uint64_t
 query_counter(struct xd_context *ctx, unsigned type)
@@ -2055,9 +2108,48 @@ query_counter(struct xd_context *ctx, unsigned type)
    return type == PIPE_QUERY_PRIMITIVES_GENERATED ? ctx->prims_generated : ctx->prims_emitted;
 }
 
+/* the occlusion query's slot is no longer written by any pass: its
+ * recorded draws flushed, the passes done (wait: else false if not yet) */
+static bool
+oq_settle(struct xd_context *ctx, struct xd_query *q, bool wait)
+{
+   if (!q->used)
+      return true;
+   if (q->used_seq >= ctx->flush_seq)
+      xd_draw_flush(ctx);
+   return xd_wait_point(xd_dev(&ctx->base), xd_resource(ctx->oq_buf)->write_point,
+                        wait ? -1 : 0);
+}
+
 static struct pipe_query *
 xd_create_query(struct pipe_context *pctx, unsigned type, unsigned index)
 {
+   struct xd_context *ctx = xd_context(pctx);
+
+   if (is_occlusion(type)) {
+      if (!xd_dev(pctx)->occlusion)
+         return NULL;
+      if (!ctx->oq_buf) {
+         ctx->oq_buf = pipe_buffer_create(pctx->screen, PIPE_BIND_CUSTOM, PIPE_USAGE_STAGING,
+                                          XD_OCCLUSION_SIZE);
+         if (!ctx->oq_buf)
+            return NULL;
+      }
+      for (unsigned w = 0; w < ARRAY_SIZE(ctx->oq_taken); ++w) {
+         if (ctx->oq_taken[w] == ~0u)
+            continue;
+         struct xd_query *q = CALLOC_STRUCT(xd_query);
+         if (!q)
+            return NULL;
+         const unsigned b = ffs(~ctx->oq_taken[w]) - 1;
+         ctx->oq_taken[w] |= 1u << b;
+         q->type = type;
+         q->slot = 32 * w + b;
+         return (struct pipe_query *)q;
+      }
+      mesa_loge("xdroid: more than %u occlusion queries", XD_OCCLUSION_SLOTS);
+      return NULL;
+   }
    if (type != PIPE_QUERY_PRIMITIVES_GENERATED && type != PIPE_QUERY_PRIMITIVES_EMITTED) {
       mesa_logw("xdroid: query type %u not supported yet", type);
       return NULL;
@@ -2069,17 +2161,34 @@ xd_create_query(struct pipe_context *pctx, unsigned type, unsigned index)
 }
 
 static void
-xd_destroy_query(struct pipe_context *pctx, struct pipe_query *q)
+xd_destroy_query(struct pipe_context *pctx, struct pipe_query *pq)
 {
+   struct xd_context *ctx = xd_context(pctx);
+   struct xd_query *q = (struct xd_query *)pq;
+
+   if (is_occlusion(q->type)) {
+      if (ctx->oq == q)
+         ctx->oq = NULL;
+      oq_settle(ctx, q, true);   /* before another query takes the slot */
+      ctx->oq_taken[q->slot / 32] &= ~(1u << (q->slot % 32));
+   }
    FREE(q);
 }
 
 static bool
 xd_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
 {
+   struct xd_context *ctx = xd_context(pctx);
    struct xd_query *q = (struct xd_query *)pq;
 
-   q->begin = query_counter(xd_context(pctx), q->type);
+   if (is_occlusion(q->type)) {
+      oq_settle(ctx, q, true);   /* earlier passes may still add to the slot */
+      ((uint32_t *)xd_resource(ctx->oq_buf)->bo->map)[q->slot] = 0;
+      q->used = false;
+      ctx->oq = q;
+      return true;
+   }
+   q->begin = query_counter(ctx, q->type);
    q->result = 0;
    return true;
 }
@@ -2087,9 +2196,15 @@ xd_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
 static bool
 xd_end_query(struct pipe_context *pctx, struct pipe_query *pq)
 {
+   struct xd_context *ctx = xd_context(pctx);
    struct xd_query *q = (struct xd_query *)pq;
 
-   q->result = query_counter(xd_context(pctx), q->type) - q->begin;
+   if (is_occlusion(q->type)) {
+      if (ctx->oq == q)
+         ctx->oq = NULL;
+      return true;
+   }
+   q->result = query_counter(ctx, q->type) - q->begin;
    return true;
 }
 
@@ -2097,13 +2212,29 @@ static bool
 xd_get_query_result(struct pipe_context *pctx, struct pipe_query *pq, bool wait,
                     union pipe_query_result *result)
 {
-   result->u64 = ((struct xd_query *)pq)->result;
+   struct xd_context *ctx = xd_context(pctx);
+   struct xd_query *q = (struct xd_query *)pq;
+
+   if (is_occlusion(q->type)) {
+      if (!oq_settle(ctx, q, wait))
+         return false;
+      const uint32_t n = q->used ? ((uint32_t *)xd_resource(ctx->oq_buf)->bo->map)[q->slot] : 0;
+      if (q->type == PIPE_QUERY_OCCLUSION_COUNTER)
+         result->u64 = n;
+      else
+         result->b = n != 0;
+      return true;
+   }
+   result->u64 = q->result;
    return true;
 }
 
+/* st/mesa's own draws (blits, clears through draws) stay out of the
+ * active query */
 static void
 xd_set_active_query_state(struct pipe_context *pctx, bool enable)
 {
+   xd_context(pctx)->oq_paused = !enable;
 }
 
 void
@@ -2157,6 +2288,7 @@ xd_draw_fini(struct xd_context *ctx)
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->so); ++i)
       pipe_so_target_reference(&ctx->so[i], NULL);
    pipe_resource_reference(&ctx->xfb_spare, NULL);
+   pipe_resource_reference(&ctx->oq_buf, NULL);
    util_dynarray_fini(&ctx->draws);
    util_dynarray_fini(&ctx->pass_bufs);
    util_dynarray_fini(&ctx->pass_writes);
