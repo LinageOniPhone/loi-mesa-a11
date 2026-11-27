@@ -343,6 +343,11 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_stream_output_separate_components = 64;
    caps->max_stream_output_interleaved_components = 128;
    caps->stream_output_pause_resume = true;
+   /* captured components may sit anywhere in a varying (the store reads
+    * each one's xfb info): without this the linker copies each captured
+    * array element into an output of its own (gl_nir_lower_xfb_varying),
+    * which took a varying slot and shifted the fragment shader's */
+   caps->packed_stream_output = true;
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as
