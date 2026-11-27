@@ -48,6 +48,7 @@
 #include "util/log.h"
 #include "util/u_helpers.h"
 #include "util/u_inlines.h"
+#include "util/u_prim.h"
 #include "util/u_prim_restart.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -74,6 +75,8 @@ struct xd_gfx_shader {
    uint8_t vary_kind[XD_MAX_VARYINGS];  /* ... and interpolation: 0 perspective, 1 flat,
                                          * 2 noperspective (unknown: GL vertex shaders) */
    unsigned ntex;  /* textures sampled (fragment) */
+   unsigned xfb_mask;          /* transform feedback: the buffers it captures into ... */
+   unsigned xfb_stride[4];     /* ... and their strides in bytes (OpenGL vertex shaders) */
    bool frag_z;    /* a fragment shader reads gl_FragCoord.z (z's entry) */
    bool reads_z;   /* a fragment shader reads gl_FragCoord.z (unoptimized: the
                     * compiler takes this for every variant) */
@@ -227,7 +230,10 @@ static const uint8_t FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
 /*
  * The varyings in location order (the compiler packs them so on both
  * sides): 32-bit scalars and vectors, perspective, flat or noperspective,
- * at most XD_MAX_VARYINGS. False (logged) for anything else.
+ * at most XD_MAX_VARYINGS. False (logged) for anything else. Centroid
+ * is taken (the compiler marks the read as Apple's code does): with one
+ * sample per pixel, the only kind of target the driver makes, it is the
+ * pixel's centre.
  */
 static bool
 collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *sh)
@@ -239,9 +245,9 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
             continue;
          if (!glsl_type_is_vector_or_scalar(var->type) || sh->nvarys == XD_MAX_VARYINGS ||
              var->data.interpolation == INTERP_MODE_EXPLICIT ||
-             var->data.sample || var->data.centroid) {
+             var->data.sample) {
             mesa_loge("xdroid: varying %s: only up to %u scalars and vectors (perspective, "
-                      "flat or noperspective) so far", var->name ? var->name : "?",
+                      "flat or noperspective, centroid or not) so far", var->name ? var->name : "?",
                       XD_MAX_VARYINGS);
             return false;
          }
@@ -528,8 +534,12 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
          sh->gl_nir = nir;
          sh->gl_attribs = xd_gl_vertex_inputs(nir);
          sh->ul = xd_gl_uniform_layout(nir);
-         if (sh->gl_attribs > 10) {
-            mesa_loge("xdroid: %u vertex attributes: at most 10 so far", sh->gl_attribs);
+         sh->xfb_mask = xd_gl_xfb_strides(nir, sh->xfb_stride);
+         /* 16 (OpenGL ES 3.0's minimum): the draw block and attributes take
+          * 272 of the 512 push bytes; uniforms that no longer fit come from
+          * memory (xd_gl.c, mem_ptr) */
+         if (sh->gl_attribs > 16) {
+            mesa_loge("xdroid: %u vertex attributes: at most 16", sh->gl_attribs);
             ralloc_free(nir);
             FREE(sh);
             return NULL;
@@ -588,7 +598,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1 };
+   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1 };
    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
@@ -665,6 +675,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
    *cull |= rs->scissor ? 1 << 9 : 0;
    *cull |= rs->front_ccw ? 1 << 10 : 0;
    *cull |= rs->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT ? 1 << 11 : 0;
+   *cull |= rs->rasterizer_discard ? 1 << 12 : 0;
    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
    r->offset[0] = rs->offset_units;
    r->offset[1] = rs->offset_scale;
@@ -683,6 +694,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
    xd_context(pctx)->scissor_enable = v >> 9 & 1;
    xd_context(pctx)->front_ccw = v >> 10 & 1;
    xd_context(pctx)->sprite_upper_left = v >> 11 & 1;
+   xd_context(pctx)->rast_discard = v >> 12 & 1;
    xd_context(pctx)->offset_tri = r && r->offset_tri;
    if (r)
       memcpy(xd_context(pctx)->offset, r->offset, sizeof(r->offset));
@@ -851,6 +863,65 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
       ctx->clear_rgba[i] = fui(color->f[i]);
 }
 
+/* the pass writes this buffer (transform feedback): maps and later draws
+ * that read it wait for the pass (xd_draw_writes) */
+static void
+pass_write(struct xd_context *ctx, struct pipe_resource *pres)
+{
+   util_dynarray_foreach(&ctx->pass_writes, struct pipe_resource *, r) {
+      if (*r == pres)
+         return;
+   }
+   struct pipe_resource *ref = NULL;
+   pipe_resource_reference(&ref, pres);
+   util_dynarray_append(&ctx->pass_writes, struct pipe_resource *, ref);
+}
+
+struct xd_so_target {
+   struct pipe_stream_output_target base;
+   unsigned filled;   /* bytes written from buffer_offset (resumed from here) */
+};
+
+/*
+ * A draw's (one instance's) transform feedback block (xd_gl.h): each
+ * buffer's address at its fill, and the vertices of the primitives that
+ * fit in every buffer (GLES's draw validation refuses draws that do not
+ * fit; the count keeps the buffers safe anyway). Advances the fills and
+ * counts the primitives written. vpp 0: not capturing (count 0).
+ */
+static void
+xfb_block(struct xd_context *ctx, uint8_t *blk, unsigned count, unsigned vpp)
+{
+   const struct xd_gfx_shader *vs = ctx->vs;
+   unsigned prims = vpp ? count / vpp : 0;
+
+   memset(blk, 0, XD_XFB_BLOCK);
+   for (unsigned b = 0; b < XD_XFB_BUFFERS && prims; ++b) {
+      if (!(vs->xfb_mask >> b & 1))
+         continue;
+      struct xd_so_target *t = b < ctx->num_so ? (struct xd_so_target *)ctx->so[b] : NULL;
+      if (!t || !t->base.buffer) {
+         prims = 0;
+         break;
+      }
+      const unsigned room = t->base.buffer_size > t->filled ? t->base.buffer_size - t->filled : 0;
+      prims = MIN2(prims, room / (vs->xfb_stride[b] * vpp));
+   }
+   for (unsigned b = 0; b < XD_XFB_BUFFERS && prims; ++b) {
+      if (!(vs->xfb_mask >> b & 1))
+         continue;
+      struct xd_so_target *t = (struct xd_so_target *)ctx->so[b];
+      const uint64_t va = xd_resource(t->base.buffer)->bo->va + t->base.buffer_offset + t->filled;
+      memcpy(blk + 8 * b, &va, 8);
+      t->filled += prims * vpp * vs->xfb_stride[b];
+   }
+   const uint32_t limit = prims * vpp;
+   memcpy(blk + XD_XFB_LIMIT, &limit, 4);
+   const uint64_t spare = ctx->xfb_spare ? xd_resource(ctx->xfb_spare)->bo->va : 0;
+   memcpy(blk + XD_XFB_SPARE, &spare, 8);
+   ctx->prims_emitted += prims;
+}
+
 static void
 xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsigned drawid_offset,
             const struct pipe_draw_indirect_info *indirect,
@@ -864,6 +935,19 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
               num_draws ? draws[0].count : 0);
    if (!ctx->vs || !ctx->fs || !ctx->target)
       return;
+   /* a buffer an earlier draw of the pass captured into (transform
+    * feedback) and this one reads: that pass runs first */
+   if (util_dynarray_num_elements(&ctx->pass_writes, struct pipe_resource *)) {
+      bool reads = info->index_size && !info->has_user_indices &&
+                   xd_draw_writes(ctx, info->index.resource);
+      for (unsigned i = 0; i < ctx->num_vb && !reads; ++i)
+         reads = !ctx->vb[i].is_user_buffer && xd_draw_writes(ctx, ctx->vb[i].buffer.resource);
+      for (unsigned s = MESA_SHADER_VERTEX; s <= MESA_SHADER_FRAGMENT && !reads; ++s)
+         for (unsigned i = 1; i < XD_MAX_UBOS && !reads; ++i)
+            reads = xd_draw_writes(ctx, ctx->ubo[s][i].res);
+      if (reads)
+         xd_draw_flush(ctx);
+   }
    /* primitive restart (GLES 3: the fixed index): the index list split on
     * the CPU into draws without it, until the hardware's is known
     * (docs/MESA-G10.md "OpenGL ES 3.0") */
@@ -943,6 +1027,37 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
     * vertex or index, base vertex), the attributes' addresses and strides,
     * then the uniforms (xd_gl.c)
     */
+   /*
+    * Transform feedback (docs/MESA-G10.md "OpenGL ES 3.0"): the vertex
+    * shader stores what it captures (xd_gl.c), vertex k of the draw at the
+    * buffers' vertex k. OpenGL ES 3.0 captures DrawArrays of points, lines
+    * and triangles only; others are drawn without capturing.
+    */
+   unsigned xfb_vpp = 0;   /* vertices per captured primitive, 0: not capturing */
+   if (ctx->num_so && ctx->vs->gl_nir && ctx->vs->xfb_mask && ctx->vs->ul.xfb >= 0) {
+      xfb_vpp = info->index_size ? 0 : info->mode == MESA_PRIM_POINTS ? 1
+                : info->mode == MESA_PRIM_LINES ? 2 : info->mode == MESA_PRIM_TRIANGLES ? 3 : 0;
+      if (!xfb_vpp)
+         mesa_loge("xdroid: transform feedback of mode %u%s not supported: not captured",
+                   info->mode, info->index_size ? ", indexed" : "");
+      if (xfb_vpp && !ctx->xfb_spare)
+         ctx->xfb_spare = pipe_buffer_create(pctx->screen, PIPE_BIND_STREAM_OUTPUT,
+                                             PIPE_USAGE_DEFAULT, XD_XFB_SPARE_SIZE);
+      if (!ctx->xfb_spare)
+         xfb_vpp = 0;
+      else if (xfb_vpp)
+         pass_buffer(ctx, ctx->xfb_spare);
+      for (unsigned b = 0; b < XD_XFB_BUFFERS && xfb_vpp; ++b) {
+         if ((ctx->vs->xfb_mask >> b & 1) && b < ctx->num_so && ctx->so[b]) {
+            pass_buffer(ctx, ctx->so[b]->buffer);
+            pass_write(ctx, ctx->so[b]->buffer);
+         }
+      }
+   }
+   for (unsigned i = 0; i < num_draws; ++i)
+      ctx->prims_generated += (uint64_t)u_decomposed_prims_for_vertices(info->mode, draws[i].count) *
+                              info->instance_count;
+
    uint64_t vs_code_va = ctx->vs->code ? ctx->vs->code->va : 0;
    unsigned vs_chunks = ctx->vs->chunks;
    uint8_t attrs[16 * 16] = {0};
@@ -955,6 +1070,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       vl.count = n;
       vl.index_size = info->index_size;
       vl.points = info->mode == MESA_PRIM_POINTS;
+      vl.xfb = xfb_vpp != 0;
       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i) {
          vl.vary_kind[i] = ctx->fs->vary_kind[i];
          vl.fs_locs |= 1ull << (ctx->fs->vary_loc[i] & 63);
@@ -1093,6 +1209,17 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                     sop[st->zpass_op] << 16 | st->valuemask << 8 | st->writemask;
       }
       ispctl |= 1u << 19;
+   }
+
+   /* the rasterizer's discard (transform feedback without drawing): the
+    * vertex shader runs, the depth test rejects every fragment, nothing
+    * written (no depth or stencil update, opaque) */
+   if (ctx->rast_discard) {
+      for (unsigned f = 0; f < 2; ++f) {
+         ispas[f] = (ispas[f] & ~(7u << 17 | 7u << 24 | 0xffu)) | PIPE_FUNC_NEVER << 17 | 1u << 21;
+         ispbs[f] = 0x0e000000;
+      }
+      ispctl &= ~(1u << 19);
    }
 
    /*
@@ -1241,6 +1368,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
             }
             if (ctx->vs->ul.inst >= 0)
                memcpy(di.vcb.data + ctx->vs->ul.inst, &inst, 4);
+            if (ctx->vs->ul.xfb >= 0) {
+               xfb_block(ctx, di.vcb.data + ctx->vs->ul.xfb, draws[i].count, xfb_vpp);
+               di.vcb.size = MAX2(di.vcb.size, (unsigned)ctx->vs->ul.xfb + XD_XFB_BLOCK);
+            }
          }
          util_dynarray_append(&ctx->draws, struct xd_draw, di);
       }
@@ -1691,8 +1822,11 @@ xd_draw_flush(struct xd_context *ctx)
          zs->depth_valid = true;
       if (!err && zs && (r.flags & XD_RENDER_STENCIL_STORE))
          zs->stencil_valid = true;
-      if (!err && point)
+      if (!err && point) {
          mark_pass(ctx, point, usc, stream);
+         util_dynarray_foreach(&ctx->pass_writes, struct pipe_resource *, r)
+            xd_resource(*r)->write_point = point;
+      }
       /* the debugging readbacks below read what the render wrote */
       if (point && (getenv("XD_DEPTH_PAD") || getenv("XD_DUMP_PASSES")))
          xd_wait_point(dev, point, -1);
@@ -1801,6 +1935,9 @@ out:
    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
       pipe_resource_reference(r, NULL);
    util_dynarray_clear(&ctx->pass_bufs);
+   util_dynarray_foreach(&ctx->pass_writes, struct pipe_resource *, r)
+      pipe_resource_reference(r, NULL);
+   util_dynarray_clear(&ctx->pass_writes);
    util_dynarray_clear(&ctx->uniforms);
    util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
       xd_bo_destroy(dev, *b);
@@ -1834,6 +1971,130 @@ xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
    return false;
 }
 
+bool
+xd_draw_writes(struct xd_context *ctx, struct pipe_resource *pres)
+{
+   if (!pres)
+      return false;
+   util_dynarray_foreach(&ctx->pass_writes, struct pipe_resource *, r) {
+      if (*r == pres)
+         return true;
+   }
+   return false;
+}
+
+/* ---- transform feedback targets ---- */
+
+static struct pipe_stream_output_target *
+xd_create_so_target(struct pipe_context *pctx, struct pipe_resource *res, unsigned offset,
+                    unsigned size)
+{
+   struct xd_so_target *t = CALLOC_STRUCT(xd_so_target);
+
+   if (!t)
+      return NULL;
+   pipe_reference_init(&t->base.reference, 1);
+   pipe_resource_reference(&t->base.buffer, res);
+   t->base.context = pctx;
+   t->base.buffer_offset = offset;
+   t->base.buffer_size = size;
+   return &t->base;
+}
+
+static void
+xd_so_target_destroy(struct pipe_context *pctx, struct pipe_stream_output_target *t)
+{
+   pipe_resource_reference(&t->buffer, NULL);
+   FREE(t);
+}
+
+/* offsets: where each target's writing starts, (unsigned)-1 to go on
+ * where it stopped (glResumeTransformFeedback) */
+static void
+xd_set_so_targets(struct pipe_context *pctx, unsigned num, struct pipe_stream_output_target **targets,
+                  const unsigned *offsets, enum mesa_prim output_prim)
+{
+   struct xd_context *ctx = xd_context(pctx);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->so); ++i) {
+      struct pipe_stream_output_target *t = i < num ? targets[i] : NULL;
+      pipe_so_target_reference(&ctx->so[i], t);
+      if (t && offsets[i] != (unsigned)-1)
+         ((struct xd_so_target *)t)->filled = offsets[i];
+   }
+   ctx->num_so = MIN2(num, ARRAY_SIZE(ctx->so));
+}
+
+/*
+ * ---- queries ----
+ *
+ * Primitives generated and written (GLES 3.0's
+ * TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN), counted on the CPU as the draws
+ * are recorded, so results are ready at once. Occlusion and timer queries
+ * need the hardware's counters (not known yet): refused.
+ */
+struct xd_query {
+   unsigned type;
+   uint64_t begin, result;
+};
+
+static uint64_t
+query_counter(struct xd_context *ctx, unsigned type)
+{
+   return type == PIPE_QUERY_PRIMITIVES_GENERATED ? ctx->prims_generated : ctx->prims_emitted;
+}
+
+static struct pipe_query *
+xd_create_query(struct pipe_context *pctx, unsigned type, unsigned index)
+{
+   if (type != PIPE_QUERY_PRIMITIVES_GENERATED && type != PIPE_QUERY_PRIMITIVES_EMITTED) {
+      mesa_logw("xdroid: query type %u not supported yet", type);
+      return NULL;
+   }
+   struct xd_query *q = CALLOC_STRUCT(xd_query);
+   if (q)
+      q->type = type;
+   return (struct pipe_query *)q;
+}
+
+static void
+xd_destroy_query(struct pipe_context *pctx, struct pipe_query *q)
+{
+   FREE(q);
+}
+
+static bool
+xd_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
+{
+   struct xd_query *q = (struct xd_query *)pq;
+
+   q->begin = query_counter(xd_context(pctx), q->type);
+   q->result = 0;
+   return true;
+}
+
+static bool
+xd_end_query(struct pipe_context *pctx, struct pipe_query *pq)
+{
+   struct xd_query *q = (struct xd_query *)pq;
+
+   q->result = query_counter(xd_context(pctx), q->type) - q->begin;
+   return true;
+}
+
+static bool
+xd_get_query_result(struct pipe_context *pctx, struct pipe_query *pq, bool wait,
+                    union pipe_query_result *result)
+{
+   result->u64 = ((struct xd_query *)pq)->result;
+   return true;
+}
+
+static void
+xd_set_active_query_state(struct pipe_context *pctx, bool enable)
+{
+}
+
 void
 xd_draw_init(struct xd_context *ctx)
 {
@@ -1841,6 +2102,7 @@ xd_draw_init(struct xd_context *ctx)
 
    util_dynarray_init(&ctx->draws, NULL);
    util_dynarray_init(&ctx->pass_bufs, NULL);
+   util_dynarray_init(&ctx->pass_writes, NULL);
    util_dynarray_init(&ctx->uniforms, NULL);
    util_dynarray_init(&ctx->retired, NULL);
    p->create_vs_state = xd_create_gfx_state;
@@ -1862,6 +2124,15 @@ xd_draw_init(struct xd_context *ctx)
    p->delete_sampler_state = xd_delete_state;
    p->clear = xd_clear;
    p->draw_vbo = xd_draw_vbo;
+   p->create_stream_output_target = xd_create_so_target;
+   p->stream_output_target_destroy = xd_so_target_destroy;
+   p->set_stream_output_targets = xd_set_so_targets;
+   p->create_query = xd_create_query;
+   p->destroy_query = xd_destroy_query;
+   p->begin_query = xd_begin_query;
+   p->end_query = xd_end_query;
+   p->get_query_result = xd_get_query_result;
+   p->set_active_query_state = xd_set_active_query_state;
 }
 
 void
@@ -1872,8 +2143,12 @@ xd_draw_fini(struct xd_context *ctx)
    pipe_resource_reference(&ctx->zs, NULL);
    for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t)
       pipe_sampler_view_reference(&ctx->fs_views[t], NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->so); ++i)
+      pipe_so_target_reference(&ctx->so[i], NULL);
+   pipe_resource_reference(&ctx->xfb_spare, NULL);
    util_dynarray_fini(&ctx->draws);
    util_dynarray_fini(&ctx->pass_bufs);
+   util_dynarray_fini(&ctx->pass_writes);
    util_dynarray_fini(&ctx->uniforms);
    util_dynarray_fini(&ctx->retired);
 }

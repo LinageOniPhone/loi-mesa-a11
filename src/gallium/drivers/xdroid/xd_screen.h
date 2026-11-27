@@ -36,6 +36,9 @@ struct xd_resource {
    bool stencil;         /* a stencil plane follows (Z24S8 and the like) */
    bool stencil_valid;
    uint8_t stencil_clear;
+   /* buffers: the last submitted pass that writes it (transform feedback;
+    * a map waits for it), 0 when none */
+   uint64_t write_point;
 };
 
 /*

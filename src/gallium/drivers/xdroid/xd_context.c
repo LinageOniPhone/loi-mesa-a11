@@ -59,6 +59,22 @@ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned le
    struct pipe_transfer *t;
 
    /*
+    * Transform feedback: a pass writes this buffer. It runs first (a
+    * recorded one) and is waited for, read or write: new storage would
+    * lose what it writes.
+    */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+      struct xd_resource *res = xd_resource(pres);
+
+      if (xd_draw_writes(xd_context(pctx), pres))
+         xd_draw_flush(xd_context(pctx));
+      if (res->write_point) {
+         xd_wait_point(xd_dev(pctx), res->write_point, -1);
+         res->write_point = 0;
+      }
+   }
+
+   /*
     * The recorded pass reads buffers when it runs, at the addresses of
     * their storage when the draws were recorded: a write before then gets
     * new storage (the old contents copied unless all of it is discarded),

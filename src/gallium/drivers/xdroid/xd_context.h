@@ -76,6 +76,15 @@ struct xd_context {
    struct util_dynarray draws;      /* struct xd_draw */
    unsigned pass_vertices;          /* the recorded draws' vertices (XD_PASS_VERTICES) */
    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
+   struct util_dynarray pass_writes; /* struct pipe_resource *: buffers they write
+                                      * (transform feedback), also in pass_bufs */
+   /* transform feedback: the bound targets, the rasterizer's discard, and
+    * the primitive counts the queries read (counted on the CPU) */
+   struct pipe_stream_output_target *so[4];
+   unsigned num_so;
+   struct pipe_resource *xfb_spare;   /* stores of vertices not captured (xd_gl.h) */
+   bool rast_discard;
+   uint64_t prims_generated, prims_emitted;
    struct util_dynarray retired;
    struct util_dynarray uniforms;   /* the pass's uniform copies read from memory (xd_gl.c) */    /* struct xd_bo *: buffers' old storage the draws read */
 };
@@ -105,6 +114,8 @@ void xd_draw_fini(struct xd_context *ctx);
 void xd_draw_flush(struct xd_context *ctx);
 /* whether the recorded pass reads or renders into a resource */
 bool xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres);
+/* whether the recorded pass writes a buffer (transform feedback) */
+bool xd_draw_writes(struct xd_context *ctx, struct pipe_resource *pres);
 /* a buffer's storage the recorded pass reads, kept until the pass ran */
 void xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo);
 

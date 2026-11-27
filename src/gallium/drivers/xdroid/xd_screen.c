@@ -254,7 +254,8 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           !xd_gl_vertex_format_supported(format))
          return false;
       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
-                        PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER));
+                        PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
+                        PIPE_BIND_STREAM_OUTPUT));
    }
    if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "formats"))
       fprintf(stderr, "xdroid: is_format_supported %s target %u bind %#x\n",
@@ -336,6 +337,12 @@ xd_init_caps(struct xd_screen *screen)
    /* instancing: a draw per instance (xd_draw.c) */
    caps->vs_instanceid = true;
    caps->vertex_element_instance_divisor = true;
+   /* transform feedback: stored by the vertex shader (xd_gl.c), so no
+    * limit of the hardware's; NIR's xfb offsets reach 1020 bytes */
+   caps->max_stream_output_buffers = 4;
+   caps->max_stream_output_separate_components = 64;
+   caps->max_stream_output_interleaved_components = 128;
+   caps->stream_output_pause_resume = true;
    caps->max_vertex_element_src_offset = 2047;
    caps->packed_uniforms = true;
    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as

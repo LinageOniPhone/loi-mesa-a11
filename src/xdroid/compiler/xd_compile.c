@@ -452,10 +452,66 @@ compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
    return ok;
 }
 
+/* the instructions of a block numbered in order */
+static void
+number_block(nir_block *block)
+{
+   unsigned i = 0;
+
+   nir_foreach_instr(instr, block)
+      instr->index = i++;
+}
+
+/*
+ * Loads marked free to reorder (ACCESS_CAN_REORDER: memory nothing writes
+ * meanwhile) moved down to their first use in the block. nir_schedule keeps
+ * every load_global and store_global in program order, so a vertex shader
+ * that pulls its attributes at the top and stores transform feedback at
+ * the bottom held every attribute live until the first store (two mat4
+ * captured: 72 halves, spilled); in use order the loads and stores
+ * interleave.
+ */
+static void
+sink_reorderable_loads(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         number_block(block);
+         nir_foreach_instr_reverse_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if ((load->intrinsic != nir_intrinsic_load_global &&
+                 load->intrinsic != nir_intrinsic_load_global_constant) ||
+                !(nir_intrinsic_access(load) & ACCESS_CAN_REORDER))
+               continue;
+            nir_instr *first = NULL;
+            bool local = true;
+            nir_foreach_use_including_if(src, &load->def) {
+               nir_instr *use = nir_src_is_if(src) ? NULL : nir_src_parent_instr(src);
+               if (!use || use->block != block || use->type == nir_instr_type_phi) {
+                  local = false;
+                  break;
+               }
+               if (!first || use->index < first->index)
+                  first = use;
+            }
+            if (!local || !first || nir_instr_next(instr) == first)
+               continue;
+            nir_instr_move(nir_before_instr(first), instr);
+            number_block(block);
+         }
+      }
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+}
+
 bool
 xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
    const struct xd_binary in = *out;
+
+   sink_reorderable_loads(nir);
    nir_shader *plain = nir_shader_clone(NULL, nir);
 
    /* schedule within blocks to keep register pressure down (loads close to

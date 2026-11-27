@@ -32,6 +32,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
 #include "compiler/nir/nir_lower_blend.h"
+#include "compiler/nir/nir_xfb_info.h"
 #include "util/format/u_format.h"
 #include "util/format_srgb.h"
 #include "util/log.h"
@@ -54,6 +55,20 @@ uniform_end(nir_intrinsic_instr *intr, bool *direct)
       return 4 * (nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0])) +
              intr->def.num_components * intr->def.bit_size / 8;
    return 4 * (nir_intrinsic_base(intr) + MAX2(nir_intrinsic_range(intr), 1));
+}
+
+/*
+ * A load of memory no draw writes while it runs (vertex and index buffers,
+ * the uniforms' copy: GL forbids capturing into a buffer the draw reads):
+ * free to move past stores, so the compiler can take it to its use
+ * (xd_compile.c) instead of keeping every load ahead of transform
+ * feedback's stores.
+ */
+static nir_def *
+read_only(nir_def *load)
+{
+   nir_intrinsic_set_access(nir_def_as_intrinsic(load), ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+   return load;
 }
 
 static bool
@@ -94,6 +109,13 @@ xd_gl_uniform_layout(nir_shader *nir)
    ul.l.ubo_ptr = 0;
    ul.l.inst = 0;
    nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
+   /* transform feedback: its block (outputs it captures) */
+   if (xd_gl_xfb_strides(nir, NULL)) {
+      ul.l.xfb = ul.l.base;
+      ul.l.base += XD_XFB_BLOCK;
+   } else {
+      ul.l.xfb = -1;
+   }
    /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
    if (ul.l.inst) {
       ul.l.inst = ul.l.base;
@@ -205,8 +227,8 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                             .range = 8);
       nir_def *at = nir_iadd_imm(b, off, 4 * nir_intrinsic_base(intr));
       at = nir_umin(b, at, nir_imm_int(b, ul->size > bytes ? ul->size - bytes : 0));
-      v = nir_load_global(b, nir_iadd(b, ptr, nir_u2u64(b, at)), 4, intr->def.num_components,
-                          intr->def.bit_size);
+      v = read_only(nir_load_global(b, nir_iadd(b, ptr, nir_u2u64(b, at)), 4,
+                                    intr->def.num_components, intr->def.bit_size));
    }
    nir_def_replace(&intr->def, v);
    return true;
@@ -225,14 +247,15 @@ load_channel(nir_builder *b, nir_def *addr, const struct util_format_channel_des
        * together */
       nir_def *v = NULL;
       for (unsigned i = 0; i < ch->size / 8; ++i) {
-         nir_def *byte = nir_u2u32(b, nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8 + i),
-                                                      1, 1, 8));
+         nir_def *byte = nir_u2u32(b, read_only(nir_load_global(
+                                         b, nir_iadd_imm(b, addr, ch->shift / 8 + i), 1, 1, 8)));
          byte = i ? nir_ishl_imm(b, byte, 8 * i) : byte;
          v = v ? nir_ior(b, v, byte) : byte;
       }
       raw = ch->size == 32 ? v : nir_u2u16(b, v);
    } else {
-      raw = nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8), ch->size / 8, 1, ch->size);
+      raw = read_only(nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8), ch->size / 8, 1,
+                                      ch->size));
    }
 
    switch (ch->type) {
@@ -271,8 +294,8 @@ pulled_vertex(nir_builder *b, unsigned index_size)
    if (!index_size)
       return n;
    nir_def *ib = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 0, .range = 8);
-   nir_def *idx = nir_load_global(b, nir_iadd(b, ib, nir_u2u64(b, nir_imul_imm(b, n, index_size))),
-                                  index_size, 1, 8 * index_size);
+   nir_def *idx = read_only(nir_load_global(b, nir_iadd(b, ib, nir_u2u64(b, nir_imul_imm(b, n, index_size))),
+                                            index_size, 1, 8 * index_size));
    return nir_iadd(b, nir_u2u32(b, idx),
                    nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 12, .range = 4));
 }
@@ -316,6 +339,87 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * The buffers a vertex shader captures into and their strides in bytes
+ * (st/mesa's xfb info: the strides, and on each store_output the buffer
+ * and dword offset of the components it captures). Returns a mask of the
+ * buffers.
+ */
+unsigned
+xd_gl_xfb_strides(const nir_shader *nir, unsigned stride[XD_XFB_BUFFERS])
+{
+   unsigned mask = 0;
+
+   if (nir->info.stage != MESA_SHADER_VERTEX || !nir->xfb_info || !nir->xfb_info->output_count)
+      return 0;
+   for (unsigned b = 0; b < XD_XFB_BUFFERS; ++b) {
+      if (stride)
+         stride[b] = 4 * nir->info.xfb_stride[b];
+      if ((nir->xfb_info->buffers_written >> b & 1) && nir->info.xfb_stride[b])
+         mask |= 1u << b;
+   }
+   return mask;
+}
+
+/*
+ * A captured output: its components also stored to their buffer at the
+ * vertex's place (the block's address + vertex_id * stride + offset),
+ * for vertices of the primitives that fit (vertex_id < the block's count);
+ * the others store to the spare buffer (XD_XFB_SPARE).
+ */
+static bool
+lower_xfb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct xd_uniform_layout *l = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output || l->xfb < 0 ||
+       !nir_intrinsic_has_io_xfb(intr))
+      return false;
+   nir_io_xfb x[2] = { nir_intrinsic_io_xfb(intr), nir_intrinsic_io_xfb2(intr) };
+   const unsigned comp = nir_intrinsic_component(intr), wrmask = nir_intrinsic_write_mask(intr);
+   nir_def *v = intr->src[0].ssa;
+   bool any = false;
+
+   for (unsigned a = 0; a < 4; ++a)
+      any |= x[a / 2].out[a % 2].num_components != 0;
+   if (!any)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   /* 16-bit outputs (mediump) are captured as 32-bit values */
+   if (v->bit_size == 16) {
+      const nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+      v = t == nir_type_float ? nir_f2f32(b, v) : t == nir_type_int ? nir_i2i32(b, v)
+                                                                    : nir_u2u32(b, v);
+   }
+   nir_def *vid = nir_load_vertex_id(b);
+   nir_def *limit = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
+                                           .base = l->xfb + XD_XFB_LIMIT, .range = 4);
+   nir_def *capture = nir_ult(b, vid, limit);
+   nir_def *spare = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0),
+                                           .base = l->xfb + XD_XFB_SPARE, .range = 8);
+   for (unsigned a = 0; a < 4; ++a) {
+      const unsigned n = x[a / 2].out[a % 2].num_components;
+      const unsigned buf = x[a / 2].out[a % 2].buffer, off = x[a / 2].out[a % 2].offset;
+      if (!n || buf >= XD_XFB_BUFFERS)
+         continue;
+      nir_def *base = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0),
+                                             .base = l->xfb + 8 * buf, .range = 8);
+      nir_def *stride = nir_imm_int(b, 4 * b->shader->info.xfb_stride[buf]);
+      nir_def *addr = nir_iadd_imm(b, nir_bcsel(b, capture,
+                                                nir_iadd(b, base, nir_u2u64(b, nir_imul(b, vid, stride))),
+                                                spare),
+                                   4 * off);
+      /* component a + k of the slot is the stored value's a + k - comp */
+      for (unsigned k = 0; k < n; ++k) {
+         const unsigned c = a + k - comp;
+         if (a + k < comp || c >= v->num_components || !(wrmask >> c & 1))
+            continue;
+         nir_store_global(b, nir_iadd_imm(b, addr, 4 * k), 4, nir_channel(b, v, c), 0x1);
+      }
+   }
+   return true;
+}
+
 /* outputs the driver has no slot for yet: point size, clip vertex, layer... */
 struct drop_output_state {
    bool point_size[2];   /* a point draw: keep the size; set when kept */
@@ -333,6 +437,12 @@ drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location;
    if (b->shader->info.stage == MESA_SHADER_FRAGMENT || loc == VARYING_SLOT_POS)
       return false;
+   /* written for transform feedback only (lower_xfb has stored it), not a
+    * varying: dropped, or the fragment shader's varyings would not match */
+   if (nir_intrinsic_io_semantics(intr).no_varying) {
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    if (loc >= VARYING_SLOT_VAR0) {
       /* a varying the fragment shader does not read (GLSL allows it; dEQP's
        * gl_FragData[int(v_index)] with one draw buffer leaves v_index unread):
@@ -830,6 +940,9 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
                (void *)vl);
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
+   /* transform feedback: before outputs are dropped and z moves */
+   if (nir->info.stage == MESA_SHADER_VERTEX && vl && vl->xfb)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_xfb, nir_metadata_control_flow, &ul.l);
    struct drop_output_state dos = { { vl && vl->points, false }, vl ? vl->fs_locs : ~0ull };
    bool *point_size = dos.point_size;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, &dos);

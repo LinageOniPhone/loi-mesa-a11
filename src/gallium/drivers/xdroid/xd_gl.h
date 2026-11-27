@@ -33,6 +33,8 @@ struct xd_vertex_layout {
    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
                                    * VARYING_SLOT_VAR0): the vertex shader's others are
                                    * dropped */
+   bool xfb;                      /* transform feedback: the outputs it captures stored
+                                   * to its buffers (the push block at ul.xfb) */
 };
 
 /* the blend state a fragment shader variant is compiled for (compared
@@ -71,7 +73,26 @@ struct xd_uniform_layout {
    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
    int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
    int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
+   int xfb;         /* push offset of the transform feedback block, or -1: a shader
+                     * that captures outputs (XD_XFB_*) */
 };
+
+/*
+ * Transform feedback in the vertex shader (OpenGL ES 3.0 captures from
+ * DrawArrays of points, lines or triangles only, so vertex k of a draw is
+ * the buffers' vertex k): the block holds each buffer's address for the
+ * draw's first vertex (u64, 0 for a buffer it does not write), the
+ * vertices to capture (u32: those of whole primitives that fit) and a
+ * spare buffer's address (u64) that the other vertices store to: a select
+ * of the address, not a branch, so the stores leave the shader one block
+ * (nir_schedule works within blocks; with branches every captured value
+ * was computed first, all live at once, and big captures spilled).
+ */
+#define XD_XFB_BUFFERS 4
+#define XD_XFB_LIMIT   32      /* the vertex count's offset in the block */
+#define XD_XFB_SPARE   40      /* the spare buffer's address */
+#define XD_XFB_BLOCK   48
+#define XD_XFB_SPARE_SIZE 1024 /* NIR's xfb offsets reach 1020 bytes */
 /* the uniform buffers' table in the pass's uniform memory: per constant
  * buffer index, its GPU address (u64) and size in bytes (u32), 16 bytes */
 #define XD_UBO_ENTRY 16
@@ -80,6 +101,7 @@ struct xd_uniform_layout {
 #define XD_FACE_SWAP   1u
 #define XD_FACE_ALWAYS 2u
 struct xd_uniform_layout xd_gl_uniform_layout(struct nir_shader *nir);
+unsigned xd_gl_xfb_strides(const struct nir_shader *nir, unsigned stride[XD_XFB_BUFFERS]);
 
 void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl,
                    const struct xd_blend_key *bk);
