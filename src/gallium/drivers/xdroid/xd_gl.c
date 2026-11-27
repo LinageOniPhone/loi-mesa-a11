@@ -241,6 +241,33 @@ load_channel(nir_builder *b, nir_def *addr, const struct util_format_channel_des
 {
    nir_def *raw;
 
+   /* a channel packed with others in a 32-bit word (GL's 2_10_10_10
+    * formats): the word, then the channel's bits, sign-extended for the
+    * signed formats; then converted as a channel of its own */
+   if (ch->shift % 8 || (ch->size != 8 && ch->size != 16 && ch->size != 32)) {
+      struct util_format_channel_description w32 = {
+         .type = UTIL_FORMAT_TYPE_UNSIGNED, .size = 32, .pure_integer = true,
+      };
+      nir_def *w = load_channel(b, addr, &w32, unaligned);
+      /* (shifts rather than bitfield_extract, which the compiler lacks) */
+      nir_def *v = ch->type == UTIL_FORMAT_TYPE_SIGNED
+                      ? nir_ishr_imm(b, nir_ishl_imm(b, w, 32 - ch->shift - ch->size),
+                                     32 - ch->size)
+                      : nir_iand_imm(b, nir_ushr_imm(b, w, ch->shift),
+                                     (1ull << ch->size) - 1);
+      const double max = ch->type == UTIL_FORMAT_TYPE_SIGNED
+                            ? (double)((1ull << (ch->size - 1)) - 1)
+                            : (double)((1ull << ch->size) - 1);
+      if (ch->pure_integer)
+         return v;
+      nir_def *f = ch->type == UTIL_FORMAT_TYPE_SIGNED ? nir_i2f32(b, v) : nir_u2f32(b, v);
+      if (!ch->normalized)
+         return f;
+      f = nir_fmul_imm(b, f, 1.0 / max);
+      /* ES 3.0's signed rule: max(c / (2^(b-1) - 1), -1) */
+      return ch->type == UTIL_FORMAT_TYPE_SIGNED ? nir_fmax(b, f, nir_imm_float(b, -1.0f)) : f;
+   }
+
    if (unaligned && ch->size > 8) {
       /* GLES allows any stride and offset; the GPU's wider loads need
        * alignment (dEQP's 17-byte strides read garbage): bytes, put
@@ -564,8 +591,11 @@ xd_gl_vertex_format_supported(enum pipe_format f)
 
       if (ch->type == UTIL_FORMAT_TYPE_VOID)
          continue;
-      if (ch->shift % 8 || (ch->size != 8 && ch->size != 16 && ch->size != 32) ||
-          (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size == 8) ||
+      /* packed channels: within one 32-bit word, integers (2_10_10_10) */
+      const bool packed = ch->shift % 8 || (ch->size != 8 && ch->size != 16 && ch->size != 32);
+      if (packed && (d->block.bits != 32 || ch->type == UTIL_FORMAT_TYPE_FLOAT))
+         return false;
+      if ((ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size == 8) ||
           (ch->type != UTIL_FORMAT_TYPE_FLOAT && ch->type != UTIL_FORMAT_TYPE_UNSIGNED &&
            ch->type != UTIL_FORMAT_TYPE_SIGNED))
          return false;

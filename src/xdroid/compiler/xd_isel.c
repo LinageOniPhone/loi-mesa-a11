@@ -1164,6 +1164,32 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
       return;
    }
 
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddy_coarse: {
+      /* across the 2x2 quad, per component: Apple's dfdx (0a DD AA 24,
+       * fop 4) and dfdy (34, fop 6), the M1's numbers; fine and coarse
+       * alike, as Apple has one of each (2026-11-28, g10-compile.py) */
+      const unsigned bits = intr->def.bit_size;
+      if (bits != 32 && bits != 16) {
+         fail(c, &intr->instr, "derivative size");
+         return;
+      }
+      const bool x = intr->intrinsic == nir_intrinsic_ddx ||
+                     intr->intrinsic == nir_intrinsic_ddx_fine ||
+                     intr->intrinsic == nir_intrinsic_ddx_coarse;
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         struct val *sv = get_val(c, val_of(c, intr->src[0].ssa, i), &intr->instr);
+         struct xd_ins t = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = x ? 0x4 : 0x6};
+         t.src[0] = reg_of(c, sv, &intr->instr);
+         *val_of(c, &intr->def, i) = ssa_val(push_def(c, &t, bits), bits);
+      }
+      return;
+   }
+
    case nir_intrinsic_load_frag_coord:
       for (unsigned i = 0; i < 4; ++i)
          *val_of(c, &intr->def, i) =

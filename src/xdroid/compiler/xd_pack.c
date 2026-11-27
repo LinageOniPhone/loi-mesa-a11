@@ -234,7 +234,9 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
     * along triangle edges: dEQP's cube specification cases) */
    bool samples = false;
    xd_foreach_ins(s, I)
-      samples |= I->op == XD_OP_TEX;
+      /* derivatives need the quad's helper invocations too (Apple's
+       * dfdx/dfdy programs read their first varying without 10) */
+      samples |= I->op == XD_OP_TEX || (I->op == XD_OP_FOP && (I->fop == 0x4 || I->fop == 0x6));
    xd_foreach_ins(s, I) {
       unsigned hi;
       switch (I->op) {
