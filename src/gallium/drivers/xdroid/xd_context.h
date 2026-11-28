@@ -53,6 +53,7 @@ struct xd_context {
    bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
    bool scissor_enable;             /* the rasterizer's scissor test */
    bool front_ccw;                  /* GL's front faces wind counter-clockwise (st's view) */
+   bool clip_halfz;                 /* EXT_clip_control's zero-to-one depth */
    bool sprite_upper_left;          /* gl_PointCoord's origin at the top (st's view) */
    uint8_t line_width;              /* ISPA's line width (xd_draw.c) */
    struct primconvert_context *primconvert; /* strips with flat varyings as lists */
@@ -88,6 +89,7 @@ struct xd_context {
    struct {
       struct pipe_resource *tex;
       unsigned level, layer;
+      unsigned samples;             /* the surface's (multisampled render to texture) */
       enum pipe_format format;
    } cbuf[XD_MAX_RTS];
    unsigned nr_cbufs;

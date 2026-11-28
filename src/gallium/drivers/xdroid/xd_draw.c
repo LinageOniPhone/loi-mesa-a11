@@ -743,6 +743,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
    *cull |= rs->front_ccw ? 1 << 10 : 0;
    *cull |= rs->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT ? 1 << 11 : 0;
    *cull |= rs->rasterizer_discard ? 1 << 12 : 0;
+   *cull |= rs->clip_halfz ? 1 << 13 : 0;
    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
    /* lines: their width in ISPA bits 8-15 (iOS's 0x0f: one pixel), up to
     * 16 pixels */
@@ -765,6 +766,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
    xd_context(pctx)->front_ccw = v >> 10 & 1;
    xd_context(pctx)->sprite_upper_left = v >> 11 & 1;
    xd_context(pctx)->rast_discard = v >> 12 & 1;
+   xd_context(pctx)->clip_halfz = v >> 13 & 1;
    xd_context(pctx)->offset_tri = r && r->offset_tri;
    xd_context(pctx)->line_width = r ? r->line_width : 0x0f;
    if (r)
@@ -961,6 +963,7 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
       changed = (b ? fb->cbufs[i].texture : NULL) != ctx->cbuf[i].tex ||
                 (b && (fb->cbufs[i].level != ctx->cbuf[i].level ||
                        fb->cbufs[i].first_layer != ctx->cbuf[i].layer ||
+                       fb->cbufs[i].nr_samples != ctx->cbuf[i].samples ||
                        fb->cbufs[i].format != ctx->cbuf[i].format));
    }
    if (changed)
@@ -973,15 +976,31 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
       pipe_resource_reference(&ctx->cbuf[i].tex, b ? fb->cbufs[i].texture : NULL);
       ctx->cbuf[i].level = b ? fb->cbufs[i].level : 0;
       ctx->cbuf[i].layer = b ? fb->cbufs[i].first_layer : 0;
+      ctx->cbuf[i].samples = b ? fb->cbufs[i].nr_samples : 0;
       ctx->cbuf[i].format = b ? fb->cbufs[i].format : PIPE_FORMAT_NONE;
       fmt[i] = ctx->cbuf[i].format;
       if (b) {
          nbound++;
          last = i + 1;
-         samples = MAX2(samples, fb->cbufs[i].texture->nr_samples);
+         /* EXT_multisampled_render_to_texture: the surface's samples on a
+          * single-sampled texture; a pass keeps only the resolved image
+          * anyway, which is that extension's rule */
+         samples = MAX2(samples, MAX2(fb->cbufs[i].texture->nr_samples, fb->cbufs[i].nr_samples));
       }
    }
    ctx->nr_cbufs = nr;
+   /* a depth-stencil texture rendered multisampled (the extension's second
+    * version) has one sample stored per pixel: such passes run at that
+    * count (correct, without antialiasing) */
+   if (fb->zsbuf.texture && fb->zsbuf.nr_samples > MAX2(fb->zsbuf.texture->nr_samples, 1) &&
+       samples > MAX2(fb->zsbuf.texture->nr_samples, 1)) {
+      static bool once;
+      if (!once)
+         mesa_logw("xdroid: multisampled rendering into a single-sampled depth texture runs "
+                   "at %u sample(s)", MAX2(fb->zsbuf.texture->nr_samples, 1));
+      once = true;
+      samples = MAX2(fb->zsbuf.texture->nr_samples, 1);
+   }
 
    /* the client's tile programs: the layout, with fewer samples if the
     * tile buffer would not fit (the kernel's 32 KiB) */
@@ -1387,6 +1406,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       vl.index_size = info->index_size;
       vl.points = info->mode == MESA_PRIM_POINTS;
       vl.xfb = xfb_vpp != 0;
+      vl.halfz = ctx->clip_halfz;
       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i) {
          vl.vary_kind[i] = ctx->fs->vary_kind[i];
          vl.fs_locs |= 1ull << (ctx->fs->vary_loc[i] & 63);
@@ -1647,11 +1667,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .ispa = { ispas[0], ispas[1] }, .ispb = { ispbs[0], ispbs[1] }, .ispctl = ispctl,
          /* the viewport's z; for an OpenGL vertex shader, which moves z
           * from GL's -w..w to the hardware's 0..w (xd_gl.c), offset - scale
-          * and twice the scale */
+          * and twice the scale; under clip_halfz z stays and so does the
+          * viewport */
          .depth = { ctx->has_viewport ? ctx->viewport.translate[2] -
-                                           (ctx->vs->gl_nir ? ctx->viewport.scale[2] : 0.0f)
+                                           (ctx->vs->gl_nir && !ctx->clip_halfz
+                                               ? ctx->viewport.scale[2] : 0.0f)
                                       : 0.0f,
-                    ctx->has_viewport ? ctx->viewport.scale[2] * (ctx->vs->gl_nir ? 2.0f : 1.0f)
+                    ctx->has_viewport ? ctx->viewport.scale[2] *
+                                           (ctx->vs->gl_nir && !ctx->clip_halfz ? 2.0f : 1.0f)
                                       : 1.0f },
          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
          .count = draws[i].count, .flat_last = ctx->flat_last,

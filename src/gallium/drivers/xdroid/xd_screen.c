@@ -484,6 +484,12 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_texel_offset = 7;
    /* depth comparisons in the sample (GL_TEXTURE_COMPARE_MODE) */
    caps->texture_shadow_map = true;
+   /* EXT_clip_control: zero-to-one depth is the hardware's own clip volume
+    * (xd_gl.c clip_minus_one is left out); st/mesa flips for the origin */
+   caps->clip_halfz = true;
+   /* EXT_multisampled_render_to_texture: surfaces with more samples than
+    * their texture (xd_draw.c: the pass's samples, resolved at the end) */
+   caps->surface_sample_count = true;
    /* textureLod and textureGrad in fragment shaders (xd_isel.c: the
     * sample's explicit level and gradients); ES 3.0 needs them */
    caps->fragment_shader_texture_lod = true;

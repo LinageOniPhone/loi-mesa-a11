@@ -33,6 +33,8 @@ struct xd_vertex_layout {
    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
                                    * VARYING_SLOT_VAR0): the vertex shader's others are
                                    * dropped */
+   bool halfz;                    /* glClipControl's zero-to-one depth: z already in the
+                                   * hardware's 0..w, not moved (xd_gl.c clip_minus_one) */
    bool xfb;                      /* transform feedback: the outputs it captures stored
                                    * to its buffers (the push block at ul.xfb) */
 };

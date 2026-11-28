@@ -585,7 +585,8 @@ drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * GL's clip volume has z from -w to w, the hardware's (as Vulkan's) from 0
  * to w: the vertex shader's position z becomes (z + w) / 2, the draw's
  * viewport z scale doubles and its offset loses the old scale (xd_draw.c),
- * the same depths. GLES has no glClipControl (no clip_halfz cap).
+ * the same depths. Under EXT_clip_control's GL_ZERO_TO_ONE (the
+ * rasterizer's clip_halfz) z is left alone and the viewport kept.
  */
 static bool
 clip_minus_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -1292,7 +1293,7 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
             exec_node_remove(&var->node);
       }
    }
-   if (nir->info.stage == MESA_SHADER_VERTEX)
+   if (nir->info.stage == MESA_SHADER_VERTEX && !(vl && vl->halfz))
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
                NULL);
    /* a point draw: the size after the varyings (as Mesa's PowerVR driver
