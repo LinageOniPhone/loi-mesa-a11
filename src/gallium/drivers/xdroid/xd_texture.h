@@ -122,6 +122,13 @@ xd_format_rt_twiddled(enum pipe_format f)
 struct xd_sampler_view {
    struct pipe_sampler_view base;
    uint8_t swizzle[4]; /* the image state's: 0-3 a channel, 4 one, 5 zero */
+   /* a layered texture's view of part of its levels (base level above 0,
+    * max level below the last): those levels copied into a texture of their own (the hardware finds a
+    * slice from the chain's size, so the image state cannot start at the
+    * base level, and a lod clamp leaves the min/mag choice at level 0's
+    * scale), refreshed when the texture's seq moved */
+   struct pipe_resource *shadow;
+   unsigned shadow_seq;
 };
 
 /* the image state (24 bytes) of a view */

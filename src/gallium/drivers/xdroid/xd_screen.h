@@ -45,6 +45,9 @@ struct xd_resource {
    /* buffers: the last submitted pass that writes it (transform feedback;
     * a map waits for it), 0 when none */
    uint64_t write_point;
+   /* textures: counts writes (maps for writing, draws into it), for the
+    * views that copy levels (xd_sampler_view.shadow) */
+   unsigned seq;
 };
 
 /*

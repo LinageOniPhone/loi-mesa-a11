@@ -804,6 +804,23 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
    v->base.texture = NULL;
    pipe_resource_reference(&v->base.texture, tex);
    v->base.context = pctx;
+   /* a layered texture from a base level above 0 or to a max level below
+    * its last: its own copy of those levels (xd_sampler_view.shadow; the
+    * sampler's lod clamp left 17 pixels of texture.mipmap.cube.max_level
+    * on another level) */
+   const unsigned b = MIN2(templ->u.tex.first_level, tex->last_level);
+   if (res->twiddled && tex->target != PIPE_TEXTURE_2D &&
+       (b > 0 || templ->u.tex.last_level < tex->last_level)) {
+      struct pipe_resource t = *tex;
+      t.width0 = u_minify(tex->width0, b);
+      t.height0 = u_minify(tex->height0, b);
+      if (tex->target == PIPE_TEXTURE_3D)
+         t.depth0 = u_minify(tex->depth0, b);
+      t.last_level = MAX2(MIN2(templ->u.tex.last_level, tex->last_level), b) - b;
+      t.bind = PIPE_BIND_SAMPLER_VIEW;
+      v->shadow = pctx->screen->resource_create(pctx->screen, &t);
+      v->shadow_seq = res->seq - 1;
+   }
    /* the view's swizzle over the format's (the components' order in memory) */
    const struct util_format_description *desc = util_format_description(templ->format);
    const unsigned char vs[4] = { templ->swizzle_r, templ->swizzle_g, templ->swizzle_b,
@@ -821,8 +838,57 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
 static void
 xd_sampler_view_destroy(struct pipe_context *pctx, struct pipe_sampler_view *v)
 {
+   pipe_resource_reference(&((struct xd_sampler_view *)v)->shadow, NULL);
    pipe_resource_reference(&v->texture, NULL);
    FREE(v);
+}
+
+/* a view's levels copied again where its texture changed (before a draw
+ * records anything: the maps may run the pass) */
+static void
+xd_refresh_shadow(struct pipe_context *pctx, struct pipe_sampler_view *pv)
+{
+   struct xd_sampler_view *v = (struct xd_sampler_view *)pv;
+   struct pipe_resource *src = pv ? pv->texture : NULL;
+   if (!v || !v->shadow || v->shadow_seq == xd_resource(src)->seq)
+      return;
+   const unsigned b = MIN2(pv->u.tex.first_level, src->last_level);
+   struct pipe_resource *dst = v->shadow;
+   const unsigned bpp = util_format_get_blocksize(dst->format);
+   for (unsigned l = 0; l <= dst->last_level; ++l) {
+      const unsigned w = u_minify(dst->width0, l), h = u_minify(dst->height0, l);
+      const unsigned layers = dst->target == PIPE_TEXTURE_3D ? u_minify(dst->depth0, l)
+                              : dst->target == PIPE_TEXTURE_CUBE ? 6 : MAX2(dst->array_size, 1);
+      for (unsigned z = 0; z < layers; ++z) {
+         struct pipe_box box;
+         struct pipe_transfer *st, *dt;
+         u_box_2d_zslice(0, 0, z, w, h, &box);
+         const uint8_t *s = pctx->texture_map(pctx, src, b + l, PIPE_MAP_READ, &box, &st);
+         uint8_t *d = s ? pctx->texture_map(pctx, dst, l, PIPE_MAP_WRITE, &box, &dt) : NULL;
+         for (unsigned y = 0; d && y < h; ++y)
+            memcpy(d + (size_t)y * dt->stride, s + (size_t)y * st->stride, (size_t)w * bpp);
+         if (d)
+            pctx->texture_unmap(pctx, dt);
+         if (s)
+            pctx->texture_unmap(pctx, st);
+      }
+   }
+   v->shadow_seq = xd_resource(src)->seq;
+}
+
+/* the view a draw samples: the copy's, from its level 0 */
+static const struct xd_sampler_view *
+xd_draw_view(struct pipe_sampler_view *pv, struct xd_sampler_view *tmp)
+{
+   struct xd_sampler_view *v = (struct xd_sampler_view *)pv;
+   if (!v->shadow)
+      return v;
+   *tmp = *v;
+   tmp->base.texture = v->shadow;
+   tmp->base.u.tex.first_level = 0;
+   tmp->base.u.tex.last_level = v->shadow->last_level;
+   tmp->shadow = NULL;
+   return tmp;
 }
 
 static void
@@ -982,6 +1048,9 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
               ctx->draws.size ? " (after draws)" : "");
    if (!(buffers & (PIPE_CLEAR_COLOR | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
       return;
+   for (unsigned i = 0; i < XD_MAX_RTS; ++i)   /* (views copying levels: xd_refresh_shadow) */
+      if ((buffers & (PIPE_CLEAR_COLOR0 << i)) && ctx->cbuf[i].tex)
+         xd_resource(ctx->cbuf[i].tex)->seq++;
    /* without the clear_scissored cap st/mesa draws scissored clears as
     * quads (the scissor test, GL's clip volume); none reach this */
    if (scissor)
@@ -1147,6 +1216,15 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
               num_draws ? draws[0].count : 0);
    if (!ctx->vs || !ctx->fs || !ctx->target)
       return;
+   /* views with their own copy of a texture's levels: refreshed first;
+    * then the draw counts as a write of its colour buffers */
+   for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t) {
+      xd_refresh_shadow(pctx, ctx->fs_views[t]);
+      xd_refresh_shadow(pctx, ctx->vs_views[t]);
+   }
+   for (unsigned i = 0; i < XD_MAX_RTS; ++i)
+      if (ctx->cbuf[i].tex)
+         xd_resource(ctx->cbuf[i].tex)->seq++;
    /* a buffer an earlier draw of the pass captured into (transform
     * feedback) and this one reads: that pass runs first */
    if (util_dynarray_num_elements(&ctx->pass_writes, struct pipe_resource *)) {
@@ -1658,29 +1736,30 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          continue; /* the hardware's index list counts from vertex 0 */
       }
       for (unsigned t = 0; t < d.ntex; ++t) {
-         struct pipe_resource *tex = ctx->fs_views[t]->texture;
+         struct xd_sampler_view tmp;
+         const struct xd_sampler_view *v = xd_draw_view(ctx->fs_views[t], &tmp);
+         struct pipe_resource *tex = v->base.texture;
          /* a depth texture that was only cleared: its values into memory */
          if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
              !xd_resource(tex)->twiddled)
             xd_zs_materialize(xd_resource(tex));
          pipe_resource_reference(&d.tex[t], tex);
-         xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
-         d.sampler[t] = xd_sampler_levels((struct xd_sampler_view *)ctx->fs_views[t],
-                                          ctx->fs_samplers[t] ? ctx->fs_samplers[t]
-                                                              : XD_SAMPLER_NEAREST_CLAMP);
+         xd_image_state(v, d.tex_state[t]);
+         d.sampler[t] = xd_sampler_levels(v, ctx->fs_samplers[t] ? ctx->fs_samplers[t]
+                                                                 : XD_SAMPLER_NEAREST_CLAMP);
       }
       /* the vertex shader's, in slots 16 on */
       for (unsigned t = 0; t < d.vntex; ++t) {
-         struct pipe_resource *tex = ctx->vs_views[t]->texture;
+         struct xd_sampler_view tmp;
+         const struct xd_sampler_view *v = xd_draw_view(ctx->vs_views[t], &tmp);
+         struct pipe_resource *tex = v->base.texture;
          if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
              !xd_resource(tex)->twiddled)
             xd_zs_materialize(xd_resource(tex));
          pipe_resource_reference(&d.tex[XD_MAX_TEXTURES + t], tex);
-         xd_image_state((struct xd_sampler_view *)ctx->vs_views[t],
-                        d.tex_state[XD_MAX_TEXTURES + t]);
+         xd_image_state(v, d.tex_state[XD_MAX_TEXTURES + t]);
          d.sampler[XD_MAX_TEXTURES + t] =
-            xd_sampler_levels((struct xd_sampler_view *)ctx->vs_views[t],
-                              ctx->vs_samplers[t] ? ctx->vs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP);
+            xd_sampler_levels(v, ctx->vs_samplers[t] ? ctx->vs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP);
       }
       /* instances: a draw each until the draw command's instance count is
        * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the

@@ -269,6 +269,8 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
 
    if (!res->bo->map)
       return NULL; /* an imported buffer its exporter would not map */
+   if (usage & PIPE_MAP_WRITE)
+      res->seq++;
    /* several layers at once: twiddled textures only */
    if (box->depth > 1 && !res->twiddled)
       return NULL;
