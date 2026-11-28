@@ -99,6 +99,10 @@ xd_print(struct xd_shader *s, FILE *fp)
          fprintf(fp, " width %u", I->width);
       if (I->op == XD_OP_LOAD || I->op == XD_OP_STORE)
          fprintf(fp, " format %u mask %x", I->format, I->mask);
+      if (I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE)
+         fprintf(fp, " rt%u F%u offset %u mask %x", I->count, I->format, I->slot, I->mask);
+      if (I->op == XD_OP_WAIT_PIX)
+         fprintf(fp, " %08x", I->label);
       if (I->shift)
          fprintf(fp, " << %u", I->shift);
       if (I->b_sext)

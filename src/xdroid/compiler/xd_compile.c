@@ -434,7 +434,12 @@ xd_preprocess_nir(nir_shader *nir)
 static bool
 compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
-   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w};
+   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w,
+                         .rt_count = MIN2(out->rt_count, 8)};
+   memcpy(s.rt_format, out->rt_format, sizeof(s.rt_format));
+   memcpy(s.rt_offset, out->rt_offset, sizeof(s.rt_offset));
+   memcpy(s.rt_comps, out->rt_comps, sizeof(s.rt_comps));
+   memcpy(s.rt_int, out->rt_int, sizeof(s.rt_int));
    util_dynarray_init(&s.ins, NULL);
    bool ok = xd_select(nir, &s);
 

@@ -218,6 +218,34 @@ pack_mask(struct util_dynarray *out, struct xd_ins *I)
    put(out, raw, 6);
 }
 
+/* Tile store (09/89) and tile read (79/f9), 8 bytes, docs/G10-TILE-STORES.md
+ * section 6:
+ *    op | F0 << 7 | F12 << 8 | reg << 10 | (off & 15) << 20 | (off >> 4) << 32
+ *    | F3 << 48 | size32 << 49 | load << 51 | mask << 52 | 0xff << 56
+ * reg the first register as a half index (r0-r31 only: the field has 6
+ * bits, and Apple's compiler kept every tile register there), the enabled
+ * components packed from it; all samples (b7 ff). Format 4 at offset 0,
+ * all four components, is Apple's single BGRA8Unorm attachment: 09 02 00 00
+ * 00 00 f2 ff from r0-r3 fp32 (f0: fp16 halves), and its [[color(0)]] read
+ * 79 02 .. fa ff (f8: halves); with control flow, where r0 is the mask
+ * counter, Apple reads into r5 (79 2a) and stores from there. */
+static void
+pack_tile(struct util_dynarray *out, struct xd_ins *I)
+{
+   const bool load = I->op == XD_OP_LD_TILE;
+   xd_ref r = load ? I->dst : I->src[0];
+   const unsigned n = util_bitcount(I->mask);
+   check(r.kind == XD_REF_REG && r.index < 64 && I->mask && I->mask < 16 && I->format < 16 &&
+         I->slot < 64);
+   const bool size32 = n && r.bits / n == 32;
+   check(!size32 || !(r.index & 1));
+   const uint64_t F = I->format, off = I->slot;
+   put(out, (load ? 0x79 : 0x09) | (F & 1) << 7 | ((F >> 1) & 3) << 8 |
+               (uint64_t)(r.index & 0x3f) << 10 | (off & 15) << 20 | (off >> 4) << 32 |
+               (F >> 3) << 48 | (uint64_t)size32 << 49 | (uint64_t)load << 51 |
+               (uint64_t)I->mask << 52 | 0xffull << 56, 8);
+}
+
 bool
 xd_pack(struct xd_shader *s, struct util_dynarray *out)
 {
@@ -305,25 +333,9 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
          break;
 
       case XD_OP_LD_TILE:
-         /* the tile's colour as fp32 (Apple's [[color(0)]] read:
-          * 79 02 00 00 00 00 fa ff into r0-r3, the store's layout; f8 ff:
-          * halves). Byte 1 is the first register as a header's destination
-          * (half index << 2 | 2): with control flow, where r0 is the mask
-          * counter, Apple reads into r5 (79 2a) and stores from there. */
-         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 &&
-               (I->dst.bits == 128 || I->dst.bits == 64));
-         put(out, (I->dst.bits == 128 ? 0xfffa000000000079ull : 0xfff8000000000079ull) |
-                  (uint64_t)(I->dst.index << 2 | 2) << 8, 8);
-         break;
-
       case XD_OP_ST_TILE:
-         /* the colour from r0 to a BGRA8Unorm tile, Apple's bytes: fp32 in
-          * r0-r3 (byte 6 = f2) or fp16 in r0l-r1h (f0, fs_half) */
-         check(I->src[0].kind == XD_REF_REG && I->src[0].index < 64);
-         put(out, (I->src[0].bits == 64 ? 0xfff0000000000009ull : 0xfff2000000000009ull) |
-                  (uint64_t)(I->src[0].index << 2 | 2) << 8, 8);
+         pack_tile(out, I);
          break;
-
 
       case XD_OP_TEX: {
          /* docs/G10-ISA.md "Textures": 21 (sample) / 61 (integer

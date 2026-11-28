@@ -88,8 +88,13 @@ enum xd_op {
                     * components: format); mode 0 perspective (51), 1 linear
                     * (11, z), 2 flat (91); tt = centroid 02 / sample 01 */
    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
-   XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
-   XD_OP_LD_TILE,  /* the tile's colour into r0 (dst: 128 bits fp32, 64 fp16), for blending */
+   XD_OP_ST_TILE,  /* src[0] (the masked components packed, r0-r31) to the tile:
+                    * format = tile format F, slot = byte offset in the tile
+                    * pixel, mask = components, count = attachment (listing
+                    * only); 32-bit registers when src[0].bits / components
+                    * is 32 (docs/G10-TILE-STORES.md section 1) */
+   XD_OP_LD_TILE,  /* the tile into dst, the store's fields and layout (for
+                    * blending) */
    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
    XD_OP_DEPTH_OUT, /* the fragment's depth: src[0] (32-bit float, r0-r31) */
    XD_OP_IMAD,     /* dst (32/64-bit) = src[0] (32-bit) * src[1] + src[2] (none: imm
@@ -164,6 +169,10 @@ struct xd_shader {
    bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
    bool frag_vary;     /* fragment: there are varyings (the first read is
                         * marked) */
+   /* fragment: the colour attachments (xd_binary.rt_*; rt_count 0: one
+    * RGBA8 attachment at offset 0, the original tail) */
+   unsigned rt_count;
+   uint8_t rt_format[8], rt_offset[8], rt_comps[8], rt_int[8];
    FILE *debug;
 };
 
@@ -185,6 +194,24 @@ struct xd_binary {
     * varying table then has w's slot, 0, without perspective varyings
     * too); 1 yes, -1 no, 0 decide from the program */
    int frag_w;
+   /* in, fragment shaders: the colour attachments the program stores to
+    * and reads from (docs/G10-TILE-STORES.md). rt_count 0 keeps the
+    * original single attachment, RGBA8 at offset 0 (gl_FragColor or
+    * location 0, its components stored as fp32 or fp16, unwritten ones as
+    * 0). Otherwise attachment i < rt_count (FRAG_RESULT_DATA0 + i;
+    * FRAG_RESULT_COLOR is 0) has, if rt_comps[i] is not 0: rt_format[i],
+    * the tile format F (4 unorm8, 10 sRGB8, 8 RGB10A2, 1 16-bit float or
+    * integer, 2 32-bit float or integer, 0 8-bit integer), rt_offset[i],
+    * its byte offset in the tile pixel, rt_comps[i], the components the
+    * format has (1-4), rt_int[i], 0 float or normalized, 1 unsigned and 2
+    * signed integer. Only the components written are stored (GL leaves
+    * the others undefined: the tile keeps them); attachments not written
+    * get no store. */
+   unsigned rt_count;
+   uint8_t rt_format[8];
+   uint8_t rt_offset[8];
+   uint8_t rt_comps[8];
+   uint8_t rt_int[8];
 };
 
 void xd_preprocess_nir(nir_shader *nir);

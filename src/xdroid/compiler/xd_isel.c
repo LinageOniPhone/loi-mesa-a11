@@ -73,17 +73,26 @@ struct isel {
    /* graphics: the first varying slot of each location (vertex outputs:
     * position 0-3, then the varyings packed in location order; fragment
     * inputs: 1 + the same packing, docs/G10-ISA.md "Graphics I/O"), the
-    * fragment colour's components, vertex_id */
+    * fragment colours' components (per attachment: FRAG_RESULT_COLOR and
+    * DATA0 are 0, DATA0 + i is i; only 0 without xd_binary.rt_count),
+    * vertex_id */
    mesa_shader_stage stage;
    uint8_t io_slot[VARYING_SLOT_MAX], io_count[VARYING_SLOT_MAX];
    uint8_t io_mode[VARYING_SLOT_MAX], io_flags[VARYING_SLOT_MAX]; /* LD_VAR mode, tt */
    /* a fragment input read into registers: whole (32/16-bit components), or
     * per component (flat) */
    struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
-   struct val *color[4];
+   struct val *color[8][4];
    struct val *frag_depth;   /* gl_FragDepth, emitted at the end (emit_zs) */
    int tile;          /* the tile's colour read for blending (r0), or -1 */
    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
+   /* with xd_binary.rt_count: per attachment, its tile read (-1 none) and
+    * the read's component size; whether wait_pix 00c2 was issued (before
+    * the first tile access or discard) and whether an attachment >= 3 was
+    * read (they share one pair of ordering bits) */
+   int rt_tile[8];
+   uint8_t rt_tile_bits[8];
+   bool w00, group_read;
    bool has_cf;       /* the program has control flow */
    unsigned ntex;     /* texture instructions in the program */
    int vertex_id;
@@ -153,6 +162,18 @@ reg_bits(unsigned bits)
    return bits < 16 ? 16 : bits;
 }
 
+/* The colour attachment a fragment output or framebuffer read is for:
+ * gl_FragColor and location 0 are attachment 0, location i attachment i */
+static int
+frag_rt(unsigned loc)
+{
+   if (loc == FRAG_RESULT_COLOR)
+      return 0;
+   if (loc >= FRAG_RESULT_DATA0 && loc < FRAG_RESULT_DATA0 + 8)
+      return loc - FRAG_RESULT_DATA0;
+   return -1;
+}
+
 static unsigned
 new_ssa(struct isel *c, unsigned bits)
 {
@@ -218,7 +239,8 @@ mov_imm(struct isel *c, uint32_t v, unsigned bits)
 
 static xd_ref reg_of(struct isel *c, struct val *v, nir_instr *user);
 static void select_tex(struct isel *c, nir_tex_instr *tex);
-static void emit_discard(struct isel *c, bool pin_r0);
+static void emit_discard(struct isel *c, bool pin_r0, bool group);
+static void select_rt_read(struct isel *c, nir_intrinsic_instr *intr, unsigned a);
 static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y,
                             unsigned bits, nir_instr *user);
 
@@ -1238,6 +1260,12 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
        * sequence, wait_pix 00c2 and 08, then the tile read into r0-r3
        * (fp32); the colour store then waits with 04 only */
       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      if (c->s->rt_count && c->stage == MESA_SHADER_FRAGMENT && sem.fb_fetch_output &&
+          frag_rt(sem.location) >= 0 && nir_src_is_const(intr->src[0]) &&
+          !nir_src_as_uint(intr->src[0])) {
+         select_rt_read(c, intr, frag_rt(sem.location));
+         return;
+      }
       if (c->stage != MESA_SHADER_FRAGMENT || !sem.fb_fetch_output ||
           (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) ||
           (intr->def.bit_size != 32 && intr->def.bit_size != 16) ||
@@ -1254,7 +1282,7 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
          struct xd_ins w08 = {.op = XD_OP_WAIT_PIX, .label = 0x00000848};
          push(c, &w00);
          push(c, &w08);
-         struct xd_ins t = {.op = XD_OP_LD_TILE};
+         struct xd_ins t = {.op = XD_OP_LD_TILE, .format = 4, .mask = 0xf};
          c->tile_bits = intr->def.bit_size;
          c->tile = push_def(c, &t, 4 * c->tile_bits);
          /* r0-r3 as Apple's; with control flow r0 is the mask counter,
@@ -1285,11 +1313,12 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
             c->frag_depth = v; /* emitted at the end */
             return;
          }
-         if (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) {
+         const int a = frag_rt(sem.location);
+         if (a < 0 || (!c->s->rt_count && a > 0) || comp >= 4) {
             fail(c, user, "fragment output");
             return;
          }
-         c->color[comp] = v; /* stored at the end */
+         c->color[a][comp] = v; /* stored at the end */
          return;
       }
       struct xd_ins t = {.op = XD_OP_ST_VAR, .nr_srcs = 1,
@@ -1684,8 +1713,15 @@ select_if(struct isel *c, nir_if *nif)
  * c1 fe RR 23, 58 01, the blend, wait 04, the store), the flag in any
  * register (r4l there), the tile in r0-r3.
  */
+/*
+ * With an attachment >= 3 stored (group), Apple's compiler leaves out the
+ * 58 01 after the discard and has 08 00 instead of it after a depth output
+ * (its 4- to 8-attachment pipelines, 2026-11-28: 48 01, c1 fe 00 23, 48 c0
+ * ...; 48 01, 41 fe 38 23, 08 00, 48 c0 ...): bit 0 is the low bit of the
+ * attachments >= 3's pair, and their store then waits 02 only.
+ */
 static void
-emit_discard(struct isel *c, bool pin_r0)
+emit_discard(struct isel *c, bool pin_r0, bool group)
 {
    unsigned k = new_ssa(c, 16);
    if (pin_r0)
@@ -1699,6 +1735,8 @@ emit_discard(struct isel *c, bool pin_r0)
    struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
    sm.src[0] = xd_ssa(k, 16);
    push(c, &sm);
+   if (group)
+      return;
    struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
    push(c, &w58);
 }
@@ -1711,10 +1749,10 @@ emit_discard(struct isel *c, bool pin_r0)
  * as ES 3.0 asks (Apple's code leaves it to Metal).
  */
 static void
-emit_zs(struct isel *c, bool pin_r0)
+emit_zs(struct isel *c, bool pin_r0, bool group)
 {
    if (!c->frag_depth) {
-      emit_discard(c, pin_r0);
+      emit_discard(c, pin_r0, group);
       return;
    }
    if (c->keep >= 0) {
@@ -1738,6 +1776,11 @@ emit_zs(struct isel *c, bool pin_r0)
    struct xd_ins z = {.op = XD_OP_DEPTH_OUT, .nr_srcs = 1};
    z.src[0] = xd_ssa(d, 32);
    push(c, &z);
+   if (group) {
+      struct xd_ins f = {.op = XD_OP_ST_VAR_FENCE}; /* 08 00 */
+      push(c, &f);
+      return;
+   }
    struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
    push(c, &w58);
 }
@@ -2069,6 +2112,329 @@ select_cf_list(struct isel *c, struct exec_list *list)
    }
 }
 
+/*
+ * Several colour attachments of any format (xd_binary.rt_*), as Apple's
+ * compiler for the A11 does it (docs/G10-TILE-STORES.md, sections 2, 3 and
+ * 6). Each attachment has a pair of ordering bits in wait_pix/signal_pix
+ * (48/58 MM): attachment 0 0c, 1 30, 2 c0, 3-7 share 03; the high bit
+ * orders reads, the low bit writes.
+ */
+static unsigned
+rt_pair(unsigned a)
+{
+   return a == 0 ? 0x0c : a == 1 ? 0x30 : a == 2 ? 0xc0 : 0x03;
+}
+
+static void
+push_pix(struct isel *c, unsigned op, unsigned mask)
+{
+   struct xd_ins w = {.op = XD_OP_WAIT_PIX, .label = op | mask << 8};
+   push(c, &w);
+}
+
+/* the formats whose tile holds raw 16-bit values (0: 8-bit integers, 1:
+ * 16-bit floats and integers, 12/13: RG11B10F, RGB9E5, which Apple stores
+ * from halves) and the 32-bit ones (2); the normalised formats take either */
+static unsigned
+rt_raw_bits(unsigned F)
+{
+   return F == 0 || F == 1 || F == 12 || F == 13 ? 16 : F == 2 ? 32 : 0;
+}
+
+/* x (16-bit) extended to 32 bits from its low `from` bits into dst: 0 + x
+ * (Apple's zero-extension), & 0xff, or (x << (32 - from)) >> (32 - from)
+ * (Apple's 8-bit tile reads: 2e .. 18 bfi, ee .. 18 asr) */
+static void
+rt_extend(struct isel *c, xd_ref x, unsigned from, bool sign, xd_ref dst)
+{
+   struct xd_ins z = {.op = XD_OP_IADD, .nr_srcs = 2};
+   z.src[0] = xd_imm(0, 32);
+   z.src[1] = x;
+   if (from == 16 && !sign) {
+      z.dst = dst;
+      push(c, &z);
+      return;
+   }
+   unsigned u = push_def(c, &z, 32);
+   if (!sign) {
+      struct xd_ins m = {.op = XD_OP_BITOP, .nr_srcs = 2, .tt = 0x8};
+      m.src[0] = xd_ssa(u, 32);
+      m.src[1] = xd_imm(0xff, 32);
+      m.dst = dst;
+      push(c, &m);
+      return;
+   }
+   struct xd_ins l = {.op = XD_OP_BFI, .nr_srcs = 3};
+   l.src[0] = xd_imm(0, 32);
+   l.src[1] = xd_ssa(u, 32);
+   l.src[2] = xd_imm(32 - from, 32);
+   unsigned h = push_def(c, &l, 32);
+   struct xd_ins r = {.op = XD_OP_ASR, .nr_srcs = 2};
+   r.src[0] = xd_ssa(h, 32);
+   r.src[1] = xd_imm(32 - from, 32);
+   r.dst = dst;
+   push(c, &r);
+}
+
+/*
+ * A value converted between register sizes for attachment a, into dst (a
+ * part of a vector, or a new value); load: from a tile read, otherwise to
+ * a store. Floats: fp32 <-> fp16 (the fp32 add of -0.0 with each side's
+ * size, Apple's f2h; Apple also saturates finite values to +-65504 first,
+ * GL leaves the overflow undefined). Integers to the tile: 16-bit
+ * formats the low half (Apple clamps to the format's range first, which
+ * GL leaves undefined), 8-bit formats the low byte (Apple's sint8 store
+ * masks with & 0xff: 7e .. 3f 80 30); to 32 bits extended. Integers from
+ * the tile: 16-bit values zero- or sign-extended, 8-bit ones from their low
+ * byte (Apple's reads: & 0xff, or << 24 then >> 24: only those bits are
+ * the value).
+ */
+static void
+rt_convert(struct isel *c, unsigned a, struct val *v, unsigned bits, xd_ref dst, bool load)
+{
+   const bool integer = c->s->rt_int[a] != 0, sign = c->s->rt_int[a] == 2;
+   const bool byte = c->s->rt_format[a] == 0;
+   const unsigned vb = reg_bits(v->bits);
+   struct xd_ins t = {.nr_srcs = 1};
+   t.dst = dst;
+   if (v->kind == VAL_CONST) {
+      uint32_t k = (uint32_t)v->value;
+      if (integer && vb == 16 && bits == 32)
+         k = sign ? (uint32_t)(int32_t)(int16_t)k : k & 0xffff;
+      else if (integer && bits == 16 && byte)
+         k &= 0xff;
+      else if (!integer && vb == 32 && bits == 16)
+         k = _mesa_float_to_half(uif(k));
+      else if (!integer && vb == 16 && bits == 32)
+         k = fui(_mesa_half_to_float(k));
+      t.op = XD_OP_MOV_IMM;
+      t.src[0] = xd_imm(bits == 16 ? k & 0xffff : k, bits);
+      push(c, &t);
+      return;
+   }
+   if (integer) {
+      xd_ref x = reg_of(c, v, NULL);
+      if (!load && bits == 16 && byte) {
+         x.bits = 16;
+         t.op = XD_OP_BITOP;
+         t.tt = 0x8;
+         t.nr_srcs = 2;
+         t.src[0] = x;
+         t.src[1] = xd_imm(0xff, 16);
+         push(c, &t);
+         return;
+      }
+      if (load && vb == 16 && byte) {
+         /* from the low byte, to 32 bits, or 16 (its low half) */
+         if (bits == 32) {
+            rt_extend(c, x, 8, sign, dst);
+            return;
+         }
+         unsigned w = new_ssa(c, 32);
+         rt_extend(c, x, 8, sign, xd_ssa(w, 32));
+         t.op = XD_OP_MOV;
+         t.src[0] = xd_ssa(w, 16);
+         push(c, &t);
+         return;
+      }
+      if (vb == 16 && bits == 32) {
+         rt_extend(c, x, 16, sign, dst);
+         return;
+      }
+      x.bits = bits; /* the same size, or the low half */
+      t.op = XD_OP_MOV;
+      t.src[0] = x;
+      push(c, &t);
+      return;
+   }
+   if (vb == bits) {
+      t.op = XD_OP_MOV;
+      t.src[0] = reg_of(c, v, NULL);
+      push(c, &t);
+      return;
+   }
+   t.op = XD_OP_FADD;
+   t.nr_srcs = 2;
+   t.src[0] = fp_operand(c, v, false, NULL);
+   t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+   push(c, &t);
+}
+
+/*
+ * The framebuffer read nir_lower_blend makes, attachment a (section 3):
+ * wait_pix 00c2 before the program's first tile access, wait_pix with the
+ * pair's read bit (08, 20, 80; 02 for 3-7, once: they share it), then one
+ * read of every component the format has, in the store's layout and
+ * register size (16-bit formats into halves, then widened as the
+ * program wants them, as Apple's: f9 38 .. f8 ff then fp16 -> fp32; 79 18
+ * .. f8 ff (RGBA8Uint/Sint) then extended from the low byte, rt_convert).
+ * Components the format lacks are 0
+ * (nir_lower_blend does not use them: it puts 0 or 1 in their place).
+ */
+static void
+select_rt_read(struct isel *c, nir_intrinsic_instr *intr, unsigned a)
+{
+   struct xd_shader *s = c->s;
+   const unsigned bits = intr->def.bit_size;
+   if (a >= s->rt_count || !s->rt_comps[a] || s->rt_comps[a] > 4 || (bits != 32 && bits != 16)) {
+      fail(c, &intr->instr, "output read");
+      return;
+   }
+   const unsigned F = s->rt_format[a], n = s->rt_comps[a];
+   if (c->rt_tile[a] < 0) {
+      const unsigned rb = rt_raw_bits(F) ? rt_raw_bits(F) : bits;
+      if (!c->w00) {
+         push_pix(c, 0x48, 0xc200);
+         c->w00 = true;
+      }
+      if (a < 3 || !c->group_read)
+         push_pix(c, 0x48, rt_pair(a) & 0xaa);
+      c->group_read |= a >= 3;
+      struct xd_ins t = {.op = XD_OP_LD_TILE, .format = F, .slot = s->rt_offset[a],
+                         .mask = (1 << n) - 1, .count = a};
+      /* at least a whole register (a 16-bit vector starts at one) */
+      unsigned d = new_ssa(c, MAX2(32, rb * n));
+      t.dst = xd_ssa(d, rb * n);
+      push(c, &t);
+      c->rt_tile[a] = d;
+      c->rt_tile_bits[a] = rb;
+   }
+   const unsigned rb = c->rt_tile_bits[a];
+   for (unsigned i = 0; i < intr->def.num_components; ++i) {
+      const unsigned k = nir_intrinsic_component(intr) + i;
+      struct val r = ssa_val(c->rt_tile[a], rb);
+      r.offset = rb / 16 * k;
+      if (k >= n) {
+         r = (struct val){.kind = VAL_CONST, .bits = bits, .value = 0, .moved = -1};
+      } else if (rb != bits && s->rt_int[a] && bits == 16) {
+         r.bits = 16; /* the low half */
+      } else if (rb != bits || (s->rt_int[a] && F == 0)) {
+         unsigned d = new_ssa(c, bits);
+         rt_convert(c, a, &r, bits, xd_ssa(d, bits), true);
+         r = ssa_val(d, bits);
+      }
+      *val_of(c, &intr->def, i) = r;
+   }
+}
+
+/*
+ * The fragment tail with colour attachments (xd_binary.rt_count, sections
+ * 2 and 6): each attachment written gets one store of the components it
+ * has that the program wrote (the write mask, packed in consecutive
+ * registers anywhere in r0-r31), with its format and byte offset, in
+ * registers of the size the format takes: 16-bit halves for the raw 16-bit
+ * formats, 32-bit for format 2, fp32 or fp16 as the values are for the
+ * normalised ones (as the single attachment always was). Then Apple's
+ * order and waits, its 4 x RGBA8 tail:
+ *
+ *    48 00 c2 00 | 48 c0 | 09 62 80 .. | 58 c0 | 48 30 | 09 42 40 .. | 58 30
+ *    | 48 0c | 09 22 00 .. | 58 0c | 48 03 | 09 02 c0 .. | 08 01
+ *
+ * wait_pix 00c2 once (unless a read issued it), the discard and depth
+ * output, then attachments 2, 1, 0 each after its pair (the low bit only
+ * if it was read: 04, 10, 40), then 7 to 3 after one wait 03 (minus 02 if
+ * one of them was read, minus 01 after a discard or depth output, which
+ * then has no 58 01: Apple's disc4, dep4, r3d). A store is followed by its
+ * pair's signal when another wait follows (Apple's r3d, reading attachment
+ * 3 and discarding: its attachment 0 store has no 58 0c, attachment 3's
+ * store no wait at all); the last store by the stop.
+ */
+static void
+emit_rt_tail(struct isel *c)
+{
+   struct xd_shader *s = c->s;
+   struct xd_ins st[8];
+   bool stored[8] = {false}, group = false, any = false;
+
+   for (unsigned a = 0; a < s->rt_count; ++a) {
+      const unsigned F = s->rt_format[a], n = MIN2(s->rt_comps[a], 4);
+      unsigned mask = 0, bits = rt_raw_bits(F);
+      for (unsigned k = 0; k < n; ++k) {
+         if (!c->color[a][k])
+            continue;
+         mask |= 1 << k;
+         if (!bits && c->color[a][k]->bits == 16)
+            bits = 16;
+      }
+      if (!mask)
+         continue;
+      if (!bits)
+         bits = 32;
+      const unsigned m = util_bitcount(mask);
+      /* the components already consecutive in one vector of that size (a
+       * varying read whole, a texture result): stored from it, as Apple's
+       * (09 .. from the varying's registers), not copied; not for 8-bit
+       * integers, which are masked */
+      struct val *v0 = NULL;
+      bool inplace = !(s->rt_int[a] && F == 0);
+      for (unsigned k = 0, j = 0; k < n && inplace; ++k) {
+         if (!(mask >> k & 1))
+            continue;
+         struct val *v = c->color[a][k];
+         if (!v0)
+            v0 = v;
+         inplace = v->kind == VAL_SSA && v->bits == bits && v->index == v0->index &&
+                   v->offset == v0->offset + bits / 16 * j++ && !(v0->offset & 1);
+      }
+      /* (a lone 16-bit value may sit in an odd half: the store starts at a
+       * register, as every Apple tile access does) */
+      inplace &= v0 && (bits == 32 || s->ssa_bits[v0->index] >= 32);
+      if (inplace) {
+         st[a] = (struct xd_ins){.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = F,
+                                 .slot = s->rt_offset[a], .mask = mask, .count = a};
+         st[a].src[0] = xd_ssa_part(v0->index, bits * m, v0->offset);
+         stored[a] = true;
+         group |= a >= 3;
+         any = true;
+         continue;
+      }
+      unsigned vec = new_ssa(c, MAX2(32, bits * m)), j = 0;
+      for (unsigned k = 0; k < n; ++k) {
+         if (mask >> k & 1) {
+            rt_convert(c, a, get_val(c, c->color[a][k], NULL), bits,
+                       xd_ssa_part(vec, bits, bits / 16 * j), false);
+            j++;
+         }
+      }
+      st[a] = (struct xd_ins){.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = F,
+                              .slot = s->rt_offset[a], .mask = mask, .count = a};
+      st[a].src[0] = xd_ssa(vec, bits * m);
+      stored[a] = true;
+      group |= a >= 3;
+      any = true;
+   }
+
+   const bool zs = c->keep >= 0 || c->frag_depth;
+   if (!c->w00 && (any || zs))
+      push_pix(c, 0x48, 0xc200);
+   c->w00 = true;
+   if (zs)
+      emit_zs(c, false, group);
+
+   static const uint8_t order[8] = {2, 1, 0, 7, 6, 5, 4, 3};
+   int prev = -1;
+   bool group_waited = false;
+   for (unsigned o = 0; o < 8; ++o) {
+      const unsigned a = order[o];
+      if (!stored[a])
+         continue;
+      unsigned w;
+      if (a < 3) {
+         w = rt_pair(a) & (c->rt_tile[a] >= 0 ? 0x55 : 0xff);
+      } else {
+         w = group_waited ? 0 : 0x03 & ~(c->group_read ? 0x02 : 0) & ~(zs ? 0x01 : 0);
+         group_waited = true;
+      }
+      if (w) {
+         if (prev >= 0)
+            push_pix(c, 0x58, rt_pair(prev));
+         push_pix(c, 0x48, w);
+      }
+      push(c, &st[a]);
+      prev = a;
+   }
+}
+
 bool
 xd_select(nir_shader *nir, struct xd_shader *s)
 {
@@ -2076,7 +2442,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    nir_index_ssa_defs(impl);
 
    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
-                    .keep = -1, .tile = -1,
+                    .keep = -1, .tile = -1, .rt_tile = {-1, -1, -1, -1, -1, -1, -1, -1},
                     .has_cf = exec_list_length(&impl->body) != 1};
    nir_foreach_block(block, impl)
       nir_foreach_instr(instr, block)
@@ -2234,7 +2600,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
 
    select_cf_list(&c, &impl->body);
 
-   if (c.stage == MESA_SHADER_FRAGMENT) {
+   if (c.stage == MESA_SHADER_FRAGMENT && s->rt_count) {
+      emit_rt_tail(&c);
+   } else if (c.stage == MESA_SHADER_FRAGMENT) {
       /* Apple's fragment tail: [discard: the keep flag in r0l, wait_pix
        * 00c2, wait_pix 01, c1 fe 00 23, 58 01 00 00 (fs_discard)], the
        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
@@ -2242,11 +2610,11 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
       if ((c.keep >= 0 || c.frag_depth) && c.tile < 0) {
          push(&c, &w00);
-         emit_zs(&c, true);
+         emit_zs(&c, true, false);
       }
       unsigned cbits = 32;
       for (unsigned i = 0; i < 4; ++i)
-         if (c.color[i] && c.color[i]->bits == 16)
+         if (c.color[0][i] && c.color[0][i]->bits == 16)
             cbits = 16;
       unsigned step = cbits / 16;
       /* the colour already one whole vector (a texture result) in a program
@@ -2254,14 +2622,14 @@ xd_select(nir_shader *nir, struct xd_shader *s)
        * pin that vector to r0 instead of copying it there */
       bool whole = exec_list_length(&impl->body) == 1 && c.keep < 0 && !c.frag_depth;
       for (unsigned i = 0; i < 4 && whole; ++i) {
-         struct val *v = c.color[i];
+         struct val *v = c.color[0][i];
          whole = v && v->kind == VAL_SSA && v->bits == cbits && v->offset == step * i &&
-                 v->index == c.color[0]->index && s->ssa_bits[v->index] == 4 * cbits &&
+                 v->index == c.color[0][0]->index && s->ssa_bits[v->index] == 4 * cbits &&
                  s->ssa_fixed[v->index] < 0;
       }
       unsigned col;
       if (whole) {
-         col = c.color[0]->index;
+         col = c.color[0][0]->index;
          s->ssa_fixed[col] = 0;
       } else {
          col = new_ssa(&c, 4 * cbits);
@@ -2271,7 +2639,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
             s->ssa_fixed[col] = 0;
       }
       for (unsigned i = 0; i < 4 && !whole; ++i) {
-         struct val *v = c.color[i];
+         struct val *v = c.color[0][i];
          struct xd_ins t = {.nr_srcs = 1};
          if (!v || v->kind == VAL_CONST) {
             uint32_t k = v ? (uint32_t)v->value : 0;
@@ -2300,7 +2668,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          /* a discard with a tile read: between the read and the store, as
           * Apple's (only ALU work moves across it) */
          if (c.keep >= 0 || c.frag_depth)
-            emit_zs(&c, false);
+            emit_zs(&c, false, false);
          struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
          push(&c, &w04);
       } else {
@@ -2309,7 +2677,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
          struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
          push(&c, &w1);
       }
-      struct xd_ins st = {.op = XD_OP_ST_TILE, .nr_srcs = 1};
+      struct xd_ins st = {.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = 4, .mask = 0xf};
       st.src[0] = xd_ssa(col, 4 * cbits);
       push(&c, &st);
    }
