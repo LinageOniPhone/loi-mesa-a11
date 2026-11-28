@@ -13,6 +13,8 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
+#include "util/disk_cache.h"
+#include "util/mesa-sha1.h"
 #include "drm-uapi/drm.h"
 #include "frontend/winsys_handle.h"
 #include "util/detect_os.h"
@@ -289,11 +291,37 @@ xd_resource_get_address(struct pipe_screen *pscreen, struct pipe_resource *pres)
    return xd_resource(pres)->bo->va;
 }
 
+/* st/mesa's shader cache, keyed to this build of the driver (its code's
+ * identity): with one, GL's program binaries work too (st serializes the
+ * programs; NUM_PROGRAM_BINARY_FORMATS 1) */
+static struct disk_cache *
+xd_get_disk_shader_cache(struct pipe_screen *pscreen)
+{
+   return xd_screen(pscreen)->disk_cache;
+}
+
+static void
+xd_disk_cache_init(struct xd_screen *screen)
+{
+   struct mesa_sha1 ctx;
+   unsigned char sha1[20];
+   char id[41];
+
+   _mesa_sha1_init(&ctx);
+   if (!disk_cache_get_function_identifier(xd_disk_cache_init, &ctx))
+      return;
+   _mesa_sha1_final(&ctx, sha1);
+   _mesa_sha1_format(id, sha1);
+   screen->disk_cache = disk_cache_create("xdroid", id, 0);
+}
+
 static void
 xd_screen_destroy(struct pipe_screen *pscreen)
 {
    struct xd_screen *screen = xd_screen(pscreen);
 
+   if (screen->disk_cache)
+      disk_cache_destroy(screen->disk_cache);
    xd_device_fini(&screen->dev);
    glsl_type_singleton_decref();
    FREE(screen);
@@ -401,7 +429,7 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_point_size = XD_POINT_SIZE_MAX;
    caps->max_point_size_aa = 1;
    caps->max_texture_anisotropy = 1;
-   caps->max_texture_lod_bias = 0;
+   caps->max_texture_lod_bias = 16;   /* the sampler's lod fields reach 14 (ES 3.0: 2) */
    /* a uniform buffer is read where it is, at most this much of it
     * (OpenGL ES 3.0: at least 16 KB); its offset 16-byte aligned */
    caps->max_constant_buffer_size = 65536;
@@ -469,6 +497,7 @@ xd_screen_create(int fd)
 
    struct pipe_screen *ps = &screen->base;
    ps->destroy = xd_screen_destroy;
+   ps->get_disk_shader_cache = xd_get_disk_shader_cache;
    ps->get_name = xd_get_name;
    ps->get_vendor = xd_get_vendor;
    ps->get_device_vendor = xd_get_device_vendor;
@@ -484,6 +513,7 @@ xd_screen_create(int fd)
    ps->nir_options[MESA_SHADER_COMPUTE] = &xd_nir_options; /* kernels too */
    ps->nir_options[MESA_SHADER_VERTEX] = &xd_nir_options;
    ps->nir_options[MESA_SHADER_FRAGMENT] = &xd_nir_options;
+   xd_disk_cache_init(screen);
    xd_init_caps(screen);
    return ps;
 }

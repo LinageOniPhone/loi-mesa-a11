@@ -19,6 +19,7 @@
 struct xd_screen {
    struct pipe_screen base;
    struct xd_device dev;
+   struct disk_cache *disk_cache; /* st/mesa's shader cache and program binaries */
 };
 
 struct xd_resource {
