@@ -243,7 +243,7 @@ pack_tile(struct util_dynarray *out, struct xd_ins *I)
    put(out, (load ? 0x79 : 0x09) | (F & 1) << 7 | ((F >> 1) & 3) << 8 |
                (uint64_t)(r.index & 0x3f) << 10 | (off & 15) << 20 | (off >> 4) << 32 |
                (F >> 3) << 48 | (uint64_t)size32 << 49 | (uint64_t)load << 51 |
-               (uint64_t)I->mask << 52 | 0xffull << 56, 8);
+               (uint64_t)I->mask << 52 | (uint64_t)(I->smask ? I->smask : 0xff) << 56, 8);
 }
 
 bool

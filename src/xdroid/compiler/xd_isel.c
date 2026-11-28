@@ -92,6 +92,13 @@ struct isel {
     * read (they share one pair of ordering bits) */
    int rt_tile[8];
    uint8_t rt_tile_bits[8];
+   /* per-sample colour (xd_binary.rt_per_sample: multisampled blending):
+    * values, reads, the samples stored, whether the attachment was read */
+   struct val *color_s[8][4][4];
+   int rt_tile_s[8][4];
+   uint8_t rt_tile_s_bits[8][4];
+   uint8_t ps_mask[8];
+   bool rt_read[8];
    bool w00, group_read;
    bool has_cf;       /* the program has control flow */
    unsigned ntex;     /* texture instructions in the program */
@@ -160,6 +167,13 @@ static unsigned
 reg_bits(unsigned bits)
 {
    return bits < 16 ? 16 : bits;
+}
+
+/* a colour store's or read's sample + 1 (xd_binary.rt_per_sample), 0 */
+static unsigned
+rt_sample_tag(const struct isel *c, nir_io_semantics sem)
+{
+   return c->s->rt_per_sample ? 1 + (sem.per_view | sem._pad << 1) : 0;
 }
 
 /* The colour attachment a fragment output or framebuffer read is for:
@@ -1323,6 +1337,13 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
           * it */
          if (a > 0 && a >= (int)c->s->rt_count)
             return;
+         /* a sample's own value (multisampled blending) */
+         const unsigned tag = rt_sample_tag(c, sem);
+         if (tag) {
+            c->color_s[a][tag - 1][comp] = v;
+            c->ps_mask[a] |= 1 << (tag - 1);
+            return;
+         }
          c->color[a][comp] = v; /* stored at the end */
          return;
       }
@@ -2288,28 +2309,36 @@ select_rt_read(struct isel *c, nir_intrinsic_instr *intr, unsigned a)
       return;
    }
    const unsigned F = s->rt_format[a], n = s->rt_comps[a];
-   if (c->rt_tile[a] < 0) {
+   /* (a sample's read: io_semantics.gs_streams = sample + 1) */
+   const unsigned tag = rt_sample_tag(c, nir_intrinsic_io_semantics(intr));
+   int *tile = tag ? &c->rt_tile_s[a][tag - 1] : &c->rt_tile[a];
+   uint8_t *tile_bits = tag ? &c->rt_tile_s_bits[a][tag - 1] : &c->rt_tile_bits[a];
+   if (*tile < 0) {
       const unsigned rb = rt_raw_bits(F) ? rt_raw_bits(F) : bits;
       if (!c->w00) {
          push_pix(c, 0x48, 0xc200);
          c->w00 = true;
       }
-      if (a < 3 || !c->group_read)
+      /* the attachment's waits before its first read (its samples' reads
+       * follow one another, as Apple's per-sample programs) */
+      if (!c->rt_read[a] && (a < 3 || !c->group_read))
          push_pix(c, 0x48, rt_pair(a) & 0xaa);
       c->group_read |= a >= 3;
+      c->rt_read[a] = true;
       struct xd_ins t = {.op = XD_OP_LD_TILE, .format = F, .slot = s->rt_offset[a],
-                         .mask = (1 << n) - 1, .count = a};
+                         .mask = (1 << n) - 1, .count = a,
+                         .smask = tag ? 1 << (tag - 1) : 0};
       /* at least a whole register (a 16-bit vector starts at one) */
       unsigned d = new_ssa(c, MAX2(32, rb * n));
       t.dst = xd_ssa(d, rb * n);
       push(c, &t);
-      c->rt_tile[a] = d;
-      c->rt_tile_bits[a] = rb;
+      *tile = d;
+      *tile_bits = rb;
    }
-   const unsigned rb = c->rt_tile_bits[a];
+   const unsigned rb = *tile_bits;
    for (unsigned i = 0; i < intr->def.num_components; ++i) {
       const unsigned k = nir_intrinsic_component(intr) + i;
-      struct val r = ssa_val(c->rt_tile[a], rb);
+      struct val r = ssa_val(*tile, rb);
       r.offset = rb / 16 * k;
       if (k >= n) {
          r = (struct val){.kind = VAL_CONST, .bits = bits, .value = 0, .moved = -1};
@@ -2346,72 +2375,87 @@ select_rt_read(struct isel *c, nir_intrinsic_instr *intr, unsigned a)
  * 3 and discarding: its attachment 0 store has no 58 0c, attachment 3's
  * store no wait at all); the last store by the stop.
  */
+/* one attachment's tile store of the given colour components (NULL: not
+ * written), for the samples in smask (0: all); false without components */
+static bool
+rt_store(struct isel *c, unsigned a, struct val *const col[4], unsigned smask, struct xd_ins *out)
+{
+   struct xd_shader *s = c->s;
+   const unsigned F = s->rt_format[a], n = MIN2(s->rt_comps[a], 4);
+   unsigned mask = 0, bits = rt_raw_bits(F);
+   for (unsigned k = 0; k < n; ++k) {
+      if (!col[k])
+         continue;
+      mask |= 1 << k;
+      if (!bits && col[k]->bits == 16)
+         bits = 16;
+   }
+   if (!mask)
+      return false;
+   if (!bits)
+      bits = 32;
+   const unsigned m = util_bitcount(mask);
+   /* the components already consecutive in one vector of that size (a
+    * varying read whole, a texture result): stored from it, as Apple's
+    * (09 .. from the varying's registers), not copied; not for 8-bit
+    * integers, which are masked */
+   struct val *v0 = NULL;
+   bool inplace = !(s->rt_int[a] && F == 0);
+   for (unsigned k = 0, j = 0; k < n && inplace; ++k) {
+      if (!(mask >> k & 1))
+         continue;
+      struct val *v = col[k];
+      if (!v0)
+         v0 = v;
+      inplace = v->kind == VAL_SSA && v->bits == bits && v->index == v0->index &&
+                v->offset == v0->offset + bits / 16 * j++ && !(v0->offset & 1);
+   }
+   /* (a lone 16-bit value may sit in an odd half: the store starts at a
+    * register, as every Apple tile access does) */
+   /* (&& rather than &=: a constant component has no SSA index to look
+    * at; fbo.render's float clears crashed here) */
+   inplace = inplace && v0 && v0->kind == VAL_SSA &&
+             (bits == 32 || s->ssa_bits[v0->index] >= 32);
+   *out = (struct xd_ins){.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = F,
+                          .slot = s->rt_offset[a], .mask = mask, .count = a, .smask = smask};
+   if (inplace) {
+      out->src[0] = xd_ssa_part(v0->index, bits * m, v0->offset);
+      return true;
+   }
+   unsigned vec = new_ssa(c, MAX2(32, bits * m)), j = 0;
+   for (unsigned k = 0; k < n; ++k) {
+      if (mask >> k & 1) {
+         rt_convert(c, a, get_val(c, col[k], NULL), bits,
+                    xd_ssa_part(vec, bits, bits / 16 * j), false);
+         j++;
+      }
+   }
+   out->src[0] = xd_ssa(vec, bits * m);
+   return true;
+}
+
 static void
 emit_rt_tail(struct isel *c)
 {
    struct xd_shader *s = c->s;
-   struct xd_ins st[8];
-   bool stored[8] = {false}, group = false, any = false;
+   struct xd_ins st[8][4];
+   unsigned nst[8] = {0};
+   bool group = false, any = false;
 
    for (unsigned a = 0; a < s->rt_count; ++a) {
-      const unsigned F = s->rt_format[a], n = MIN2(s->rt_comps[a], 4);
-      unsigned mask = 0, bits = rt_raw_bits(F);
-      for (unsigned k = 0; k < n; ++k) {
-         if (!c->color[a][k])
-            continue;
-         mask |= 1 << k;
-         if (!bits && c->color[a][k]->bits == 16)
-            bits = 16;
+      if (c->ps_mask[a]) {
+         /* multisampled blending: each sample's value with its own mask */
+         for (unsigned smp = 0; smp < 4; ++smp)
+            if ((c->ps_mask[a] >> smp & 1) &&
+                rt_store(c, a, c->color_s[a][smp], 1 << smp, &st[a][nst[a]]))
+               nst[a]++;
+      } else if (rt_store(c, a, c->color[a], 0, &st[a][0])) {
+         nst[a] = 1;
       }
-      if (!mask)
-         continue;
-      if (!bits)
-         bits = 32;
-      const unsigned m = util_bitcount(mask);
-      /* the components already consecutive in one vector of that size (a
-       * varying read whole, a texture result): stored from it, as Apple's
-       * (09 .. from the varying's registers), not copied; not for 8-bit
-       * integers, which are masked */
-      struct val *v0 = NULL;
-      bool inplace = !(s->rt_int[a] && F == 0);
-      for (unsigned k = 0, j = 0; k < n && inplace; ++k) {
-         if (!(mask >> k & 1))
-            continue;
-         struct val *v = c->color[a][k];
-         if (!v0)
-            v0 = v;
-         inplace = v->kind == VAL_SSA && v->bits == bits && v->index == v0->index &&
-                   v->offset == v0->offset + bits / 16 * j++ && !(v0->offset & 1);
-      }
-      /* (a lone 16-bit value may sit in an odd half: the store starts at a
-       * register, as every Apple tile access does) */
-      /* (&& rather than &=: a constant component has no SSA index to look
-       * at; fbo.render's float clears crashed here) */
-      inplace = inplace && v0 && v0->kind == VAL_SSA &&
-                (bits == 32 || s->ssa_bits[v0->index] >= 32);
-      if (inplace) {
-         st[a] = (struct xd_ins){.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = F,
-                                 .slot = s->rt_offset[a], .mask = mask, .count = a};
-         st[a].src[0] = xd_ssa_part(v0->index, bits * m, v0->offset);
-         stored[a] = true;
+      if (nst[a]) {
          group |= a >= 3;
          any = true;
-         continue;
       }
-      unsigned vec = new_ssa(c, MAX2(32, bits * m)), j = 0;
-      for (unsigned k = 0; k < n; ++k) {
-         if (mask >> k & 1) {
-            rt_convert(c, a, get_val(c, c->color[a][k], NULL), bits,
-                       xd_ssa_part(vec, bits, bits / 16 * j), false);
-            j++;
-         }
-      }
-      st[a] = (struct xd_ins){.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = F,
-                              .slot = s->rt_offset[a], .mask = mask, .count = a};
-      st[a].src[0] = xd_ssa(vec, bits * m);
-      stored[a] = true;
-      group |= a >= 3;
-      any = true;
    }
 
    const bool zs = c->keep >= 0 || c->frag_depth;
@@ -2426,11 +2470,11 @@ emit_rt_tail(struct isel *c)
    bool group_waited = false;
    for (unsigned o = 0; o < 8; ++o) {
       const unsigned a = order[o];
-      if (!stored[a])
+      if (!nst[a])
          continue;
       unsigned w;
       if (a < 3) {
-         w = rt_pair(a) & (c->rt_tile[a] >= 0 ? 0x55 : 0xff);
+         w = rt_pair(a) & (c->rt_read[a] ? 0x55 : 0xff);
       } else {
          w = group_waited ? 0 : 0x03 & ~(c->group_read ? 0x02 : 0) & ~(zs ? 0x01 : 0);
          group_waited = true;
@@ -2440,7 +2484,8 @@ emit_rt_tail(struct isel *c)
             push_pix(c, 0x58, rt_pair(prev));
          push_pix(c, 0x48, w);
       }
-      push(c, &st[a]);
+      for (unsigned k = 0; k < nst[a]; ++k)
+         push(c, &st[a][k]);
       prev = a;
    }
 }
@@ -2454,6 +2499,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
                     .keep = -1, .tile = -1, .rt_tile = {-1, -1, -1, -1, -1, -1, -1, -1},
                     .has_cf = exec_list_length(&impl->body) != 1};
+   memset(c.rt_tile_s, 0xff, sizeof(c.rt_tile_s)); /* -1: not read */
    nir_foreach_block(block, impl)
       nir_foreach_instr(instr, block)
          c.ntex += instr->type == nir_instr_type_tex;

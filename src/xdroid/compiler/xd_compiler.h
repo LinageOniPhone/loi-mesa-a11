@@ -147,6 +147,7 @@ struct xd_ins {
 
    /* graphics I/O: varying slot, components, the last vertex output */
    uint8_t slot, count;
+   uint8_t smask; /* tile accesses: the samples (0: all, b7 ff) */
    bool last;
    bool keep;      /* MOV: a copy the coalescer leaves alone (xd_opt.c) */
 };
@@ -174,6 +175,7 @@ struct xd_shader {
    unsigned rt_count;
    uint8_t rt_format[8], rt_offset[8], rt_comps[8], rt_int[8];
    bool rt_nowait;     /* fragment: no pixel waits or signals (xd_binary) */
+   bool rt_per_sample; /* fragment: colour per sample (xd_binary) */
    FILE *debug;
 };
 
@@ -218,9 +220,18 @@ struct xd_binary {
     * programs have none, and the kernel's own clear and load programs run
     * without them */
    bool rt_nowait;
+   /* in, fragment shaders: multisampled blending, every colour store and
+    * framebuffer read is one sample's: the sample in its io_semantics'
+    * per_view (bit 0) and _pad (bit 1) bits (NIR's validator refuses
+    * gs_streams outside geometry shaders) */
+   bool rt_per_sample;
 };
 
 void xd_preprocess_nir(nir_shader *nir);
+/* the same, calling after_io(nir, data) once inputs and outputs are
+ * intrinsics again (vectors, before they become scalar): the driver's
+ * multisampled blending */
+void xd_preprocess_nir_hook(nir_shader *nir, void (*after_io)(nir_shader *, void *), void *data);
 /* a render pass's background program (clear or load per attachment) */
 nir_shader *xd_background_nir(struct xd_binary *bin, unsigned load_mask);
 bool xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug);

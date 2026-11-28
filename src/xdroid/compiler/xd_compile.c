@@ -441,6 +441,12 @@ lower_packing(nir_builder *b, nir_alu_instr *alu, void *data)
 void
 xd_preprocess_nir(nir_shader *nir)
 {
+   xd_preprocess_nir_hook(nir, NULL, NULL);
+}
+
+void
+xd_preprocess_nir_hook(nir_shader *nir, void (*after_io)(nir_shader *, void *), void *data)
+{
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
    NIR_PASS(_, nir, nir_inline_functions);
@@ -482,6 +488,8 @@ xd_preprocess_nir(nir_shader *nir)
       nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                xd_io_type_size, (nir_lower_io_options)0);
+      if (after_io)
+         after_io(nir, data);
       NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_shader_out, NULL,
                NULL);
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_tex_queries,
@@ -525,7 +533,8 @@ static bool
 compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
    struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w,
-                         .rt_count = MIN2(out->rt_count, 8), .rt_nowait = out->rt_nowait};
+                         .rt_count = MIN2(out->rt_count, 8), .rt_nowait = out->rt_nowait,
+                         .rt_per_sample = out->rt_per_sample};
    memcpy(s.rt_format, out->rt_format, sizeof(s.rt_format));
    memcpy(s.rt_offset, out->rt_offset, sizeof(s.rt_offset));
    memcpy(s.rt_comps, out->rt_comps, sizeof(s.rt_comps));
