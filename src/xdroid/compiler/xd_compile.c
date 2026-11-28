@@ -551,15 +551,21 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
     * values: Skia's perlin noise computed all 32 sample coordinates, then
     * sampled 32 times, then used the results (250 halves live), where the
     * source samples and uses each result in turn. */
-   if (ok && out->scratch_bytes) {
+   /* The same when allocation failed outright (values it cannot spill:
+    * dEQP's 8-unit texture.units shader had its 30 uniform loads hoisted
+    * to the top by the schedule, 240 halves live at once). */
+   if (!ok || out->scratch_bytes) {
       struct xd_binary again = in;
 
       again.code = NULL;
       if (debug)
-         fprintf(debug, "-- it spills (%u bytes): the unscheduled order\n", out->scratch_bytes);
-      if (compile_scheduled(plain, &again, debug) && again.scratch_bytes < out->scratch_bytes) {
-         free(out->code);
+         fprintf(debug, "-- it %s: the unscheduled order\n", ok ? "spills" : "does not fit");
+      if (compile_scheduled(plain, &again, debug) &&
+          (!ok || again.scratch_bytes < out->scratch_bytes)) {
+         if (ok)
+            free(out->code);
          *out = again;
+         ok = true;
       } else {
          free(again.code);
       }

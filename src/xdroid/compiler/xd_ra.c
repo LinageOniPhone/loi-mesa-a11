@@ -109,6 +109,8 @@ struct interval {
    int start, end;
    bool multi; /* written more than once (a part written again, or after a read) */
    bool low;   /* touched by an instruction without extension bits */
+   bool mid;   /* a texture result or uniform move: r0-r63 (the sample's
+                * destination bit 6, mov_u's 7-bit destination) */
    bool read;  /* read so far (building the intervals) */
    uint32_t written; /* halves written so far (building the intervals) */
 };
@@ -179,7 +181,13 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
           * loop extended each to the whole loop, and they filled r0-r31) */
          const unsigned h0 = I->dst.offset, hn = halves(I->dst.bits);
          const uint32_t parts = h0 + hn >= 32 ? ~0u : ((1u << hn) - 1) << h0;
-         v->low |= !hi;
+         /* a sample's destination may be r32-r63 (Apple's 12-texture
+          * fragment program: byte 9 bit 0 = the destination's bit 6), its
+          * sources stay in r0-r31 */
+         if (I->op == XD_OP_TEX || I->op == XD_OP_MOV_U) /* mov_u: 7-bit destination */
+            v->mid = true;
+         else
+            v->low |= !hi;
          if (v->start < 0)
             v->start = idx;
          else if (v->read || (v->written & parts))
@@ -279,7 +287,7 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
             max_half = MAX2(max_half, f + need);
             continue;
          }
-         unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
+         unsigned limit = iv[v].low ? XD_LOW_HALVES : iv[v].mid ? 2 * XD_LOW_HALVES : XD_NUM_HALVES;
          unsigned first = ALIGN_POT(MAX2(s->reserved, s->ssa_min[v]), align);
          bool go_high = !iv[v].low && pass == 2;
          if (!iv[v].low && pass == 1) {

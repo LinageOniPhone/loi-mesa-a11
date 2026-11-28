@@ -575,6 +575,15 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
          sh->gl_attribs = xd_gl_vertex_inputs(nir);
          sh->ul = xd_gl_uniform_layout(nir);
          sh->xfb_mask = xd_gl_xfb_strides(nir, sh->xfb_stride);
+         /* its textures (vertex texturing: the draw loads their states in
+          * the vertex state program) */
+         sh->ntex = count_textures(nir);
+         if (sh->ntex > XD_MAX_TEXTURES) {
+            mesa_loge("xdroid: %u textures in a vertex shader: up to 16", sh->ntex);
+            ralloc_free(nir);
+            FREE(sh);
+            return NULL;
+         }
          /* 16 (OpenGL ES 3.0's minimum): the draw block and attributes take
           * 272 of the 512 push bytes; uniforms that no longer fit come from
           * memory (xd_gl.c, mem_ptr) */
@@ -1941,6 +1950,17 @@ xd_draw_flush(struct xd_context *ctx)
       off += 8;
       u[off++] = 0x08; u[off++] = 0x01;
       assert(off <= 0x40); /* textures 16 + uniforms 32 + launch 8 + stop */
+      if (xd_trace()) {
+         fprintf(stderr, "xdroid: draw %u: vertex state program:", d);
+         for (unsigned i = 0; i < off; ++i)
+            fprintf(stderr, " %02x", u[i]);
+         fprintf(stderr, "\n");
+         for (unsigned t = 0; t < dr->vntex; ++t)
+            fprintf(stderr, "xdroid: draw %u: vertex texture %u state %016" PRIx64 " %016" PRIx64
+                    " %016" PRIx64 ", sampler %016" PRIx64 "\n", d, t,
+                    dr->tex_state[XD_MAX_TEXTURES + t][0], dr->tex_state[XD_MAX_TEXTURES + t][1],
+                    dr->tex_state[XD_MAX_TEXTURES + t][2], dr->sampler[XD_MAX_TEXTURES + t]);
+      }
 
       /* the fragment state program: texture state and sampler first */
       off = 0x40;

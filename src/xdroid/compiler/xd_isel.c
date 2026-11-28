@@ -2380,7 +2380,10 @@ emit_rt_tail(struct isel *c)
       }
       /* (a lone 16-bit value may sit in an odd half: the store starts at a
        * register, as every Apple tile access does) */
-      inplace &= v0 && (bits == 32 || s->ssa_bits[v0->index] >= 32);
+      /* (&& rather than &=: a constant component has no SSA index to look
+       * at; fbo.render's float clears crashed here) */
+      inplace = inplace && v0 && v0->kind == VAL_SSA &&
+                (bits == 32 || s->ssa_bits[v0->index] >= 32);
       if (inplace) {
          st[a] = (struct xd_ins){.op = XD_OP_ST_TILE, .nr_srcs = 1, .format = F,
                                  .slot = s->rt_offset[a], .mask = mask, .count = a};

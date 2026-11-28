@@ -349,13 +349,15 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
           * long form for 2D, explicit LODs and extra operands, as Apple. */
          xd_ref D = I->dst, C = I->src[0], L = I->src[1], X = I->src[2];
          unsigned dim = I->format & 3, flag = (I->format >> 2) & 1, icoord = (I->format >> 3) & 1;
-         check(D.kind == XD_REF_REG && D.index < 64);
+         /* the destination up to r63: its bit 6 in byte 9 bit 0 (the long
+          * form; Apple's 12-texture program samples into r44, r40, ...) */
+         check(D.kind == XD_REF_REG && D.index < 128);
          check(C.kind == XD_REF_REG && C.index < 64 && !(C.index & 1));
          check(I->slot < 16 && I->count < 16 && I->mask && I->mask < 16);
          bool lod_reg = L.kind == XD_REF_REG, extra = X.kind == XD_REF_REG;
-         bool longf = (dim == 1 && !flag) || I->mode != 0 || extra;
+         bool longf = (dim == 1 && !flag) || I->mode != 0 || extra || D.index >= 64;
          uint64_t raw = (0x21 | (icoord ? 0x40 : 0) | (flag ? 0x80 : 0)) |
-                        ((uint64_t)((D.index << 2) | dim) << 8) |
+                        ((uint64_t)(((D.index & 0x3f) << 2) | dim) << 8) |
                         ((uint64_t)(I->slot | (I->count << 4)) << 16) |
                         ((uint64_t)((I->inv ? 0 : 0x40) | ((C.index / 2) << 1) |
                                     (D.bits >= 32 ? 1 : 0)) << 24) |
@@ -374,7 +376,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
             check(!extra || (X.index < 255 && !(X.index & 1)));
             raw |= ((uint64_t)lod << 48) | (0x80ull << 56);
             put(out, raw, 8);
-            put(out, (extra ? (X.index | 1) : 0) | ((uint64_t)(kind | I->cc) << 8), 2);
+            put(out, (extra ? (X.index | 1) : 0) | ((uint64_t)(kind | I->cc | (D.index >> 6)) << 8), 2);
          } else {
             put(out, raw, 6);
          }
@@ -609,7 +611,8 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
             unsigned d = I->dst.index + 2 * p, u = I->src[0].index + 2 * p;
             /* the uniform's half index bits 7:6 in byte 3 bits 3:2 (Apple:
              * c2 00 00 04 = u64, buffers past the 16th) */
-            check(d < 64 && u < 256);
+            /* the destination: byte 1's 7 bits, r0-r63 */
+            check(d < 128 && u < 256);
             put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16) | ((uint64_t)(u >> 6) << 26), 4);
          }
          break;
