@@ -2695,9 +2695,16 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       /* the last texture instruction kills helper invocations (Apple's
        * byte 5 bit 3) */
       struct xd_ins *last = NULL;
-      xd_foreach_ins(s, I)
+      bool derivs = false;
+      xd_foreach_ins(s, I) {
          if (I->op == XD_OP_TEX)
             last = I;
+         derivs |= I->op == XD_OP_FOP && (I->fop == 0x4 || I->fop == 0x6);
+      }
+      /* derivatives read the helpers' values (the scheduler may move an
+       * independent sample past them): keep the helpers throughout */
+      if (derivs)
+         last = NULL;
       /* fragment programs only: a vertex program has no helper
        * invocations (Apple's vertex sample: byte 5 = 04, no 08) */
       if (last && c.stage == MESA_SHADER_FRAGMENT)
