@@ -83,7 +83,11 @@ xd_format_rt(const struct xd_screen *screen, enum pipe_format f)
 }
 
 /* multisample render targets (patch 0057): 2 or 4 samples of a colour
- * format that is not an integer one, or a depth/stencil format */
+ * format that is not an integer one, or a depth/stencil format. Not the
+ * 32-bit float ones: the end of tile's resolve (the PBE store of the
+ * resolve slot) gave no correct result for them under any K (measured
+ * with fbo.msaa r32f/rg32f/rgba32f, K 0-15): GetInternalformativ
+ * reports no sample counts for them */
 static bool
 xd_samples_ok(const struct xd_screen *screen, enum pipe_format f, unsigned samples)
 {
@@ -91,7 +95,10 @@ xd_samples_ok(const struct xd_screen *screen, enum pipe_format f, unsigned sampl
       return true;
    if (!screen->dev.client_programs || (samples != 2 && samples != 4))
       return false;
-   return xd_format_zs(f) || (xd_rt_format(f) && !util_format_is_pure_integer(f));
+   if (xd_format_zs(f))
+      return true;
+   const struct xd_rt_format *rf = xd_rt_format(f);
+   return rf && !util_format_is_pure_integer(f) && rf->F != 2;
 }
 
 static struct pipe_resource *

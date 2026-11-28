@@ -304,6 +304,16 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
             case PIPE_FORMAT_S8_UINT_Z24_UNORM: d = (v >> 8) / 16777215.0f; s = v & 0xff; break;
             default: d = (v & 0xffffff) / 16777215.0f; s = v >> 24; break; /* Z24X8, Z24S8 */
             }
+            /* a 24-bit depth the staging copy did not change keeps the
+             * plane's float (the round trip through 24 bits would move it:
+             * a stencil-only write, then a depth test) */
+            const bool d24 = f != PIPE_FORMAT_Z32_FLOAT && f != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+            float d0;
+            if (d24 && dp) {
+               memcpy(&d0, dp, 4);
+               if (xd_unorm24(d0) == xd_unorm24(d))
+                  d = d0;
+            }
             for (unsigned k = 0; k < ns; ++k) {
                if (dp && (dp = xd_zs_depth_ptr(res, i, k)))
                   memcpy(dp, &d, 4);
