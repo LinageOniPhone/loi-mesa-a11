@@ -414,16 +414,47 @@ xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *
                     util_next_power_of_two(u_minify(res->base.height0, level)), &mx, &my);
    for (int x = 0; x < box->width; ++x)
       col[x] = xd_pdep(box->x + x, mx) * bpp;
-   for (int y = 0; y < box->height; ++y) {
-      uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp, *l = lin + (size_t)y * lin_stride;
+   /* a texel at a time as one load and store of its size (memcpy with a
+    * size known only at run time was a call per texel: a 1024x1024 upload
+    * took 5 ms); the row's twiddled offset steps by the masked increment */
+#define XD_TWIDDLE_ROWS(T)                                                              \
+   for (int y = 0; y < box->height; ++y) {                                              \
+      uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp;                      \
+      uint8_t *l = lin + (size_t)y * lin_stride;                                        \
+      if (to_texture)                                                                   \
+         for (int x = 0; x < box->width; ++x) {                                         \
+            T v;                                                                        \
+            memcpy(&v, l + x * sizeof(T), sizeof(T));                                   \
+            memcpy(row + col[x], &v, sizeof(T));                                        \
+         }                                                                              \
+      else                                                                              \
+         for (int x = 0; x < box->width; ++x) {                                         \
+            T v;                                                                        \
+            memcpy(&v, row + col[x], sizeof(T));                                        \
+            memcpy(l + x * sizeof(T), &v, sizeof(T));                                   \
+         }                                                                              \
+   }
+   typedef struct { uint64_t a, b; } xd_u128;
+   switch (bpp) {
+   case 1: XD_TWIDDLE_ROWS(uint8_t) break;
+   case 2: XD_TWIDDLE_ROWS(uint16_t) break;
+   case 4: XD_TWIDDLE_ROWS(uint32_t) break;
+   case 8: XD_TWIDDLE_ROWS(uint64_t) break;
+   case 16: XD_TWIDDLE_ROWS(xd_u128) break;
+   default:
+      for (int y = 0; y < box->height; ++y) {
+         uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp;
+         uint8_t *l = lin + (size_t)y * lin_stride;
 
-      for (int x = 0; x < box->width; ++x) {
-         if (to_texture)
-            memcpy(row + col[x], l + x * bpp, bpp);
-         else
-            memcpy(l + x * bpp, row + col[x], bpp);
+         for (int x = 0; x < box->width; ++x) {
+            if (to_texture)
+               memcpy(row + col[x], l + x * bpp, bpp);
+            else
+               memcpy(l + x * bpp, row + col[x], bpp);
+         }
       }
    }
+#undef XD_TWIDDLE_ROWS
    free(col);
 }
 
@@ -591,6 +622,34 @@ xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum p
        pres->target == PIPE_TEXTURE_3D ||
        last_layer >= xd_tex_layers(res))
       return false;
+   /*
+    * Formats of 8-bit unorm channels only (not sRGB, which filters in
+    * linear light): each byte the rounded average of its 2x2 block (as the
+    * float path rounds, half to even), read and written in the twiddled
+    * order. A level padded to powers of two whose half is the next level's
+    * padding holds each 2x2 block as four consecutive texels at the next
+    * level's texel index times 4 (the twiddle interleaves y and x bits
+    * from the lowest), so a level is one pass over memory.
+    */
+   const struct util_format_description *desc = util_format_description(format);
+   bool bytes = desc->layout == UTIL_FORMAT_LAYOUT_PLAIN && !desc->is_mixed &&
+                desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB && desc->nr_channels >= 1 &&
+                desc->block.bits == 8 * desc->nr_channels &&
+                xd_tex_format(format)->bpp == desc->nr_channels;
+   for (unsigned c = 0; c < desc->nr_channels && bytes; ++c)
+      bytes = desc->channel[c].type == UTIL_FORMAT_TYPE_UNSIGNED && desc->channel[c].normalized &&
+              desc->channel[c].size == 8;
+   /* a 2D texture with power-of-two sides whose base level a render is
+    * still writing (or of another format): st/mesa's util_gen_mipmap, a
+    * linear blit per level drawn by the GPU (xd_draw_blit; 2:1 at the pixel
+    * centres is the 2x2 average), with no wait for the render */
+   const bool busy = xd_draw_uses(xd_context(pctx), pres) ||
+                     (res->bo->busy && !xd_wait_point(xd_dev(pctx), res->bo->busy, 0));
+   if ((!bytes || busy) && pres->target == PIPE_TEXTURE_2D && util_is_power_of_two_nonzero(pres->width0) &&
+       util_is_power_of_two_nonzero(pres->height0) && xd_format_renderable(format) &&
+       !util_format_is_pure_integer(format) && !util_format_is_depth_or_stencil(format) &&
+       !xd_debug("cpublit"))
+      return false;
    /* the pass that renders the base level, or samples the levels about to
     * be replaced, runs first, and the CPU waits for it: a queued render
     * would still be writing the base level (tiles of an older image in the
@@ -601,6 +660,24 @@ xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum p
    res->seq++;   /* shadow views copy the new levels */
    for (unsigned z = first_layer; z <= last_layer; ++z)
    for (unsigned l = base_level + 1; l <= last_level; ++l) {
+      const unsigned spw = util_next_power_of_two(u_minify(pres->width0, l - 1));
+      const unsigned sph = util_next_power_of_two(u_minify(pres->height0, l - 1));
+      const unsigned dpw = util_next_power_of_two(u_minify(pres->width0, l));
+      const unsigned dph = util_next_power_of_two(u_minify(pres->height0, l));
+      if (bytes && spw >= 2 && sph >= 2 && dpw * 2 == spw && dph * 2 == sph) {
+         const unsigned bpp = desc->nr_channels;
+         const uint8_t *s = (const uint8_t *)res->bo->map + res->level_offset[l - 1] +
+                            (uint64_t)z * res->layer_stride;
+         uint8_t *d = (uint8_t *)res->bo->map + res->level_offset[l] +
+                      (uint64_t)z * res->layer_stride;
+         const size_t n = (size_t)dpw * dph;
+         for (size_t k = 0; k < n; ++k, s += 4 * bpp, d += bpp)
+            for (unsigned c = 0; c < bpp; ++c) {
+               const unsigned sum = s[c] + s[bpp + c] + s[2 * bpp + c] + s[3 * bpp + c];
+               d[c] = (sum + 1 + ((sum >> 2) & 1)) >> 2;
+            }
+         continue;
+      }
       const unsigned sw = u_minify(pres->width0, l - 1), sh = u_minify(pres->height0, l - 1);
       const unsigned dw = u_minify(pres->width0, l), dh = u_minify(pres->height0, l);
       const unsigned bpp = xd_tex_format(format)->bpp;

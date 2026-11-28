@@ -24,6 +24,100 @@ struct xd_zombie {
 };
 
 static void xd_bo_free(struct xd_device *dev, struct xd_bo *bo);
+static void xd_bo_release(struct xd_device *dev, struct xd_bo *bo);
+
+struct xd_env xd_env;
+
+void
+xd_env_init(void)
+{
+   xd_env.debug = getenv("XD_DEBUG");
+   xd_env.dump_passes = getenv("XD_DUMP_PASSES");
+   xd_env.dump_zs = getenv("XD_DUMP_ZS");
+   xd_env.depth_pad = getenv("XD_DEPTH_PAD");
+   xd_env.init = true;
+}
+
+/*
+ * The buffer cache: buffers whose jobs have run wait in it for another
+ * buffer of their bucket and heap, at most XD_BO_CACHE_MAX bytes and
+ * XD_BO_CACHE_AGE; buffers of up to XD_BO_CACHE_MAX_BO bytes. Bucket sizes:
+ * whole pages up to four pages, then four steps per power of two (at most
+ * a quarter wasted), so that a pass's stream of a few more or fewer draws
+ * finds the last one's.
+ */
+#define XD_BO_CACHE_MAX    (96ull << 20)
+#define XD_BO_CACHE_MAX_BO (32ull << 20)
+#define XD_BO_CACHE_AGE    (2000ll * 1000 * 1000) /* ns */
+
+struct xd_bo_cached {
+   struct xd_bo *bo;
+   int64_t freed;   /* os_time_get_nano() */
+};
+
+static uint64_t
+xd_bo_bucket(uint64_t size)
+{
+   size = align64(MAX2(size, 1), XD_PAGE);
+   if (size <= 4 * XD_PAGE)
+      return size;
+   const unsigned l = util_logbase2_64(size - 1);   /* 2^l < size <= 2^(l + 1) */
+   return align64(size, MAX2(1ull << (l - 2), XD_PAGE));
+}
+
+/* an idle cached buffer of exactly this size and heap, or NULL */
+static struct xd_bo *
+xd_bo_cache_take(struct xd_device *dev, uint64_t size, enum xd_heap heap)
+{
+   struct xd_bo *bo = NULL;
+
+   simple_mtx_lock(&dev->lock);
+   struct xd_bo_cached *c = dev->bo_cache.data;
+   const unsigned n = util_dynarray_num_elements(&dev->bo_cache, struct xd_bo_cached);
+   for (unsigned i = n; i-- > 0;) {   /* the most recently freed first */
+      if (c[i].bo->size == size && c[i].bo->heap == heap) {
+         bo = c[i].bo;
+         memmove(&c[i], &c[i + 1], (n - i - 1) * sizeof(*c));
+         util_dynarray_resize(&dev->bo_cache, struct xd_bo_cached, n - 1);
+         dev->bo_cache_bytes -= size;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->lock);
+   if (bo)
+      bo->busy = 0;
+   return bo;
+}
+
+/* a cacheable buffer whose jobs have run into the cache; the oldest ones
+ * out past the cache's limits */
+static void
+xd_bo_cache_put(struct xd_device *dev, struct xd_bo *bo)
+{
+   const int64_t now = os_time_get_nano();
+   struct xd_bo *evict[16];
+   unsigned nevict = 0;
+
+   simple_mtx_lock(&dev->lock);
+   struct xd_bo_cached e = { bo, now };
+   util_dynarray_append(&dev->bo_cache, struct xd_bo_cached, e);
+   dev->bo_cache_bytes += bo->size;
+   struct xd_bo_cached *c = dev->bo_cache.data;
+   unsigned n = util_dynarray_num_elements(&dev->bo_cache, struct xd_bo_cached), k = 0;
+   while (k < n - 1 && nevict < ARRAY_SIZE(evict) &&
+          (dev->bo_cache_bytes > XD_BO_CACHE_MAX || now - c[k].freed > XD_BO_CACHE_AGE)) {
+      evict[nevict++] = c[k].bo;
+      dev->bo_cache_bytes -= c[k].bo->size;
+      k++;
+   }
+   if (k) {
+      memmove(c, c + k, (n - k) * sizeof(*c));
+      util_dynarray_resize(&dev->bo_cache, struct xd_bo_cached, n - k);
+   }
+   simple_mtx_unlock(&dev->lock);
+   for (unsigned i = 0; i < nevict; ++i)
+      xd_bo_release(dev, evict[i]);
+}
 
 static int
 xd_ioctl(struct xd_device *dev, unsigned long req, void *arg)
@@ -79,6 +173,7 @@ xd_device_init(struct xd_device *dev, int fd)
    struct drm_pvr_ioctl_create_vm_context_args vm = {0};
 
    memset(dev, 0, sizeof(*dev));
+   xd_env_init();
    dev->fd = fd;
    if (!xd_query_heaps(dev)) {
       mesa_loge("xdroid: not an A11 with x-droid's kernel interface");
@@ -100,16 +195,17 @@ xd_device_init(struct xd_device *dev, int fd)
     * XD_DEBUG=noclient keeps the kernel's programs (one target) */
    dev->client_programs = dev->occlusion &&
                           (ver.version_minor > 0 || ver.version_patchlevel >= 2) &&
-                          !(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "noclient"));
-   dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
+                          !xd_debug("noclient");
+   dev->fresh_va = xd_debug("fresh-va");
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->sync_lock, mtx_plain);
    util_dynarray_init(&dev->zombies, NULL);
+   util_dynarray_init(&dev->bo_cache, NULL);
    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
       util_vma_heap_init(&dev->heap[h], dev->heap_base[h], dev->heap_size[h]);
 
    /* queued renders: a render context and the timeline its jobs signal */
-   if (!(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "sync"))) {
+   if (!xd_debug("sync")) {
       struct drm_pvr_ioctl_create_context_args c = {
          .type = DRM_PVR_CTX_TYPE_RENDER,
          .priority = DRM_PVR_CTX_PRIORITY_NORMAL,
@@ -248,6 +344,9 @@ xd_device_fini(struct xd_device *dev)
       xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_DESTROY, &t);
    }
    util_dynarray_fini(&dev->zombies);
+   util_dynarray_foreach(&dev->bo_cache, struct xd_bo_cached, c)
+      xd_bo_release(dev, c->bo);
+   util_dynarray_fini(&dev->bo_cache);
    simple_mtx_destroy(&dev->sync_lock);
    xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
@@ -258,9 +357,15 @@ xd_device_fini(struct xd_device *dev)
 struct xd_bo *
 xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap)
 {
-   struct xd_bo *bo = calloc(1, sizeof(*bo));
+   const uint64_t bsize = xd_bo_bucket(size);
+   const bool cacheable = bsize <= XD_BO_CACHE_MAX_BO && !dev->fresh_va;
+   struct xd_bo *bo = cacheable ? xd_bo_cache_take(dev, bsize, heap) : NULL;
+
+   if (bo)
+      return bo;
+   bo = calloc(1, sizeof(*bo));
    struct drm_pvr_ioctl_create_bo_args c = {
-      .size = align64(MAX2(size, 1), XD_PAGE),
+      .size = bsize,
       .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
    };
    struct drm_pvr_ioctl_get_bo_mmap_offset_args mo = {0};
@@ -268,6 +373,7 @@ xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap)
 
    if (!bo)
       return NULL;
+   bo->cacheable = cacheable;
    bo->heap = heap;
    bo->size = c.size;
    if (xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_BO, &c))
@@ -465,7 +571,8 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
    return bo;
 }
 
-/* A buffer a queued job still uses is freed once that job has run. */
+/* A buffer a queued job still uses is freed once that job has run (the
+ * timeline is not queried here: submissions and waits reap them). */
 void
 xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
 {
@@ -473,8 +580,6 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
       return;
    if (bo->busy && dev->rctx) {
       simple_mtx_lock(&dev->sync_lock);
-      if (bo->busy > dev->done)
-         dev->done = MAX2(dev->done, xd_query_point(dev));
       if (bo->busy > dev->done) {
          struct xd_zombie z = { bo, bo->busy };
          util_dynarray_append(&dev->zombies, struct xd_zombie, z);
@@ -486,8 +591,18 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
    xd_bo_free(dev, bo);
 }
 
+/* a buffer whose jobs have run: into the cache, or released */
 static void
 xd_bo_free(struct xd_device *dev, struct xd_bo *bo)
+{
+   if (bo->cacheable && !bo->va_size)
+      xd_bo_cache_put(dev, bo);
+   else
+      xd_bo_release(dev, bo);
+}
+
+static void
+xd_bo_release(struct xd_device *dev, struct xd_bo *bo)
 {
    if (bo->va_size) {   /* mapped page by page */
       for (unsigned i = 0; i < bo->npages; ++i) {
@@ -604,6 +719,19 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_
    job.context_handle = dev->rctx;
    job.sync_ops.count = 1;
    job.sync_ops.array = (uintptr_t)&op;
+   /*
+    * At most XD_MAX_QUEUED renders queued: the CPU ran ahead of the GPU by
+    * a hundred passes and more, and every query of the timeline (and the
+    * kernel's adding of a point) walks its chain of unsignalled points:
+    * three quarters of the CPU time in drm_syncobj_query_ioctl with 20
+    * passes a frame.
+    */
+   const uint64_t last = xd_last_point(dev);
+   simple_mtx_lock(&dev->sync_lock);
+   const uint64_t done = dev->done;
+   simple_mtx_unlock(&dev->sync_lock);
+   if (last >= done + XD_MAX_QUEUED)
+      xd_wait_point(dev, last + 1 - XD_MAX_QUEUED, -1);
    simple_mtx_lock(&dev->sync_lock);
    op.value = dev->submitted + 1;
    err = xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);

@@ -313,7 +313,7 @@ bg_compile(struct xd_context *ctx, const struct bg_key *k, unsigned *chunks)
       bin.rt_int[i] = k->integer[i];
    }
    nir_shader *nir = xd_background_nir(&bin, k->load);
-   const bool isa = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa");
+   const bool isa = xd_debug("isa");
    xd_preprocess_nir(nir);
    if (isa)
       nir_print_shader(nir, stderr);
@@ -396,8 +396,8 @@ xd_rt_build(struct xd_context *ctx, const struct xd_rt_layout *l,
             uint64_t usc_va, uint8_t *data, uint64_t data_va, struct xd_apple_render *r,
             struct xd_bo **bg_code)
 {
-   const bool trace = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
-   const bool shared_r0 = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "eot-r0");
+   const bool trace = xd_debug("trace");
+   const bool shared_r0 = xd_debug("eot-r0");
    /* K: the tile's lane size, 1 for 16-bit lanes (F 1; RGB10A2UI's
     * packing needs it, RGBA16 takes 4 too), 2 for 32-bit ones (F 2: 4
     * stores zeros), 4 otherwise; measured on the phone (gles-test

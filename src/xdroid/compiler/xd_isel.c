@@ -103,6 +103,7 @@ struct isel {
    bool has_cf;       /* the program has control flow */
    unsigned ntex;     /* texture instructions in the program */
    int vertex_id;
+   int instance_id; /* the hardware's instance index (r6), or -1 */
    int keep; /* discard: the keep variable (a sample mask: 0 or 0xffff), -1 without */
    unsigned z_slot;
 };
@@ -1267,6 +1268,14 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
          return;
       }
       set_ssa(c, &intr->def, c->vertex_id);
+      return;
+
+   case nir_intrinsic_load_instance_id:
+      if (c->instance_id < 0) {
+         fail(c, user, "instance_id outside a vertex shader");
+         return;
+      }
+      set_ssa(c, &intr->def, c->instance_id);
       return;
 
    case nir_intrinsic_load_output: {
@@ -2497,6 +2506,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
    nir_index_ssa_defs(impl);
 
    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
+                    .instance_id = -1,
                     .keep = -1, .tile = -1, .rt_tile = {-1, -1, -1, -1, -1, -1, -1, -1},
                     .has_cf = exec_list_length(&impl->body) != 1};
    memset(c.rt_tile_s, 0xff, sizeof(c.rt_tile_s)); /* -1: not read */
@@ -2616,6 +2626,18 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       struct xd_ins t = {.op = XD_OP_PRELOAD};
       c.vertex_id = push_def(&c, &t, 32);
       s->ssa_fixed[c.vertex_id] = 10;
+      /* instance_id in r6 (docs/G10-ISA.md "Graphics I/O"; the draw
+       * command's instance index, from 0), for shaders that read it */
+      bool inst = false;
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            inst |= instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_instance_id;
+      if (inst) {
+         struct xd_ins ti = {.op = XD_OP_PRELOAD};
+         c.instance_id = push_def(&c, &ti, 32);
+         s->ssa_fixed[c.instance_id] = 12;
+      }
    }
 
    if (exec_list_length(&impl->body) != 1) {

@@ -48,6 +48,8 @@ struct xd_resource {
    /* textures: counts writes (maps for writing, draws into it), for the
     * views that copy levels (xd_sampler_view.shadow) */
    unsigned seq;
+   /* the recorded pass (xd_context.pass_id) that holds it in its buffers */
+   uint64_t pass_id;
 };
 
 /*

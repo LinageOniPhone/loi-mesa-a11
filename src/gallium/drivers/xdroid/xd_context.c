@@ -333,13 +333,64 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
           box->x * util_format_get_blocksize(pres->format);
 }
 
-/* glBufferData on a buffer the pass reads: new storage, nothing to keep */
+/*
+ * glTex(Sub)Image into a twiddled texture: the client's pixels twiddled
+ * straight into it (u_default_texture_subdata copied them into a linear
+ * staging image first, then twiddled that), with texture_map's ordering:
+ * a recorded pass that uses the texture runs first, and queued ones that
+ * read it finish.
+ */
+static void
+xd_texture_subdata(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
+                   unsigned usage, const struct pipe_box *box, const void *data, unsigned stride,
+                   uintptr_t layer_stride)
+{
+   struct xd_resource *res = xd_resource(pres);
+   const enum pipe_format f = pres->format;
+
+   if (!res->twiddled || !res->bo->map || util_format_is_compressed(f) ||
+       util_format_is_depth_or_stencil(f) ||
+       !xd_tex_format(f) || util_format_get_blocksize(f) != xd_tex_format(f)->bpp ||
+       level > pres->last_level ||
+       box->z + MAX2(box->depth, 1) > (int)xd_tex_layers(res)) {
+      u_default_texture_subdata(pctx, pres, level, usage, box, data, stride, layer_stride);
+      return;
+   }
+   res->seq++;
+   if (xd_draw_uses(xd_context(pctx), pres))
+      xd_draw_flush(xd_context(pctx));
+   xd_bo_wait(xd_dev(pctx), res->bo);
+   for (int z = 0; z < MAX2(box->depth, 1); ++z) {
+      struct pipe_box b = *box;
+      b.z = box->z + z;
+      b.depth = 1;
+      xd_tex_copy_box(res, level, &b, (uint8_t *)data + z * layer_stride, stride, true);
+   }
+}
+
+/*
+ * glBufferData on a buffer the pass reads: new storage, nothing to keep.
+ * A depth-stencil buffer (glInvalidateFramebuffer, glDiscardFramebufferEXT,
+ * a window's ancillary buffers at a swap): the recorded pass does not
+ * store it (the next draw or clear takes that back), and the next pass
+ * does not load it (13.7 MB a frame for a panel-sized Z24S8 buffer).
+ */
 static void
 xd_invalidate_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 {
    struct xd_resource *res = xd_resource(pres);
+   struct xd_context *ctx = xd_context(pctx);
    struct xd_bo *bo;
 
+   if (pres->target != PIPE_BUFFER && xd_format_zs(pres->format)) {
+      if (pres == ctx->zs && (ctx->draws.size || ctx->clear || ctx->clear_mask)) {
+         ctx->zs_discard = true;
+      } else if (!xd_draw_uses(ctx, pres)) {
+         res->depth_valid = false;
+         res->stencil_valid = false;
+      }
+      return;
+   }
    if (pres->target != PIPE_BUFFER || !xd_draw_uses(xd_context(pctx), pres))
       return;
    bo = xd_bo_create(xd_dev(pctx), res->bo->size, res->bo->heap);
@@ -439,8 +490,51 @@ xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (x0 >= x1 || y0 >= y1 || SW <= 0 || SH <= 0)
       return;
 
+   /* drawn by the GPU where it can (no wait for the source's render) */
+   if (!zs && xd_draw_blit(xd_context(pctx), info))
+      return;
    xd_draw_flush(xd_context(pctx));
    struct pipe_box sbox, dbox;
+
+   /*
+    * A copy (glBlitFramebuffer at 1:1, glCopyTex(Sub)Image, a multisampled
+    * target's resolve, which holds its resolved image): the same format on
+    * both sides, no scaling, flip, swizzle or partial mask, and the source
+    * rows inside the image. Rows copied as they are, only the box mapped
+    * (unpacking every pixel to floats and back took 30 ms for 1024x1024).
+    */
+   {
+      const struct util_format_description *fd = util_format_description(info->dst.format);
+      const unsigned full = !zs ? PIPE_MASK_RGBA
+                                : (util_format_has_depth(fd) ? PIPE_MASK_Z : 0) |
+                                     (util_format_has_stencil(fd) ? PIPE_MASK_S : 0);
+      const int w = x1 - x0, h = y1 - y0;
+      const int sx0 = sb->x + (x0 - db->x), sy0 = sb->y + (y0 - db->y);
+      const unsigned bpp = util_format_get_blocksize(info->dst.format);
+      if (info->src.format == info->dst.format && sb->width == db->width &&
+          sb->height == db->height && !info->swizzle_enable && mask == full &&
+          util_format_get_blocksize(src->format) == bpp &&
+          util_format_get_blocksize(dst->format) == bpp && !util_format_is_compressed(src->format) &&
+          sx0 >= 0 && sy0 >= 0 && sx0 + w <= SW && sy0 + h <= SH &&
+          !(src == dst && info->src.level == info->dst.level && sb->z == db->z)) {
+         u_box_2d_zslice(sx0, sy0, sb->z, w, h, &sbox);
+         u_box_2d_zslice(x0, y0, db->z, w, h, &dbox);
+         const uint8_t *s = pctx->texture_map(pctx, src, info->src.level, PIPE_MAP_READ, &sbox, &st);
+         uint8_t *d = s ? pctx->texture_map(pctx, dst, info->dst.level, PIPE_MAP_WRITE, &dbox, &dt)
+                        : NULL;
+         if (d) {
+            for (int y = 0; y < h; ++y)
+               memcpy(d + (size_t)y * dt->stride, s + (size_t)y * st->stride, (size_t)w * bpp);
+            pctx->texture_unmap(pctx, dt);
+         }
+         if (s)
+            pctx->texture_unmap(pctx, st);
+         if (d)
+            return;
+         mesa_logw("xdroid: blit %s not mappable", util_format_name(info->dst.format));
+         return;
+      }
+   }
    u_box_2d_zslice(0, 0, sb->z, SW, SH, &sbox);
    u_box_2d_zslice(x0, y0, db->z, x1 - x0, y1 - y0, &dbox);
    const uint8_t *s = pctx->texture_map(pctx, src, info->src.level, PIPE_MAP_READ, &sbox, &st);
@@ -760,7 +854,7 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
    }
    memcpy(ctx->cb[shader].data, src, cb->buffer_size);
    ctx->cb[shader].size = cb->buffer_size;
-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "cb")) {
+   if (xd_debug("cb")) {
       fprintf(stderr, "xdroid: constants %u (%u bytes):", shader, cb->buffer_size);
       for (unsigned i = 0; i < cb->buffer_size / 4 && i < 64; ++i)
          fprintf(stderr, " %08x", ((const uint32_t *)src)[i]);
@@ -871,7 +965,7 @@ xd_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
    put32(p + 0x20, 0xc0000160);
    put32(p + 0x24, 0x80000000);
 
-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace")) {
+   if (xd_debug("trace")) {
       fprintf(stderr, "xdroid: launch: stream %#" PRIx64 ", state program %#" PRIx64
               " (r0 %#x), uniforms %u words at %#" PRIx64 ", kernel %#" PRIx64
               " (%u bytes, %u chunks), %u x %u threads:",
@@ -935,7 +1029,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
     * maps (twiddled levels untwiddled and twiddled again) */
    p->resource_copy_region = util_resource_copy_region;
    p->blit = xd_blit;
-   p->texture_subdata = u_default_texture_subdata;
+   p->texture_subdata = xd_texture_subdata;
    p->resource_release = u_default_resource_release;
    p->buffer_subdata = u_default_buffer_subdata;
    p->transfer_flush_region = u_default_transfer_flush_region;

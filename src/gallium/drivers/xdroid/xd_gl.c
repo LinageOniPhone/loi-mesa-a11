@@ -43,6 +43,7 @@
 struct uniform_lower {
    struct xd_uniform_layout l;
    unsigned size;     /* the uniforms' bytes */
+   bool hw_inst;      /* gl_InstanceID: the hardware's index plus the pushed first instance */
 };
 
 /* the bytes a uniform load reaches (packed storage: base and offset count
@@ -193,7 +194,11 @@ xd_gl_uniform_layout(nir_shader *nir)
    } else {
       ul.l.texq = -1;
    }
-   /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
+   /* gl_InstanceID: a word (the draw's instance, or its first instance
+    * with the hardware's index added, xd_draw.c); per-instance attributes
+    * read it too */
+   if (nir->info.stage == MESA_SHADER_VERTEX && xd_gl_vertex_inputs(nir))
+      ul.l.inst = 1;
    if (ul.l.inst) {
       ul.l.inst = ul.l.base;
       ul.l.base += 16;
@@ -241,8 +246,19 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_rewrite_uses_after(&intr->def, f);
       return true;
    }
-   /* gl_InstanceID: the draw's (each instance is a draw of its own) */
+   /* gl_InstanceID: the hardware's instance index (r6, counting from 0
+    * in each draw command) plus the draw's first instance (an instanced
+    * draw split over passes); without hw_inst the draw's own (each
+    * instance a draw of its own) */
    if (intr->intrinsic == nir_intrinsic_load_instance_id && ul->l.inst >= 0) {
+      if (ul->hw_inst) {
+         b->cursor = nir_after_instr(&intr->instr);
+         nir_def *first = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = ul->l.inst,
+                                                 .range = 4);
+         nir_def *id = nir_iadd(b, &intr->def, first);
+         nir_def_rewrite_uses_after(&intr->def, id);
+         return true;
+      }
       b->cursor = nir_before_instr(&intr->instr);
       nir_def_replace(&intr->def, nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
                                                          .base = ul->l.inst, .range = 4));
@@ -428,11 +444,16 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                           .range = 8);
    nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 + 16 * a + 8,
                                             .range = 4);
-   /* a per-instance attribute: the row the draw sets (instance / divisor) */
+   /* a per-instance attribute: the row the draw sets (instance / divisor);
+    * with the hardware's instances the first instance's row plus
+    * gl_InstanceID / divisor (lower_uniform adds the draw's first
+    * instance to the index) */
    nir_def *row = vl->per_instance >> a & 1
                      ? nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
                                               .base = 16 + 16 * a + 12, .range = 4)
                      : pulled_vertex(b, vl->index_size);
+   if ((vl->per_instance >> a & 1) && vl->hw_inst)
+      row = nir_iadd(b, row, nir_udiv_imm(b, nir_load_instance_id(b), MAX2(vl->divisor[a], 1)));
    nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, row, stride)));
    nir_def *c[4];
 
@@ -1242,6 +1263,7 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
 
    xd_gl_normalize(nir);
    ul.l = xd_gl_uniform_layout(nir);
+   ul.hw_inst = nir->info.stage == MESA_SHADER_VERTEX && vl && vl->hw_inst;
    {
       struct uniform_lower scan = { 0 };
       nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &scan);

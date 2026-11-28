@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
@@ -187,6 +188,9 @@ XD_STENCIL_SIZE(unsigned w, unsigned h)
  * x-droid kernel patch 0035) */
 #define XD_RENDER_LOAD (1u << 0)
 
+/* renders queued at most (xd_submit_render waits for the oldest) */
+#define XD_MAX_QUEUED 16
+
 struct xd_device {
    int fd;
    uint32_t vm;
@@ -207,6 +211,12 @@ struct xd_device {
    simple_mtx_t sync_lock;        /* submitted, done, zombies */
    uint64_t submitted, done;      /* the last point queued, the last known reached */
    struct util_dynarray zombies;  /* struct xd_zombie: buffers freed while jobs used them */
+   /* idle buffers kept for reuse (struct xd_bo_cached, oldest first; under
+    * lock): creating a buffer object maps, faults in and zeroes fresh
+    * pages, which took half a frame's CPU time with a stream and USC
+    * buffer per render pass */
+   struct util_dynarray bo_cache;
+   uint64_t bo_cache_bytes;
 };
 
 struct xd_bo {
@@ -225,6 +235,7 @@ struct xd_bo {
    uint32_t *span;
    unsigned nspan;
    uint64_t busy;  /* the last queued job that uses it (0: none) */
+   bool cacheable; /* back into the device's cache when freed (not zeroed when reused) */
 };
 
 /* the CPU address of byte `off` of a buffer's GPU span (NULL: a page not
@@ -240,9 +251,34 @@ xd_bo_span_ptr(const struct xd_bo *bo, uint64_t off)
    return (uint8_t *)bo->map + (uint64_t)(bo->span[p] - 1) * XD_PAGE + off % XD_PAGE;
 }
 
+/*
+ * The debugging switches, read once (getenv on every draw took a tenth of
+ * the CPU time of a frame of small draws)
+ */
+struct xd_env {
+   bool init;
+   const char *debug;        /* XD_DEBUG */
+   const char *dump_passes;  /* XD_DUMP_PASSES */
+   const char *dump_zs;      /* XD_DUMP_ZS */
+   const char *depth_pad;    /* XD_DEPTH_PAD */
+};
+extern struct xd_env xd_env;
+void xd_env_init(void);
+
+/* XD_DEBUG holds this word */
+static inline bool
+xd_debug(const char *flag)
+{
+   if (!xd_env.init)
+      xd_env_init();
+   return xd_env.debug && strstr(xd_env.debug, flag);
+}
+
 bool xd_device_init(struct xd_device *dev, int fd);
 void xd_device_fini(struct xd_device *dev);
 
+/* A buffer of at least size bytes (its size rounded up to a bucket, from the
+ * device's cache when an idle one of that size is there: then not zeroed). */
 struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap);
 void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
 

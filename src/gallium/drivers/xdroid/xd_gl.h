@@ -29,7 +29,13 @@ struct xd_vertex_layout {
    uint16_t unaligned;            /* attributes whose address or stride is not 4-byte
                                    * aligned: read byte by byte */
    uint16_t per_instance;         /* attributes read per instance (a divisor): their row
-                                   * is the u32 at push 16 + 16 * i + 12, set per draw */
+                                   * is the u32 at push 16 + 16 * i + 12, set per draw;
+                                   * with hw_inst that u32 is the first instance's row
+                                   * and the shader adds gl_InstanceID / divisor[i] */
+   bool hw_inst;                  /* instances in the draw command (its instance count):
+                                   * gl_InstanceID is the hardware's index (r6) plus the
+                                   * u32 at ul.inst (the draw's first instance) */
+   uint32_t divisor[16];          /* with hw_inst: the per-instance attributes' divisors */
    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
                                    * VARYING_SLOT_VAR0): the vertex shader's others are
                                    * dropped */
@@ -97,7 +103,10 @@ struct xd_uniform_layout {
    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
    int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
-   int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
+   int inst;        /* push offset of gl_InstanceID (u32, set per draw; with a
+                     * vertex layout's hw_inst the first instance, added to the
+                     * hardware's index), or -1: vertex shaders that read it or
+                     * have attributes (which may be per instance) */
    int xfb;         /* push offset of the transform feedback block, or -1: a shader
                      * that captures outputs (XD_XFB_*) */
    int texq;        /* push offset of the texture sizes, or -1: per texture unit t at

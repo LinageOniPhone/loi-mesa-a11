@@ -63,7 +63,7 @@ xd_create_vertex_elements(struct pipe_context *pctx, unsigned count,
 static bool
 xd_trace(void)
 {
-   return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
+   return xd_debug("trace");
 }
 
 static void

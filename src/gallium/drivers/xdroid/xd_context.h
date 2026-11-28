@@ -103,6 +103,20 @@ struct xd_context {
    struct xd_rt_bg rt_bg[XD_RT_BG_CACHE]; /* compiled background programs */
    unsigned rt_bg_next;
    struct util_dynarray draws;      /* struct xd_draw */
+   /* the draws' push constants, texture states and samplers (offsets in
+    * struct xd_draw) */
+   struct util_dynarray draw_data;
+   uint64_t pass_id;                /* this pass's unique number (xd_resource.pass_id) */
+   struct pipe_framebuffer_state fb_state; /* the bound framebuffer (a copy, for the blits) */
+   /* GPU blits (xd_draw_blit): their shaders and vertex layout; failed: the
+    * shaders could not be made, blits stay on the CPU */
+   void *blit_vs, *blit_fs;
+   struct xd_vertex_elements *blit_ve;
+   bool blit_failed;
+   bool zs_discard;                 /* the depth-stencil buffer was invalidated after the
+                                     * pass's last draw: not stored */
+   unsigned inst_base;              /* an instanced draw split over passes: the part's
+                                     * first instance (xd_draw_vbo) */
    uint64_t pass_vertices;          /* the recorded draws' vertex output words (XD_PASS_WORDS) */
    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
    struct util_dynarray pass_writes; /* struct pipe_resource *: buffers they write
@@ -160,6 +174,9 @@ xd_draw_renders_into(const struct xd_context *ctx, const struct pipe_resource *p
          return true;
    return pres && pres == ctx->target;
 }
+/* a colour blit drawn by the GPU (a textured rectangle into the
+ * destination); false: not one it draws, nothing done */
+bool xd_draw_blit(struct xd_context *ctx, const struct pipe_blit_info *info);
 /* whether the recorded pass writes a buffer (transform feedback) */
 bool xd_draw_writes(struct xd_context *ctx, struct pipe_resource *pres);
 /* a buffer's storage the recorded pass reads, kept until the pass ran */
