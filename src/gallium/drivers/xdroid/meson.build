@@ -11,6 +11,7 @@ libxdroidgallium = static_library(
     'xd_device.c',
     'xd_draw.c',
     'xd_gl.c',
+    'xd_rt.c',
     'xd_screen.c',
     'xd_state.c',
     'xd_texture.c',

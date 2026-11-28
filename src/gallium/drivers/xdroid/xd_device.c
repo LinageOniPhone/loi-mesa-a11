@@ -95,6 +95,12 @@ xd_device_init(struct xd_device *dev, int fd)
    struct drm_version ver = {0};
    dev->occlusion = !ioctl(fd, DRM_IOCTL_VERSION, &ver) && ver.version_major == 1 &&
                     (ver.version_minor > 0 || ver.version_patchlevel >= 1);
+   /* patch level 2: render commands take the client's background and
+    * end-of-tile programs and a separate stencil plane (patch 0057);
+    * XD_DEBUG=noclient keeps the kernel's programs (one target) */
+   dev->client_programs = dev->occlusion &&
+                          (ver.version_minor > 0 || ver.version_patchlevel >= 2) &&
+                          !(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "noclient"));
    dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
    simple_mtx_init(&dev->lock, mtx_plain);
    simple_mtx_init(&dev->sync_lock, mtx_plain);
@@ -548,8 +554,10 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_
       .cmd_stream = (uintptr_t)&cmd,
       /* the 64-byte command unless there is a depth buffer (kernels before
        * patch 0036 take only that) */
-      .cmd_stream_len = r->flags & XD_RENDER_OCCLUSION
+      .cmd_stream_len = r->flags & (XD_RENDER_CLIENT_PROGRAMS | XD_RENDER_STENCIL_SEPARATE)
                            ? sizeof(cmd)
+                           : r->flags & XD_RENDER_OCCLUSION
+                           ? offsetof(struct xd_apple_render, bg_prog)
                            : r->flags & (XD_RENDER_SCISSOR | XD_RENDER_DEPTH_BIAS)
                            ? offsetof(struct xd_apple_render, oclqry_va)
                            : r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE |
@@ -561,6 +569,13 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_
       .jobs = { .stride = sizeof(job), .count = 1, .array = (uintptr_t)&job },
    };
 
+   /* pvr_apple.h's layout (patch 0057's static_asserts) */
+   STATIC_ASSERT(offsetof(struct xd_apple_render, oclqry_va) == 96);
+   STATIC_ASSERT(offsetof(struct xd_apple_render, bg_prog) == 104);
+   STATIC_ASSERT(offsetof(struct xd_apple_render, eot_prog) == 120);
+   STATIC_ASSERT(offsetof(struct xd_apple_render, samples) == 128);
+   STATIC_ASSERT(offsetof(struct xd_apple_render, stencil_va) == 144);
+   STATIC_ASSERT(sizeof(struct xd_apple_render) == 152);
    cmd.magic = XD_APPLE_RENDER_MAGIC;
    *point = 0;
    if (!dev->rctx) {

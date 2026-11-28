@@ -282,7 +282,8 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
          return NULL;
       /* a pass that samples it runs before a write; one that renders into
        * it before any access */
-      if (((usage & PIPE_MAP_WRITE) || pres == xd_context(pctx)->target) &&
+      if (((usage & PIPE_MAP_WRITE) || pres == xd_context(pctx)->target ||
+           xd_draw_renders_into(xd_context(pctx), pres)) &&
           xd_draw_uses(xd_context(pctx), pres))
          xd_draw_flush(xd_context(pctx));
       return xd_twiddled_map(res, level, usage, box, out);

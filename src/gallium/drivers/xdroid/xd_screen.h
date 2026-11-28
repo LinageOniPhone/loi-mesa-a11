@@ -37,6 +37,11 @@ struct xd_resource {
    bool stencil;         /* a stencil plane follows (Z24S8 and the like) */
    bool stencil_valid;
    uint8_t stencil_clear;
+   /* the stencil plane in a buffer of its own (x-droid kernel patch 0057's
+    * separate stencil: GL's STENCIL_INDEX8), NULL: after the depth plane */
+   struct xd_bo *sbo;
+   bool no_depth;        /* a stencil-only buffer: bo is the depth plane the kernel
+                          * wants, never loaded or stored */
    /* buffers: the last submitted pass that writes it (transform feedback;
     * a map waits for it), 0 when none */
    uint64_t write_point;
@@ -56,6 +61,14 @@ xd_format_depth(enum pipe_format f)
           f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
           f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT ||
           f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
+
+/* depth and stencil buffers: the depth formats, and with x-droid kernel
+ * patch 0057 a stencil-only one (S8, its plane separate) */
+static inline bool
+xd_format_zs(enum pipe_format f)
+{
+   return xd_format_depth(f) || f == PIPE_FORMAT_S8_UINT;
 }
 
 /* the colour buffers the shader packs into the tile's first bytes, which

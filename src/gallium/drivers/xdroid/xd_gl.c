@@ -725,12 +725,90 @@ is_colour_store(const nir_instr *instr)
    return l == FRAG_RESULT_COLOR || l == FRAG_RESULT_DATA0;
 }
 
+/*
+ * The client's tile programs (bk->rt_count): each attachment's own blend
+ * state and format (nir_lower_blend per render target); an attachment
+ * without blending or colour mask is left alone. The compiler stores only
+ * what the program writes, so a program without colour writes needs no
+ * store of its own here.
+ */
+static void
+lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
+{
+   nir_lower_blend_options o;
+
+   memset(&o, 0, sizeof(o));
+   for (unsigned i = 0; i < bk->rt_count && i < 8; ++i) {
+      if (!bk->rt_comps[i] || !bk->rt[i].on)
+         continue;
+      o.format[i] = bk->rt_pformat[i];
+      o.rt[i].rgb = (nir_lower_blend_channel){bk->rt[i].rgb_func, bk->rt[i].rgb_src,
+                                              bk->rt[i].rgb_dst};
+      o.rt[i].alpha = (nir_lower_blend_channel){bk->rt[i].alpha_func, bk->rt[i].alpha_src,
+                                                bk->rt[i].alpha_dst};
+      o.rt[i].colormask = bk->rt[i].colormask;
+      if (!bk->rt[i].colormask) {
+         /* keep the tile, as below (nir_lower_blend would drop the store) */
+         o.rt[i].rgb = (nir_lower_blend_channel){PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO,
+                                                 PIPE_BLENDFACTOR_ONE};
+         o.rt[i].alpha = o.rt[i].rgb;
+         o.rt[i].colormask = 0xf;
+      }
+   }
+   NIR_PASS(_, nir, nir_lower_blend, &o);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, blend_constant, nir_metadata_control_flow,
+            (void *)bk);
+}
+
+/*
+ * gl_FragColor with several colour buffers: written to every one
+ * (EXT_draw_buffers; OpenGL's broadcast), as stores to DATA0..n-1; with
+ * one, DATA0 (the compiler takes FRAG_RESULT_COLOR as attachment 0 too).
+ */
+static bool
+broadcast_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct xd_blend_key *bk = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_COLOR)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   bool first = true;
+   for (unsigned i = 0; i < bk->rt_count && i < 8; ++i) {
+      if (!bk->rt_comps[i])
+         continue;
+      sem.location = FRAG_RESULT_DATA0 + i;
+      if (first) {
+         nir_intrinsic_set_io_semantics(intr, sem);
+         b->shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+         first = false;
+         continue;
+      }
+      nir_store_output(b, intr->src[0].ssa, intr->src[1].ssa, .base = nir_intrinsic_base(intr),
+                       .component = nir_intrinsic_component(intr),
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .src_type = nir_intrinsic_src_type(intr), .io_semantics = sem);
+      b->shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+   }
+   if (first) {   /* no colour buffer: dropped */
+      nir_instr_remove(&intr->instr);
+   }
+   return true;
+}
+
 static void
 lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
 {
    nir_lower_blend_options o;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool stores = false;
+
+   if (bk->rt_count) {
+      lower_blend_rt(nir, bk);
+      return;
+   }
 
    /* A program that writes no colour (Skia's stencil passes) under a
     * blend or colour mask: nir_lower_blend finds no store to blend, and
@@ -788,7 +866,7 @@ discard_to_select(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_block *last = nir_impl_last_block(impl);
-   nir_intrinsic_instr *stores[4];
+   nir_intrinsic_instr *stores[32];
    unsigned ns = 0;
    bool discards = false, movable = true;
 
@@ -805,9 +883,11 @@ discard_to_select(nir_shader *nir)
             discards = true;
             break;
          case nir_intrinsic_store_output:
-            if (nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DATA0)
+            /* colour buffer 0, or any with the client's tile programs */
+            if (nir_intrinsic_io_semantics(intr).location < FRAG_RESULT_DATA0 ||
+                nir_intrinsic_io_semantics(intr).location > FRAG_RESULT_DATA7)
                break;
-            if (block == last && ns < 4)
+            if (block == last && ns < ARRAY_SIZE(stores))
                stores[ns++] = intr;
             else
                movable = false;
@@ -902,17 +982,30 @@ pack_layout(enum pipe_format f, struct pack_layout *l)
    }
 }
 
+/* the packed format of each colour buffer (PIPE_FORMAT_NONE: not packed) */
+static enum pipe_format
+pack_format(const enum pipe_format *fmt, unsigned location)
+{
+   if (location == FRAG_RESULT_COLOR)
+      return fmt[0];
+   if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7)
+      return fmt[location - FRAG_RESULT_DATA0];
+   return PIPE_FORMAT_NONE;
+}
+
 static bool
 lower_pack16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const enum pipe_format f = *(const enum pipe_format *)data;
+   const enum pipe_format *fmt = data;
    struct pack_layout l;
 
+   if ((intr->intrinsic != nir_intrinsic_store_output &&
+        intr->intrinsic != nir_intrinsic_load_output) ||
+       pack_format(fmt, nir_intrinsic_io_semantics(intr).location) == PIPE_FORMAT_NONE)
+      return false;
+   const enum pipe_format f = pack_format(fmt, nir_intrinsic_io_semantics(intr).location);
    pack_layout(f, &l);
    if (intr->intrinsic == nir_intrinsic_store_output) {
-      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-      if (sem.location != FRAG_RESULT_COLOR && sem.location != FRAG_RESULT_DATA0)
-         return false;
       b->cursor = nir_before_instr(&intr->instr);
       nir_def *v = intr->src[0].ssa;
       const unsigned bs = l.integer ? 32 : v->bit_size;
@@ -1035,13 +1128,30 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
       nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &scan);
       ul.size = scan.size;
    }
+   /* the client's tile programs: gl_FragColor to every colour buffer */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->rt_count)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, broadcast_color, nir_metadata_control_flow,
+               (void *)bk);
    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on) {
       lower_blend(nir, bk);
       discard_to_select(nir);
    }
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->tile == XD_TILE_PACK16)
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_pack16, nir_metadata_control_flow,
-               (void *)&bk->format);
+   {
+      enum pipe_format pf[8];
+      bool pack = false;
+      for (unsigned i = 0; i < 8; ++i) {
+         pf[i] = PIPE_FORMAT_NONE;
+         if (bk && bk->rt_count && i < bk->rt_count && bk->rt_comps[i] && bk->rt_pack[i])
+            pf[i] = bk->rt_pformat[i];
+      }
+      if (bk && !bk->rt_count && bk->tile == XD_TILE_PACK16)
+         pf[0] = bk->format;
+      for (unsigned i = 0; i < 8; ++i)
+         pack |= pf[i] != PIPE_FORMAT_NONE;
+      if (nir->info.stage == MESA_SHADER_FRAGMENT && pack)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_pack16, nir_metadata_control_flow,
+                  pf);
+   }
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
                (void *)vl);

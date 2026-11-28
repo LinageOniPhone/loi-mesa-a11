@@ -99,6 +99,7 @@ struct xd_gfx_shader {
       struct xd_blend_key key;
       struct xd_bo *code;
       unsigned chunks;
+      uint8_t fs58;   /* its fragment state program's 58 MM 02 00 (xd_rt_fs58) */
    } fs_variants[32];
    unsigned nfs_variants;
 };
@@ -125,6 +126,7 @@ struct xd_draw {
    bool flat_last;            /* flat varyings from the triangle's last vertex */
    uint64_t fs_code_va;
    unsigned fs_chunks;
+   uint8_t fs58;              /* the fragment state program's 58 MM 02 00 */
    uint32_t ispa[2];          /* ISP words A, B and control (front, back): depth and */
    uint32_t ispb[2];          /* stencil tests, pass type */
    uint32_t ispctl;
@@ -336,7 +338,7 @@ xd_target_tile(enum pipe_format f)
 
 static bool
 xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool reads_w,
-               struct xd_bo **code,
+               const struct xd_blend_key *bk, struct xd_bo **code,
                unsigned *size, unsigned *chunks)
 {
    struct xd_binary bin = {.frag_z = nir->info.stage == MESA_SHADER_FRAGMENT ?
@@ -344,6 +346,15 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
                            .frag_w = nir->info.stage == MESA_SHADER_FRAGMENT ?
                                      (reads_w ? 1 : -1) : 0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+
+   /* the client's tile programs: the pass's attachments (xd_rt.c) */
+   if (!vertex && bk && bk->rt_count) {
+      bin.rt_count = bk->rt_count;
+      memcpy(bin.rt_format, bk->rt_format, sizeof(bin.rt_format));
+      memcpy(bin.rt_offset, bk->rt_offset, sizeof(bin.rt_offset));
+      memcpy(bin.rt_comps, bk->rt_comps, sizeof(bin.rt_comps));
+      memcpy(bin.rt_int, bk->rt_int, sizeof(bin.rt_int));
+   }
 
    if (xd_trace())
       fprintf(stderr, "xdroid: compiling the %s shader %s\n", vertex ? "vertex" : "fragment",
@@ -401,7 +412,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct 
    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
 
    xd_gl_prepare(nir, vl, NULL);
-   if (!xd_compile_gfx(pctx, nir, false, false, &v->code, &size, &v->chunks))
+   if (!xd_compile_gfx(pctx, nir, false, false, NULL, &v->code, &size, &v->chunks))
       return NULL;
    v->key = *vl;
    sh->nvariants++;
@@ -478,10 +489,30 @@ pass_buffer(struct xd_context *ctx, struct pipe_resource *pres)
    util_dynarray_append(&ctx->pass_bufs, struct pipe_resource *, ref);
 }
 
+/* the attachments a prepared fragment shader stores (its colour outputs
+ * the layout has) */
+static unsigned
+stored_attachments(nir_shader *nir, const struct xd_blend_key *bk)
+{
+   unsigned m = 0;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+      const int l = var->data.location;
+      if (l == FRAG_RESULT_COLOR)
+         m |= 1;
+      else if (l >= FRAG_RESULT_DATA0 && l <= FRAG_RESULT_DATA7)
+         m |= 1u << (l - FRAG_RESULT_DATA0);
+   }
+   for (unsigned i = 0; i < 8; ++i)
+      if (i >= bk->rt_count || !bk->rt_comps[i])
+         m &= ~(1u << i);
+   return m;
+}
+
 /* an OpenGL fragment shader's code for a blend state (false: refused) */
 static bool
 xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
-                 const struct xd_blend_key *bk, uint64_t *va, unsigned *chunks)
+                 const struct xd_blend_key *bk, uint64_t *va, unsigned *chunks, uint8_t *fs58)
 {
    unsigned size, i;
 
@@ -500,14 +531,18 @@ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
       nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
 
       xd_gl_prepare(nir, NULL, bk);
-      if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->fs_variants[i].code, &size,
-                          &sh->fs_variants[i].chunks))
+      /* the start-of-program signal for the attachments it does not store
+       * (the kernel's programs: one target, f3) */
+      sh->fs_variants[i].fs58 = bk->rt_count ? xd_rt_fs58(stored_attachments(nir, bk)) : FS58[1];
+      if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, bk, &sh->fs_variants[i].code,
+                          &size, &sh->fs_variants[i].chunks))
          return false;
       sh->fs_variants[i].key = *bk;
       sh->nfs_variants++;
    }
    *va = sh->fs_variants[i].code->va;
    *chunks = sh->fs_variants[i].chunks;
+   *fs58 = sh->fs_variants[i].fs58;
    return true;
 }
 
@@ -607,7 +642,8 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh->ntex = ntex;
    sh->gl_fs = gl_fs;
    sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1, -1, 0 };
-   if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
+   if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, NULL, &sh->code, &sh->size,
+                       &sh->chunks)) {
       ralloc_free(gl_fs);
       FREE(sh);
       return NULL;
@@ -807,25 +843,95 @@ xd_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader, unsi
       w[start + i] = samplers && samplers[i] ? *(uint64_t *)samplers[i] : 0;
 }
 
+/*
+ * Whether the colour buffers need the client's tile programs (x-droid
+ * kernel patch 0057, xd_rt.c): several of them, a gap before the first,
+ * samples, or a format or layout the kernel's own programs do not store.
+ * XD_DEBUG=allclient takes them for every pass the kernel's could do too.
+ */
+static bool
+xd_needs_client(const struct xd_context *ctx, unsigned nbound, unsigned samples)
+{
+   const struct pipe_resource *t = ctx->cbuf[0].tex;
+
+   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "allclient"))
+      return true;
+   return nbound > 1 || !t || samples > 1 || ctx->cbuf[0].format != t->format ||
+          !xd_format_renderable(t->format) ||
+          (xd_resource((struct pipe_resource *)t)->twiddled && !xd_format_rt_twiddled(t->format));
+}
+
 static void
 xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffer_state *fb)
 {
    struct xd_context *ctx = xd_context(pctx);
-   struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+   const unsigned nr = MIN2(fb->nr_cbufs, XD_MAX_RTS);
+   bool changed = nr != ctx->nr_cbufs || fb->zsbuf.texture != ctx->zs;
 
-   unsigned level = fb->nr_cbufs ? fb->cbufs[0].level : 0;
-   unsigned layer = fb->nr_cbufs ? fb->cbufs[0].first_layer : 0;
-
-   /* a twiddled texture: a level (and cube face) the render job stores into
-    * twiddled (kernel patch 0039), in its 8-bit RGBA formats */
-   if (t && xd_resource(t)->twiddled && !xd_format_rt_twiddled(t->format)) {
-      mesa_loge("xdroid: rendering into a %s texture is not supported yet: its draws are dropped",
-                util_format_name(t->format));
-      t = NULL;
+   for (unsigned i = 0; i < XD_MAX_RTS && !changed; ++i) {
+      const bool b = i < nr && fb->cbufs[i].texture;
+      changed = (b ? fb->cbufs[i].texture : NULL) != ctx->cbuf[i].tex ||
+                (b && (fb->cbufs[i].level != ctx->cbuf[i].level ||
+                       fb->cbufs[i].first_layer != ctx->cbuf[i].layer ||
+                       fb->cbufs[i].format != ctx->cbuf[i].format));
    }
-   if (t != ctx->target || fb->zsbuf.texture != ctx->zs || level != ctx->target_level ||
-       layer != ctx->target_layer)
+   if (changed)
       xd_draw_flush(ctx);
+
+   unsigned nbound = 0, samples = 1, last = 0;
+   enum pipe_format fmt[XD_MAX_RTS];
+   for (unsigned i = 0; i < XD_MAX_RTS; ++i) {
+      const bool b = i < nr && fb->cbufs[i].texture;
+      pipe_resource_reference(&ctx->cbuf[i].tex, b ? fb->cbufs[i].texture : NULL);
+      ctx->cbuf[i].level = b ? fb->cbufs[i].level : 0;
+      ctx->cbuf[i].layer = b ? fb->cbufs[i].first_layer : 0;
+      ctx->cbuf[i].format = b ? fb->cbufs[i].format : PIPE_FORMAT_NONE;
+      fmt[i] = ctx->cbuf[i].format;
+      if (b) {
+         nbound++;
+         last = i + 1;
+         samples = MAX2(samples, fb->cbufs[i].texture->nr_samples);
+      }
+   }
+   ctx->nr_cbufs = nr;
+
+   /* the client's tile programs: the layout, with fewer samples if the
+    * tile buffer would not fit (the kernel's 32 KiB) */
+   struct pipe_resource *t = NULL;
+   unsigned level = 0, layer = 0;
+   ctx->rt_client = false;
+   if (xd_dev(pctx)->client_programs && nbound && xd_needs_client(ctx, nbound, samples)) {
+      const unsigned W = fb->width ? fb->width : 1, H = fb->height ? fb->height : 1;
+      for (unsigned s = samples; s >= 1 && !ctx->rt_client; s /= 2)
+         ctx->rt_client = xd_rt_layout_make(&ctx->rt, fmt, last, s, W, H);
+      if (ctx->rt_client && ctx->rt.samples != samples)
+         mesa_logw("xdroid: %u colour buffers at %u samples do not fit the tile buffer: %u "
+                   "samples", nbound, samples, ctx->rt.samples);
+      if (!ctx->rt_client)
+         mesa_loge("xdroid: these %u colour buffers do not fit the tile pixel (64 bytes) or "
+                   "the kernel's tiles: their draws are dropped", nbound);
+      for (unsigned i = 0; i < XD_MAX_RTS && ctx->rt_client && !t; ++i) {
+         t = ctx->cbuf[i].tex;
+         level = ctx->cbuf[i].level;
+         layer = ctx->cbuf[i].layer;
+      }
+   } else if (nbound) {
+      /* the kernel's programs: colour buffer 0 only */
+      t = ctx->cbuf[0].tex;
+      level = ctx->cbuf[0].level;
+      layer = ctx->cbuf[0].layer;
+      if (nbound > 1 || !t)
+         mesa_loge("xdroid: %u colour buffers: the kernel stores colour buffer 0 only (patch "
+                   "0057 for more)", nbound);
+      /* a twiddled texture: a level (and cube face) the render job stores
+       * into twiddled (kernel patch 0039), in its 8-bit RGBA formats */
+      if (t && ((xd_resource(t)->twiddled && !xd_format_rt_twiddled(t->format)) ||
+                !xd_format_renderable(t->format) || t->nr_samples > 1)) {
+         mesa_loge("xdroid: rendering into a %s%s texture is not supported yet: its draws are "
+                   "dropped", util_format_name(t->format), t->nr_samples > 1 ? " multisample" : "");
+         t = NULL;
+      }
+   }
    pipe_resource_reference(&ctx->target, t);
    ctx->target_level = level;
    ctx->target_layer = layer;
@@ -837,7 +943,8 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    } else {
       pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
    }
-   ctx->has_zs = ctx->zs != NULL;
+   /* the depth test needs depth (a stencil-only buffer has none) */
+   ctx->has_zs = ctx->zs && util_format_has_depth(util_format_description(ctx->zs->format));
 }
 
 static void
@@ -850,7 +957,7 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
       fprintf(stderr, "xdroid: clear %#x: colour %g %g %g %g, depth %g, stencil %u%s\n", buffers,
               color->f[0], color->f[1], color->f[2], color->f[3], depth, stencil,
               ctx->draws.size ? " (after draws)" : "");
-   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
+   if (!(buffers & (PIPE_CLEAR_COLOR | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
       return;
    /* without the clear_scissored cap st/mesa draws scissored clears as
     * quads (the scissor test, GL's clip volume); none reach this */
@@ -870,6 +977,14 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
    if ((buffers & PIPE_CLEAR_STENCIL) && ctx->zs && xd_resource(ctx->zs)->stencil) {
       xd_resource(ctx->zs)->stencil_valid = false;
       xd_resource(ctx->zs)->stencil_clear = stencil & 0xff;
+   }
+   /* the client's tile programs: each colour buffer cleared to the value
+    * (floats, or integers for integer formats: the union's raw bits) */
+   for (unsigned i = 0; i < XD_MAX_RTS; ++i) {
+      if (buffers & (PIPE_CLEAR_COLOR0 << i)) {
+         ctx->clear_mask |= 1u << i;
+         memcpy(ctx->clear_color[i], color->ui, sizeof(ctx->clear_color[i]));
+      }
    }
    if (!(buffers & PIPE_CLEAR_COLOR0))
       return;
@@ -1196,11 +1311,58 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
     */
    uint64_t fs_code_va = ctx->fs->code->va;
    unsigned fs_chunks = ctx->fs->chunks;
+   uint8_t fs58 = FS58[1];
    struct xd_blend_key bk;
    const struct pipe_rt_blend_state *rb = ctx->blend ? &ctx->blend->rt[0] : NULL;
+   bool translucent = false;
 
    memset(&bk, 0, sizeof(bk));
-   if (rb && (rb->blend_enable || rb->colormask != 0xf)) {
+   if (ctx->rt_client) {
+      /*
+       * The client's tile programs: a variant for the pass's attachments
+       * (formats, tile offsets) and each one's blend state (gallium's rt[i]
+       * with independent blending, else rt[0] for all)
+       */
+      const struct xd_rt_layout *l = &ctx->rt;
+      bk.rt_count = l->nr;
+      for (unsigned i = 0; i < l->nr; ++i) {
+         bk.rt_format[i] = l->F[i];
+         bk.rt_offset[i] = l->offset[i];
+         bk.rt_comps[i] = l->comps[i];
+         bk.rt_int[i] = l->integer[i];
+         bk.rt_pack[i] = l->pack[i];
+         bk.rt_pformat[i] = l->format[i];
+         const struct pipe_rt_blend_state *b =
+            !ctx->blend ? NULL : ctx->blend->independent_blend_enable ? &ctx->blend->rt[i]
+                                                                       : &ctx->blend->rt[0];
+         if (!l->comps[i] || !b || (!b->blend_enable && b->colormask == 0xf))
+            continue;
+         bk.on = bk.rt[i].on = true;
+         bk.rt[i].rgb_func = b->blend_enable ? b->rgb_func : PIPE_BLEND_ADD;
+         bk.rt[i].rgb_src = b->blend_enable ? b->rgb_src_factor : PIPE_BLENDFACTOR_ONE;
+         bk.rt[i].rgb_dst = b->blend_enable ? b->rgb_dst_factor : PIPE_BLENDFACTOR_ZERO;
+         bk.rt[i].alpha_func = b->blend_enable ? b->alpha_func : PIPE_BLEND_ADD;
+         bk.rt[i].alpha_src = b->blend_enable ? b->alpha_src_factor : PIPE_BLENDFACTOR_ONE;
+         bk.rt[i].alpha_dst = b->blend_enable ? b->alpha_dst_factor : PIPE_BLENDFACTOR_ZERO;
+         bk.rt[i].colormask = b->colormask;
+         unsigned f[4] = { bk.rt[i].rgb_src, bk.rt[i].rgb_dst, bk.rt[i].alpha_src,
+                           bk.rt[i].alpha_dst };
+         for (unsigned k = 0; k < 4; ++k)
+            if (f[k] == PIPE_BLENDFACTOR_CONST_COLOR || f[k] == PIPE_BLENDFACTOR_CONST_ALPHA ||
+                f[k] == PIPE_BLENDFACTOR_INV_CONST_COLOR || f[k] == PIPE_BLENDFACTOR_INV_CONST_ALPHA)
+               memcpy(bk.color, ctx->blend_color, sizeof(bk.color));
+      }
+      if (ctx->blend && ctx->blend->logicop_enable)
+         mesa_logw("xdroid: logic ops not supported yet: ignored");
+      if (ctx->fs->gl_fs) {
+         if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks, &fs58))
+            return;
+         translucent = bk.on;
+      } else if (l->nr != 1 || l->F[0] != 4 || l->offset[0]) {
+         mesa_loge("xdroid: these colour buffers: OpenGL fragment shaders only so far");
+         return;
+      }
+   } else if (rb && (rb->blend_enable || rb->colormask != 0xf)) {
       bk.on = true;
       bk.rgb_func = rb->blend_enable ? rb->rgb_func : PIPE_BLEND_ADD;
       bk.rgb_src = rb->blend_enable ? rb->rgb_src_factor : PIPE_BLENDFACTOR_ONE;
@@ -1220,12 +1382,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    }
    /* a 16-bit packed target: the shader packs its pixel (xd_gl.c), a
     * variant even without blending */
-   bk.tile = xd_target_tile(ctx->target->format);
+   if (!ctx->rt_client)
+      bk.tile = xd_target_tile(ctx->target->format);
    if (bk.tile != XD_TILE_8)
       bk.format = ctx->target->format;
-   bool translucent = false;
-   if ((bk.on || bk.tile != XD_TILE_8) && ctx->fs->gl_fs) {
-      if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks))
+   if (ctx->rt_client) {
+      /* (above) */
+   } else if ((bk.on || bk.tile != XD_TILE_8) && ctx->fs->gl_fs) {
+      if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks, &fs58))
          return;
       translucent = bk.on;
    } else if (bk.tile != XD_TILE_8) {
@@ -1336,7 +1500,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    for (unsigned i = 0; i < num_draws; ++i) {
       struct xd_draw d = {
          .vs = ctx->vs, .fs = ctx->fs,
-         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks,
+         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks, .fs58 = fs58,
          .ispa = { ispas[0], ispas[1] }, .ispb = { ispbs[0], ispbs[1] }, .ispctl = ispctl,
          /* the viewport's z; for an OpenGL vertex shader, which moves z
           * from GL's -w..w to the hardware's 0..w (xd_gl.c), offset - scale
@@ -1593,8 +1757,13 @@ mark_pass(struct xd_context *ctx, uint64_t point, struct xd_bo *usc, struct xd_b
    xd_bo_use(stream, point);
    if (ctx->target)
       xd_bo_use(xd_resource(ctx->target)->bo, point);
-   if (ctx->zs)
+   for (unsigned i = 0; ctx->rt_client && i < XD_MAX_RTS; ++i)
+      if (ctx->cbuf[i].tex)
+         xd_bo_use(xd_resource(ctx->cbuf[i].tex)->bo, point);
+   if (ctx->zs) {
       xd_bo_use(xd_resource(ctx->zs)->bo, point);
+      xd_bo_use(xd_resource(ctx->zs)->sbo, point);
+   }
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
       for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
          if (dr->tex[t])
@@ -1626,13 +1795,20 @@ xd_draw_flush(struct xd_context *ctx)
    uint64_t point = 0;
    int err;
 
-   if (!ndraws && !ctx->clear)
+   if (!ndraws && !ctx->clear && !(ctx->rt_client && ctx->clear_mask))
       return;
    if (!ctx->target)
       goto out;
    rt = xd_resource(ctx->target);
    W = u_minify(ctx->target->width0, ctx->target_level);
    H = u_minify(ctx->target->height0, ctx->target_level);
+   /* the client's tile programs: the area every colour buffer has */
+   for (unsigned i = 0; ctx->rt_client && i < XD_MAX_RTS; ++i) {
+      if (ctx->cbuf[i].tex) {
+         W = MIN2(W, u_minify(ctx->cbuf[i].tex->width0, ctx->cbuf[i].level));
+         H = MIN2(H, u_minify(ctx->cbuf[i].tex->height0, ctx->cbuf[i].level));
+      }
+   }
    if (W > XD_RENDER_MAX_W || H > XD_RENDER_MAX_H) {
       mesa_loge("xdroid: render target %ux%u larger than the kernel's %ux%u", W, H,
                 XD_RENDER_MAX_W, XD_RENDER_MAX_H);
@@ -1644,12 +1820,15 @@ xd_draw_flush(struct xd_context *ctx)
    /* VDM words: barrier, per draw 5 + 14 + 5, then the terminate pointer and stream end */
    vdm_size = align64(4 * (1 + 24 * ndraws + 3), 0x100);
    ppp_base = vdm_size + 0x100;        /* the PPP terminate chunk sits in between */
-   usc = xd_bo_create(dev, MAX2(ndraws, 1) * USC_PER_DRAW, XD_HEAP_USC);
+   /* the client's tile programs after the draws' (xd_rt.c) */
+   const unsigned rt_usc = MAX2(ndraws, 1) * USC_PER_DRAW;
+   usc = xd_bo_create(dev, rt_usc + (ctx->rt_client ? XD_RT_USC_SIZE : 0), XD_HEAP_USC);
    /* the stream's tail: the scissor and depth-bias tables, then the
     * uniforms read from memory */
    const unsigned nuni = util_dynarray_num_elements(&ctx->uniforms, uint8_t);
    stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 2 * XD_RENDER_TABLE_SIZE +
-                                 align(nuni, 16) + 0x10000, XD_HEAP_GENERAL);
+                                 align(nuni, 16) + 0x10000 +
+                                 (ctx->rt_client ? XD_RT_DATA_SIZE + 64 : 0), XD_HEAP_GENERAL);
    if (!usc || !stream) {
       mesa_loge("xdroid: no memory for the render pass");
       goto out;
@@ -1672,6 +1851,8 @@ xd_draw_flush(struct xd_context *ctx)
       memcpy((uint8_t *)stream->map + vdm_size, term, sizeof(term));
    }
 
+   const uint64_t launch_bits = ctx->rt_client ? xd_rt_launch_bits(&ctx->rt, true)
+                                               : 1u << 19 | 1ull << 32;
    vdm[nw++] = 0x20000160; /* barrier */
    for (unsigned d = 0; d < ndraws; ++d) {
       struct xd_draw *dr = util_dynarray_element(&ctx->draws, struct xd_draw, d);
@@ -1792,10 +1973,14 @@ xd_draw_flush(struct xd_context *ctx)
       if (dr->fcb.ubo_ptr >= 0)
          put64(pp + PPP_FCB + dr->fcb.ubo_ptr, stream->va + uni_off + dr->fcb.ubo_off);
       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
-      put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
-                     1ull << 32 | (uint64_t)(fmain >> 6) << 38);
+      /* the tile buffer's size, samples and pixel size (iOS's: bit 19 and
+       * 8 bytes with the kernel's programs; the layout's with the client's) */
+      put64(u + off, (0x9050f & ~(1u << 19)) | (uint64_t)(dr->fs_chunks & 0xf) << 4 |
+                     (nv ? 0x8000 : 0) | launch_bits | (uint64_t)(fmain >> 6) << 38);
       off += 8;
-      memcpy(u + off, FS58, 4); off += 4;
+      memcpy(u + off, FS58, 4);
+      u[off + 1] = dr->fs58;
+      off += 4;
       u[off++] = 0x08; u[off++] = 0x01;
       assert(off <= 0x80); /* texture 16 + uniforms 32 + launch 8 + 6 bytes */
       if (xd_trace())
@@ -1935,7 +2120,10 @@ xd_draw_flush(struct xd_context *ctx)
       }
       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
       if (zs) {
-         r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
+         /* a stencil-only buffer: its depth plane is a placeholder the
+          * kernel wants (patch 0057), neither loaded nor stored */
+         if (!zs->no_depth)
+            r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
          r.depth_va = zs->bo->va;
          r.depth_clear = zs->depth_clear;
          if (zs->depth16)
@@ -1943,6 +2131,46 @@ xd_draw_flush(struct xd_context *ctx)
          if (zs->stencil) {
             r.flags |= XD_RENDER_STENCIL_STORE | (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
             r.stencil_clear = zs->stencil_clear;
+         }
+         /* a stencil plane in its own buffer (patch 0057) */
+         if (zs->stencil && zs->sbo) {
+            r.flags |= XD_RENDER_STENCIL_SEPARATE;
+            r.stencil_va = zs->sbo->va;
+         }
+      }
+      /*
+       * The client's tile programs (xd_rt.c): every colour buffer cleared
+       * or loaded by the background program and stored by the end of
+       * tile; the target the kernel checks is the first colour buffer, as a
+       * format of at most its bytes per pixel and rows (the kernel's own
+       * clear, load and store go unused)
+       */
+      struct xd_bo *bg_code = NULL;
+      if (ctx->rt_client) {
+         struct xd_rt_target t[XD_MAX_RTS];
+         const unsigned bpp = util_format_get_blocksize(ctx->target->format);
+         const uint64_t rt_data = align64(uni_off + align(nuni, 16) + 0x10000, 64);
+
+         memset(t, 0, sizeof(t));
+         for (unsigned i = 0; i < XD_MAX_RTS; ++i) {
+            if (!ctx->cbuf[i].tex)
+               continue;
+            t[i].res = xd_resource(ctx->cbuf[i].tex);
+            t[i].level = ctx->cbuf[i].level;
+            t[i].layer = ctx->cbuf[i].layer;
+            t[i].format = ctx->cbuf[i].format;
+            t[i].clear = ctx->clear_mask >> i & 1;
+            memcpy(t[i].clear_raw, ctx->clear_color[i], sizeof(t[i].clear_raw));
+         }
+         r.flags &= ~XD_RENDER_LOAD;
+         r.flags |= XD_RENDER_CLIENT_PROGRAMS;
+         memset(r.clear_rgba, 0, sizeof(r.clear_rgba));
+         r.format = bpp == 1 ? 7 : bpp == 2 ? 3 : 1;
+         r.stride_px = rt->twiddled ? 0 : align(W, bpp == 1 ? 16 : bpp == 2 ? 8 : 4);
+         if (!xd_rt_build(ctx, &ctx->rt, t, W, H, (uint8_t *)usc->map + rt_usc, usc->va + rt_usc,
+                          (uint8_t *)stream->map + rt_data, stream->va + rt_data, &r, &bg_code)) {
+            mesa_loge("xdroid: the pass's tile programs could not be made: dropped");
+            goto out;
          }
       }
       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
@@ -1955,8 +2183,10 @@ xd_draw_flush(struct xd_context *ctx)
                  r.flags & XD_RENDER_DEPTH_LOAD ? "loaded" : "cleared");
       err = xd_submit_render(dev, &r, &point);
       /* (never without the query buffer: the draws' counts would go to
-       * address 0) */
-      if (err == -EINVAL && r.flags && !(r.flags & XD_RENDER_OCCLUSION)) {
+       * address 0, nor without the client's programs) */
+      if (err == -EINVAL && r.flags &&
+          !(r.flags & (XD_RENDER_OCCLUSION | XD_RENDER_CLIENT_PROGRAMS |
+                       XD_RENDER_STENCIL_SEPARATE))) {
          static bool warned;
          if (!warned)
             mesa_logw("xdroid: the kernel cannot load the target or keep depth (patches "
@@ -1971,6 +2201,7 @@ xd_draw_flush(struct xd_context *ctx)
          zs->stencil_valid = true;
       if (!err && point) {
          mark_pass(ctx, point, usc, stream);
+         xd_bo_use(bg_code, point);
          util_dynarray_foreach(&ctx->pass_writes, struct pipe_resource *, r)
             xd_resource(*r)->write_point = point;
       }
@@ -2080,6 +2311,7 @@ out:
    util_dynarray_clear(&ctx->draws);
    ctx->pass_vertices = 0;
    ctx->pass_oq = false;
+   ctx->clear_mask = 0;
    ctx->flush_seq++;
    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
       pipe_resource_reference(r, NULL);
@@ -2104,8 +2336,12 @@ xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo)
 bool
 xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
 {
-   if ((pres == ctx->target || (pres && pres == ctx->zs)) && (ctx->draws.size || ctx->clear))
+   const bool pending = ctx->draws.size || ctx->clear || (ctx->rt_client && ctx->clear_mask);
+   if ((pres == ctx->target || (pres && pres == ctx->zs)) && pending)
       return true;
+   for (unsigned i = 0; i < XD_MAX_RTS && pres && pending; ++i)
+      if (ctx->cbuf[i].tex == pres)
+         return true;
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
       for (unsigned t = 0; t < dr->ntex; ++t)
          if (dr->tex[t] == pres)
@@ -2378,6 +2614,9 @@ xd_draw_fini(struct xd_context *ctx)
 {
    xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, NULL);
+   for (unsigned i = 0; i < XD_MAX_RTS; ++i)
+      pipe_resource_reference(&ctx->cbuf[i].tex, NULL);
+   xd_rt_fini(ctx);
    pipe_resource_reference(&ctx->zs, NULL);
    for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t) {
       pipe_sampler_view_reference(&ctx->fs_views[t], NULL);

@@ -74,6 +74,16 @@ struct xd_apple_render {
    uint64_t dbias_va;      /* XD_RENDER_DEPTH_BIAS: the depth-bias table */
    /* x-droid kernel patch 0056: sent only with this flag (104 bytes) */
    uint64_t oclqry_va;     /* XD_RENDER_OCCLUSION: the occlusion query results */
+   /* x-droid kernel patch 0057 (DRM patch level 2): sent only with
+    * XD_RENDER_CLIENT_PROGRAMS or XD_RENDER_STENCIL_SEPARATE (152 bytes) */
+   uint64_t bg_prog[2];    /* 0x15368/0x15370: the background program's resource
+                            * counts, its state program's USC offset | 1 << 2 */
+   uint32_t eot_prog[2];   /* 0x15378/0x15380: the end-of-tile program's, likewise */
+   uint32_t samples;       /* 1, 2 or 4 */
+   uint32_t pixel_bytes;   /* the tile pixel: 8..64, a multiple of 8 */
+   uint32_t tile_h;        /* 32, or 16 (the tile buffer at most 32 KiB) */
+   uint32_t _reserved2;    /* 0 */
+   uint64_t stencil_va;    /* XD_RENDER_STENCIL_SEPARATE: the stencil plane */
 };
 
 /* the depth buffer: tiles load their depth from it (else depth_clear) and
@@ -102,6 +112,23 @@ struct xd_apple_render {
 #define XD_RENDER_OCCLUSION (1u << 9)
 #define XD_OCCLUSION_SIZE   65536
 #define XD_OCCLUSION_SLOTS  (XD_OCCLUSION_SIZE / 4)
+/*
+ * The client's own tile programs (x-droid kernel patch 0057, xd_rt.c):
+ * bg_prog and eot_prog are the background and end-of-tile program
+ * registers, whose programs clear or load and store every colour
+ * attachment (several targets, any format, a resolve); target_va, width,
+ * height, stride_px and format still name a target the kernel checks.
+ * The kernel then refuses XD_RENDER_LOAD (the background program loads),
+ * and takes samples, pixel_bytes and tile_h for the tile buffer (32 x
+ * tile_h x samples x pixel_bytes at most 32 KiB). With samples > 1 the
+ * depth and stencil planes hold every sample (samples times larger).
+ */
+#define XD_RENDER_CLIENT_PROGRAMS (1u << 10)
+#define XD_RENDER_MAX_TILE_BYTES  32768
+#define XD_RENDER_MAX_MTILE_UTILES 1024 /* tiles per macrotile x (32 / tile_h) */
+/* the stencil plane at stencil_va (256-byte aligned; with a stencil load or
+ * store), depth_va then the depth plane alone (patch 0057) */
+#define XD_RENDER_STENCIL_SEPARATE (1u << 11)
 /*
  * A depth tile's place among the 32x32 tiles: the texture twiddle over the
  * tile grid (tx by ty tiles; Asahi's "twiddled" layout): Morton order, the
@@ -175,6 +202,8 @@ struct xd_device {
     */
    uint32_t rctx, timeline;
    bool occlusion; /* the kernel takes occlusion query buffers (patch level 1, patch 0056) */
+   bool client_programs; /* ... the client's tile programs, several targets, MSAA,
+                          * separate stencil (patch level 2, patch 0057) */
    simple_mtx_t sync_lock;        /* submitted, done, zombies */
    uint64_t submitted, done;      /* the last point queued, the last known reached */
    struct util_dynarray zombies;  /* struct xd_zombie: buffers freed while jobs used them */

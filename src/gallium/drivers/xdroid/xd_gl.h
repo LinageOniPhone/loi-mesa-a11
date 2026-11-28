@@ -47,6 +47,20 @@ struct xd_blend_key {
    enum pipe_format format;                    /* colour buffer 0 */
    float color[4];                             /* the blend constant */
    unsigned tile;                              /* XD_TILE_*: its tile format */
+   /*
+    * The client's tile programs (xd_rt.c; rt_count 0: the kernel's, colour
+    * buffer 0 as above): the pass's attachments, as the compiler's
+    * xd_binary.rt_* take them (comps 0: none), whether the shader packs
+    * the pixel (rt_pack), their formats, and per attachment its blend
+    * state (blend.on: blending or a colour mask; the fields above unused)
+    */
+   unsigned rt_count;
+   uint8_t rt_format[8], rt_offset[8], rt_comps[8], rt_int[8], rt_pack[8];
+   enum pipe_format rt_pformat[8];
+   struct {
+      bool on;
+      unsigned rgb_func, rgb_src, rgb_dst, alpha_func, alpha_src, alpha_dst, colormask;
+   } rt[8];
 };
 
 /* a colour buffer's tile: 8-bit (and 10-bit), or the 16-bit packed formats'

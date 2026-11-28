@@ -8,6 +8,7 @@
 
 #include "util/u_dynarray.h"
 #include "xd_gl.h"
+#include "xd_rt.h"
 #include "xd_screen.h"
 
 struct xd_query;
@@ -75,10 +76,26 @@ struct xd_context {
    struct pipe_stencil_ref stencil_ref;
    bool has_zs;                     /* a depth buffer is bound */
    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
-   struct pipe_resource *target;    /* colour buffer 0 */
+   struct pipe_resource *target;    /* colour buffer 0 (the client's tile programs: the
+                                     * first bound one) */
    unsigned target_level, target_layer; /* a texture's level and cube face */
    bool clear;
    uint32_t clear_rgba[4];
+   /* the colour buffers (x-droid kernel patch 0057: up to 8, any OpenGL ES
+    * 3.0 colour format, 2 or 4 samples, through the client's tile programs,
+    * xd_rt.c); before it, colour buffer 0 only (target) */
+   struct {
+      struct pipe_resource *tex;
+      unsigned level, layer;
+      enum pipe_format format;
+   } cbuf[XD_MAX_RTS];
+   unsigned nr_cbufs;
+   bool rt_client;                  /* the pass runs the client's tile programs ... */
+   struct xd_rt_layout rt;          /* ... with this tile layout */
+   unsigned clear_mask;             /* colour buffers cleared at the pass's start */
+   uint32_t clear_color[XD_MAX_RTS][4]; /* ... their values (floats or integers) */
+   struct xd_rt_bg rt_bg[XD_RT_BG_CACHE]; /* compiled background programs */
+   unsigned rt_bg_next;
    struct util_dynarray draws;      /* struct xd_draw */
    uint64_t pass_vertices;          /* the recorded draws' vertex output words (XD_PASS_WORDS) */
    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
@@ -128,6 +145,15 @@ void xd_draw_fini(struct xd_context *ctx);
 void xd_draw_flush(struct xd_context *ctx);
 /* whether the recorded pass reads or renders into a resource */
 bool xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres);
+/* whether the pass renders into a resource (a colour buffer) */
+static inline bool
+xd_draw_renders_into(const struct xd_context *ctx, const struct pipe_resource *pres)
+{
+   for (unsigned i = 0; i < XD_MAX_RTS; ++i)
+      if (pres && ctx->cbuf[i].tex == pres)
+         return true;
+   return pres && pres == ctx->target;
+}
 /* whether the recorded pass writes a buffer (transform feedback) */
 bool xd_draw_writes(struct xd_context *ctx, struct pipe_resource *pres);
 /* a buffer's storage the recorded pass reads, kept until the pass ran */

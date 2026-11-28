@@ -26,6 +26,7 @@
 #include "xd_context.h"
 #include "xd_gl.h"
 #include "xd_public.h"
+#include "xd_rt.h"
 #include "xd_texture.h"
 
 static const char *
@@ -64,10 +65,33 @@ xd_twiddled_texture(const struct pipe_resource *t)
 {
    /* depth: cube maps, 2D arrays, and mipmapped 2D textures (the render
     * job's depth plane has one level) */
-   return (t->bind & PIPE_BIND_SAMPLER_VIEW) &&
+   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && t->nr_samples <= 1 &&
           (xd_format_sampled(t->format) || xd_layered_depth(t->format, t->target) ||
            (t->target == PIPE_TEXTURE_2D && t->last_level > 0 &&
             xd_layered_depth(t->format, PIPE_TEXTURE_CUBE)));
+}
+
+/*
+ * Render targets: the formats the kernel's render job stores, or with the
+ * client's tile programs (x-droid kernel patch 0057, xd_rt.c) every colour
+ * format xd_rt.c lays out
+ */
+static bool
+xd_format_rt(const struct xd_screen *screen, enum pipe_format f)
+{
+   return xd_format_renderable(f) || (screen->dev.client_programs && xd_rt_format(f));
+}
+
+/* multisample render targets (patch 0057): 2 or 4 samples of a colour
+ * format that is not an integer one, or a depth/stencil format */
+static bool
+xd_samples_ok(const struct xd_screen *screen, enum pipe_format f, unsigned samples)
+{
+   if (samples <= 1)
+      return true;
+   if (!screen->dev.client_programs || (samples != 2 && samples != 4))
+      return false;
+   return xd_format_zs(f) || (xd_rt_format(f) && !util_format_is_pure_integer(f));
 }
 
 static struct pipe_resource *
@@ -76,6 +100,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    struct xd_screen *screen = xd_screen(pscreen);
    struct xd_resource *res;
    uint64_t size;
+   const unsigned samples = MAX2(templ->nr_samples, 1);
+
+   /* S8 (stencil only): with patch 0057's separate stencil */
+   if (templ->format == PIPE_FORMAT_S8_UINT && !screen->dev.client_programs)
+      return NULL;
 
    if (templ->target == PIPE_BUFFER) {
       size = templ->width0;
@@ -93,11 +122,13 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
               templ->nr_samples <= 1) {
       size = 0; /* below: twiddled */
    } else if (templ->target == PIPE_TEXTURE_2D &&
-              (xd_format_renderable(templ->format) ||
-               (xd_format_depth(templ->format) &&
+              (xd_format_rt(screen, templ->format) ||
+               (xd_format_zs(templ->format) &&
                 (templ->bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)))) &&
               templ->last_level == 0 && templ->array_size <= 1 && templ->depth0 <= 1 &&
-              templ->nr_samples <= 1) {
+              xd_samples_ok(screen, templ->format, samples)) {
+      /* (a multisample target holds its resolved single-sample image,
+       * xd_rt.c; its depth and stencil planes every sample) */
       size = 0; /* below */
    } else {
       return NULL;
@@ -119,17 +150,31 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
          res->twiddled = true;
          size = xd_tex_layout(res);
       }
-   } else if (xd_format_depth(templ->format)) {
+   } else if (xd_format_zs(templ->format)) {
       /* the render job loads and stores depth as 32-bit floats in iOS's
        * tiled layout (x-droid kernel patch 0036), Z16 as 16-bit unorm
-       * (patch 0038) */
+       * (patch 0038); with samples, every sample: the planes samples times
+       * larger, the stencil plane at the next 16 KiB after the whole depth
+       * plane (patch 0057) */
       res->depth16 = templ->format == PIPE_FORMAT_Z16_UNORM;
-      size = res->depth16 ? XD_DEPTH16_SIZE(templ->width0, templ->height0)
-                          : XD_DEPTH_SIZE(templ->width0, templ->height0);
-      if (util_format_has_stencil(util_format_description(templ->format))) {
+      size = samples * (res->depth16 ? XD_DEPTH16_SIZE(templ->width0, templ->height0)
+                                     : XD_DEPTH_SIZE(templ->width0, templ->height0));
+      if (templ->format == PIPE_FORMAT_S8_UINT) {
+         /* stencil only: its plane in a buffer of its own (patch 0057's
+          * separate stencil, 256-byte aligned), the depth plane only the
+          * placeholder the kernel's render command wants */
          res->stencil = true;
-         size = XD_STENCIL_OFFSET(templ->width0, templ->height0) +
-                XD_STENCIL_SIZE(templ->width0, templ->height0);
+         res->no_depth = true;
+         res->sbo = xd_bo_create(&screen->dev,
+                                 samples * XD_STENCIL_SIZE(templ->width0, templ->height0),
+                                 XD_HEAP_GENERAL);
+         if (!res->sbo) {
+            FREE(res);
+            return NULL;
+         }
+      } else if (util_format_has_stencil(util_format_description(templ->format))) {
+         res->stencil = true;
+         size = align64(size, 16384) + samples * XD_STENCIL_SIZE(templ->width0, templ->height0);
       }
       if (getenv("XD_DEPTH_PAD"))     /* finding faults: more room, marked */
          size *= atoi(getenv("XD_DEPTH_PAD"));
@@ -142,12 +187,14 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
     * finding faults: a whole marked buffer instead) */
    /* (a layered depth texture is twiddled: an ordinary buffer of its size) */
-   if (xd_format_depth(templ->format) && !res->twiddled && !getenv("XD_DEPTH_PAD"))
-      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil,
-                                res->depth16);
+   /* (multisample planes: whole, every page backed) */
+   if (xd_format_zs(templ->format) && !res->twiddled && !getenv("XD_DEPTH_PAD") && samples == 1)
+      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0,
+                                res->stencil && !res->sbo, res->depth16);
    else
       res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
    if (!res->bo) {
+      xd_bo_destroy(&screen->dev, res->sbo);
       FREE(res);
       return NULL;
    }
@@ -193,6 +240,7 @@ xd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
    struct xd_resource *res = xd_resource(pres);
 
    xd_bo_destroy(&xd_screen(pscreen)->dev, res->bo);
+   xd_bo_destroy(&xd_screen(pscreen)->dev, res->sbo);
    FREE(res);
 }
 
@@ -248,8 +296,21 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                        enum pipe_texture_target target, unsigned sample_count,
                        unsigned storage_sample_count, unsigned bind)
 {
-   if (sample_count > 1)
-      return false;
+   struct xd_screen *screen = xd_screen(pscreen);
+
+   /* 2 and 4 samples with the client's tile programs (patch 0057): render
+    * targets and depth/stencil buffers only (ES 3.0 samples no multisample
+    * texture) */
+   if (sample_count > 1 || storage_sample_count > 1) {
+      if (MAX2(storage_sample_count, 1) != sample_count || target != PIPE_TEXTURE_2D ||
+          !xd_samples_ok(screen, format, sample_count) ||
+          (bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_DISPLAY_TARGET |
+                    PIPE_BIND_LINEAR)))
+         return false;
+      if (bind & PIPE_BIND_DEPTH_STENCIL)
+         return xd_format_zs(format);
+      return xd_rt_format(format) != NULL;
+   }
    if (target == PIPE_BUFFER) {
       /* vertex formats the pulling converts; Mesa's u_vbuf translates the others */
       if ((bind & PIPE_BIND_VERTEX_BUFFER) && format != PIPE_FORMAT_NONE &&
@@ -264,8 +325,12 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
               util_format_name(format), target, bind);
    /* render targets: the formats the render job stores (a sampled format
     * that cannot be drawn into was taken for one, and its draws refused) */
-   if ((bind & PIPE_BIND_RENDER_TARGET) && !xd_format_renderable(format))
+   if ((bind & PIPE_BIND_RENDER_TARGET) && !xd_format_rt(screen, format))
       return false;
+   /* a stencil-only buffer (patch 0057's separate stencil) */
+   if (format == PIPE_FORMAT_S8_UINT)
+      return screen->dev.client_programs && target == PIPE_TEXTURE_2D &&
+             (bind & PIPE_BIND_DEPTH_STENCIL) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL));
    if (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_2D_ARRAY ||
        target == PIPE_TEXTURE_3D)
       return (bind & PIPE_BIND_SAMPLER_VIEW) &&
@@ -281,7 +346,7 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
       return xd_format_sampled(format);
    if (bind & PIPE_BIND_DEPTH_STENCIL)
       return false;
-   return xd_format_renderable(format) &&
+   return xd_format_rt(screen, format) &&
           !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR));
 }
 
@@ -408,7 +473,13 @@ xd_init_caps(struct xd_screen *screen)
    /* OpenGL ES 3.0's minimums (the image state's fields allow more) */
    caps->max_texture_3d_levels = util_logbase2(XD_MAX_3D_SIZE) + 1;
    caps->max_texture_array_layers = XD_MAX_LAYERS;
-   caps->max_render_targets = 1;
+   /* the client's tile programs (patch 0057, xd_rt.c): 8 colour buffers of
+    * mixed formats and sizes, each with its blend state */
+   caps->max_render_targets = screen->dev.client_programs ? XD_MAX_RTS : 1;
+   caps->indep_blend_enable = screen->dev.client_programs;
+   caps->indep_blend_func = screen->dev.client_programs;
+   caps->mixed_colorbuffer_formats = screen->dev.client_programs;
+   caps->mixed_framebuffer_sizes = screen->dev.client_programs;
    caps->max_viewports = 1;
    /* the rasterizer's vertex positions in 1/16 pixels (Rogue's, as Mesa's
     * PowerVR driver reports subPixelPrecisionBits; GLES 2 needs 4) */
@@ -470,7 +541,7 @@ xd_init_caps(struct xd_screen *screen)
       g->max_tex_instructions = g->max_tex_indirections = 16384;
       g->max_control_flow_depth = 32;
       g->max_inputs = st ? XD_MAX_VARYINGS : 16;
-      g->max_outputs = st ? 1 : 1 + XD_MAX_VARYINGS;
+      g->max_outputs = st ? (screen->dev.client_programs ? XD_MAX_RTS : 1) : 1 + XD_MAX_VARYINGS;
       g->max_const_buffer0_size = 4096;
       g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
       g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
