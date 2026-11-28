@@ -591,8 +591,14 @@ xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum p
        pres->target == PIPE_TEXTURE_3D ||
        last_layer >= xd_tex_layers(res))
       return false;
+   /* the pass that renders the base level, or samples the levels about to
+    * be replaced, runs first, and the CPU waits for it: a queued render
+    * would still be writing the base level (tiles of an older image in the
+    * mipmaps) or reading the old levels */
    if (xd_draw_uses(xd_context(pctx), pres))
       xd_draw_flush(xd_context(pctx));
+   xd_bo_wait(xd_dev(pctx), res->bo);
+   res->seq++;   /* shadow views copy the new levels */
    for (unsigned z = first_layer; z <= last_layer; ++z)
    for (unsigned l = base_level + 1; l <= last_level; ++l) {
       const unsigned sw = u_minify(pres->width0, l - 1), sh = u_minify(pres->height0, l - 1);
