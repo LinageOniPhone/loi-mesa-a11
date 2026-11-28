@@ -481,6 +481,12 @@ xd_init_caps(struct xd_screen *screen)
    /* the client's tile programs (patch 0057, xd_rt.c): 8 colour buffers of
     * mixed formats and sizes, each with its blend state */
    caps->max_render_targets = screen->dev.client_programs ? XD_MAX_RTS : 1;
+   /* framebuffer reads: the tile read nir_lower_blend uses (every colour
+    * buffer with the client's programs, colour 0 otherwise), in order with
+    * the pixel waits: coherent. st/mesa lowers KHR_blend_equation_advanced
+    * onto them. */
+   caps->fbfetch = getenv("XD_NOFBFETCH") ? 0 : caps->max_render_targets;
+   caps->fbfetch_coherent = true;
    caps->indep_blend_enable = screen->dev.client_programs;
    caps->indep_blend_func = screen->dev.client_programs;
    caps->mixed_colorbuffer_formats = screen->dev.client_programs;

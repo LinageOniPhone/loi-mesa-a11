@@ -45,6 +45,8 @@
 #include <string.h>
 #include <strings.h>
 
+#include "util/box.h"
+
 #include "compiler/nir/nir.h"
 #include "util/log.h"
 #include "util/u_helpers.h"
@@ -85,6 +87,8 @@ struct xd_gfx_shader {
    bool reads_w;   /* ... and gl_FragCoord.w (w's slot, 0) */
    bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
    bool discards;  /* a fragment shader that discards */
+   bool reads_fb;  /* ... that reads the framebuffer (EXT_shader_framebuffer_fetch,
+                    * KHR_blend_equation_advanced): its draws translucent */
    bool writes_z;  /* ... that writes gl_FragDepth */
    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
@@ -645,6 +649,9 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    sh->pntc = vary.pntc;
    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
+   sh->reads_fb = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                  ((gl_fs ? gl_fs : nir)->info.fs.uses_fbfetch_output ||
+                   (gl_fs ? gl_fs : nir)->info.outputs_read);
    sh->writes_z = nir->info.stage == MESA_SHADER_FRAGMENT &&
                   ((gl_fs ? gl_fs : nir)->info.outputs_written &
                    BITFIELD64_BIT(FRAG_RESULT_DEPTH));
@@ -909,6 +916,7 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
    struct pipe_resource *t = NULL;
    unsigned level = 0, layer = 0;
    ctx->rt_client = false;
+   ctx->rt_nofit = false;
    if (xd_dev(pctx)->client_programs && nbound && xd_needs_client(ctx, nbound, samples)) {
       const unsigned W = fb->width ? fb->width : 1, H = fb->height ? fb->height : 1;
       for (unsigned s = samples; s >= 1 && !ctx->rt_client; s /= 2)
@@ -916,9 +924,11 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
       if (ctx->rt_client && ctx->rt.samples != samples)
          mesa_logw("xdroid: %u colour buffers at %u samples do not fit the tile buffer: %u "
                    "samples", nbound, samples, ctx->rt.samples);
-      if (!ctx->rt_client)
+      if (!ctx->rt_client) {
          mesa_loge("xdroid: these %u colour buffers do not fit the tile pixel (64 bytes) or "
                    "the kernel's tiles: their draws are dropped", nbound);
+         ctx->rt_nofit = true;
+      }
       for (unsigned i = 0; i < XD_MAX_RTS && ctx->rt_client && !t; ++i) {
          t = ctx->cbuf[i].tex;
          level = ctx->cbuf[i].level;
@@ -986,6 +996,34 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
    if ((buffers & PIPE_CLEAR_STENCIL) && ctx->zs && xd_resource(ctx->zs)->stencil) {
       xd_resource(ctx->zs)->stencil_valid = false;
       xd_resource(ctx->zs)->stencil_clear = stencil & 0xff;
+   }
+   /* colour buffers that do not fit one pass's tile pixel together (GL's
+    * eight attached, fewer drawn): each cleared on the CPU */
+   if (ctx->rt_nofit && (buffers & PIPE_CLEAR_COLOR)) {
+      for (unsigned i = 0; i < XD_MAX_RTS; ++i) {
+         struct pipe_resource *t = ctx->cbuf[i].tex;
+         if (!(buffers & (PIPE_CLEAR_COLOR0 << i)) || !t)
+            continue;
+         const enum pipe_format f = ctx->cbuf[i].format;
+         const unsigned w = u_minify(t->width0, ctx->cbuf[i].level);
+         const unsigned h = u_minify(t->height0, ctx->cbuf[i].level);
+         const unsigned bpp = util_format_get_blocksize(f);
+         struct pipe_box box;
+         struct pipe_transfer *tr;
+         uint8_t px[16];
+         u_box_2d_zslice(0, 0, ctx->cbuf[i].layer, w, h, &box);
+         util_format_pack_rgba(f, px, color->ui, 1);
+         uint8_t *m = pctx->texture_map(pctx, t, ctx->cbuf[i].level, PIPE_MAP_WRITE, &box, &tr);
+         if (!m)
+            continue;
+         for (unsigned y = 0; y < h; ++y)
+            for (unsigned x = 0; x < w; ++x)
+               memcpy(m + (size_t)y * tr->stride + x * bpp, px, bpp);
+         pctx->texture_unmap(pctx, tr);
+      }
+      buffers &= ~PIPE_CLEAR_COLOR;
+      if (!buffers)
+         return;
    }
    /* the client's tile programs: each colour buffer cleared to the value
     * (floats, or integers for integer formats: the union's raw bits) */
@@ -1323,7 +1361,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    uint8_t fs58 = FS58[1];
    struct xd_blend_key bk;
    const struct pipe_rt_blend_state *rb = ctx->blend ? &ctx->blend->rt[0] : NULL;
-   bool translucent = false;
+   bool translucent = ctx->fs && ctx->fs->reads_fb;
 
    memset(&bk, 0, sizeof(bk));
    if (ctx->rt_client) {
@@ -1366,7 +1404,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       if (ctx->fs->gl_fs) {
          if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks, &fs58))
             return;
-         translucent = bk.on;
+         translucent |= bk.on;
       } else if (l->nr != 1 || l->F[0] != 4 || l->offset[0]) {
          mesa_loge("xdroid: these colour buffers: OpenGL fragment shaders only so far");
          return;
@@ -1400,7 +1438,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
    } else if ((bk.on || bk.tile != XD_TILE_8) && ctx->fs->gl_fs) {
       if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks, &fs58))
          return;
-      translucent = bk.on;
+      translucent |= bk.on;
    } else if (bk.tile != XD_TILE_8) {
       mesa_loge("xdroid: a 16-bit colour buffer: OpenGL fragment shaders only so far");
       return;
@@ -2226,8 +2264,21 @@ xd_draw_flush(struct xd_context *ctx)
             xd_resource(*r)->write_point = point;
       }
       /* the debugging readbacks below read what the render wrote */
-      if (point && (getenv("XD_DEPTH_PAD") || getenv("XD_DUMP_PASSES")))
+      if (point && (getenv("XD_DEPTH_PAD") || getenv("XD_DUMP_PASSES") || getenv("XD_DUMP_ZS")))
          xd_wait_point(dev, point, -1);
+      /* XD_DUMP_ZS=DIR: the depth-stencil buffer's bytes as the CPU sees
+       * them after each pass, DIR/zs-N-WxH-Ss.bin (finding layouts) */
+      if (zs && getenv("XD_DUMP_ZS") && !err && zs->bo->map) {
+         static unsigned nzs;
+         char path[512];
+         snprintf(path, sizeof(path), "%s/zs-%04u-%ux%u-%us.bin", getenv("XD_DUMP_ZS"), nzs++, W, H,
+                  MAX2(zs->base.nr_samples, 1));
+         FILE *f = fopen(path, "wb");
+         if (f) {
+            fwrite(zs->bo->map, 1, zs->bo->size, f);
+            fclose(f);
+         }
+      }
       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
          const uint32_t *m = zs->bo->map;
          const uint64_t dsize = zs->depth16 ? XD_DEPTH16_SIZE(W, H) : XD_DEPTH_SIZE(W, H);

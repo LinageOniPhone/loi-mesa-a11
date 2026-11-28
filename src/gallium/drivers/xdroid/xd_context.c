@@ -758,6 +758,12 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
    }
    memcpy(ctx->cb[shader].data, src, cb->buffer_size);
    ctx->cb[shader].size = cb->buffer_size;
+   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "cb")) {
+      fprintf(stderr, "xdroid: constants %u (%u bytes):", shader, cb->buffer_size);
+      for (unsigned i = 0; i < cb->buffer_size / 4 && i < 64; ++i)
+         fprintf(stderr, " %08x", ((const uint32_t *)src)[i]);
+      fprintf(stderr, "\n");
+   }
 }
 
 /* the buffers' GPU addresses, added to what the handles point at */

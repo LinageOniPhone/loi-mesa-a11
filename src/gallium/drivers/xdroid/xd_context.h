@@ -16,7 +16,7 @@ struct xd_query;
 #define XD_MAX_GLOBALS 32
 /* constant buffer 0 per stage: up to four uniform loads of 32 words (the
  * compiler's uniform operands reach half 255) */
-#define XD_CB0_MAX     4096 /* a stage's uniforms (GLES 2: 128 vec4 vertex, 16 fragment) */
+#define XD_CB0_MAX     8192 /* a stage's uniforms (xd_screen.c: 8 KiB) */
 #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
 #define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
 #define XD_MAX_VARYINGS 16 /* the varying table: 3 copies of 4 + 16 words (xd_draw.c USC_PER_DRAW) */
@@ -91,6 +91,9 @@ struct xd_context {
    } cbuf[XD_MAX_RTS];
    unsigned nr_cbufs;
    bool rt_client;                  /* the pass runs the client's tile programs ... */
+   /* the colour buffers need the client's programs but do not fit them
+    * (their draws are dropped; clears go through the CPU) */
+   bool rt_nofit;
    struct xd_rt_layout rt;          /* ... with this tile layout */
    unsigned clear_mask;             /* colour buffers cleared at the pass's start */
    uint32_t clear_color[XD_MAX_RTS][4]; /* ... their values (floats or integers) */
