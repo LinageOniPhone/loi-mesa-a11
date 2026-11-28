@@ -755,7 +755,9 @@ lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
       o.rt[i].alpha = (nir_lower_blend_channel){bk->rt[i].alpha_func, bk->rt[i].alpha_src,
                                                 bk->rt[i].alpha_dst};
       o.rt[i].colormask = bk->rt[i].colormask;
-      if (!bk->rt[i].colormask) {
+      /* (integer formats never blend: their store is dropped instead,
+       * which leaves the tile as it is) */
+      if (!bk->rt[i].colormask && !util_format_is_pure_integer(bk->rt_pformat[i])) {
          /* keep the tile, as below (nir_lower_blend would drop the store) */
          o.rt[i].rgb = (nir_lower_blend_channel){PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO,
                                                  PIPE_BLENDFACTOR_ONE};
