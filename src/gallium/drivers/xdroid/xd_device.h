@@ -220,8 +220,25 @@ struct xd_bo {
    uint64_t va_size;
    uint64_t *pages;
    unsigned npages;
+   /* the CPU view of such a buffer: the mapped pages one after another;
+    * span[p] = 1 + its page holding span page p (0: not mapped) */
+   uint32_t *span;
+   unsigned nspan;
    uint64_t busy;  /* the last queued job that uses it (0: none) */
 };
+
+/* the CPU address of byte `off` of a buffer's GPU span (NULL: a page not
+ * mapped) */
+static inline uint8_t *
+xd_bo_span_ptr(const struct xd_bo *bo, uint64_t off)
+{
+   if (!bo->span)
+      return off < bo->size ? (uint8_t *)bo->map + off : NULL;
+   const uint64_t p = off / XD_PAGE;
+   if (p >= bo->nspan || !bo->span[p])
+      return NULL;
+   return (uint8_t *)bo->map + (uint64_t)(bo->span[p] - 1) * XD_PAGE + off % XD_PAGE;
+}
 
 bool xd_device_init(struct xd_device *dev, int fd);
 void xd_device_fini(struct xd_device *dev);

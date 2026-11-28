@@ -412,8 +412,11 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
    bo->size = c.size;
    bo->va_size = dspan + sspan;
    bo->pages = calloc(n, sizeof(uint64_t));
-   if (!bo->pages || xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_BO, &c)) {
+   bo->nspan = dpages + spages;
+   bo->span = calloc(bo->nspan, sizeof(uint32_t));
+   if (!bo->pages || !bo->span || xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_BO, &c)) {
       free(bo->pages);
+      free(bo->span);
       free(bo);
       free(used);
       return NULL;
@@ -452,7 +455,12 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
          return NULL;
       }
       bo->pages[bo->npages++] = m.device_addr;
+      bo->span[p] = i;   /* i: already counted, 1 + the page */
    }
+   /* without the mapping (XD_DEBUG_HANG) the CPU view keeps the order */
+   for (unsigned p = 0, i = 0; p < dpages + spages && hang; ++p)
+      if (used[p])
+         bo->span[p] = ++i;
    free(used);
    return bo;
 }
@@ -498,6 +506,7 @@ xd_bo_free(struct xd_device *dev, struct xd_bo *bo)
       struct drm_gem_close pcl = { .handle = bo->handle };
       xd_ioctl(dev, DRM_IOCTL_GEM_CLOSE, &pcl);
       free(bo->pages);
+      free(bo->span);
       free(bo);
       return;
    }

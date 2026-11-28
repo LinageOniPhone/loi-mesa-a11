@@ -23,11 +23,13 @@
  */
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "compiler/nir/nir.h"
+#include "util/box.h"
 #include "util/libsync.h"
 #include "util/log.h"
 #include "util/os_file.h"
@@ -292,8 +294,8 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
       return NULL;
    if (xd_draw_uses(xd_context(pctx), pres))
       xd_draw_flush(xd_context(pctx));
-   if (xd_format_depth(pres->format)) {
-      /* depth textures: a staging copy in the format, the plane's tiles
+   if (xd_format_zs(pres->format)) {
+      /* depth and stencil buffers: a staging copy in the format, the plane's tiles
        * converted (xd_zs_copy_box) */
       struct xd_transfer *zt = CALLOC_STRUCT(xd_transfer);
       const unsigned bpp = util_format_get_blocksize(pres->format);
@@ -359,7 +361,7 @@ xd_texture_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
 {
    if (xd_resource(t->resource)->twiddled) {
       xd_twiddled_unmap((struct xd_transfer *)t);
-   } else if (t->resource->target != PIPE_BUFFER && xd_format_depth(t->resource->format)) {
+   } else if (t->resource->target != PIPE_BUFFER && xd_format_zs(t->resource->format)) {
       struct xd_transfer *zt = (struct xd_transfer *)t;
       if (t->usage & PIPE_MAP_WRITE)
          xd_zs_copy_box(xd_resource(t->resource), &t->box, zt->staging, t->stride, true);
@@ -369,67 +371,215 @@ xd_texture_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
 }
 
 /*
- * pipe->blit on the CPU (glCopyTexImage2D, glCopyTexSubImage2D, st/mesa's
- * format conversions): the pass runs first, then each destination pixel
- * takes the nearest source pixel (scaling and flips), unpacked to floats
- * and packed again (any colour format the maps give); channels outside
- * the mask keep the destination's. Colour only, no scissor or alpha
- * blend; a box per call.
+ * pipe->blit on the CPU (glBlitFramebuffer, glCopyTexImage2D,
+ * glCopyTexSubImage2D, st/mesa's format conversions): the pass runs
+ * first, then each destination pixel (inside the scissor st/mesa clips
+ * with) samples the source at its centre mapped into the source box, as
+ * GL defines it: nearest, or linear with the edges clamped; colour through
+ * floats (or the integers as they are), depth and stencil through their
+ * own unpack/pack (nearest only, the other aspect of a combined format
+ * kept). Channels outside the mask keep the destination's.
  */
+struct blit_rows {
+   enum pipe_format format;
+   const uint8_t *map;
+   unsigned stride, width;
+   int cached[2];
+   float *row[2];
+};
+
+static const float *
+blit_row(struct blit_rows *r, int y)
+{
+   /* by parity: a linear sample's two rows (y, y + 1) never evict each
+    * other */
+   const unsigned i = y & 1;
+   if (r->cached[i] != y) {
+      util_format_unpack_rgba(r->format, r->row[i], r->map + (size_t)y * r->stride, r->width);
+      r->cached[i] = y;
+   }
+   return r->row[i];
+}
+
+static inline int
+blit_clampi(int v, int hi)
+{
+   return v < 0 ? 0 : v > hi ? hi : v;
+}
+
 static void
 xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
-   struct pipe_box sb = info->src.box, db = info->dst.box;
+   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   const bool zs = util_format_is_depth_or_stencil(info->dst.format);
+   const unsigned mask = info->mask & (zs ? PIPE_MASK_ZS : PIPE_MASK_RGBA);
    struct pipe_transfer *st = NULL, *dt = NULL;
-   bool fx = false, fy = false;
-   uint8_t *s, *d;
 
-   if (!(info->mask & PIPE_MASK_RGBA) || info->scissor_enable || info->alpha_blend ||
-       util_format_is_depth_or_stencil(info->src.format) ||
-       util_format_is_depth_or_stencil(info->dst.format) || sb.depth != 1 || db.depth != 1) {
-      mesa_logw("xdroid: blit %s -> %s (mask %#x) not supported yet",
-                util_format_name(info->src.format), util_format_name(info->dst.format),
-                info->mask);
+   if (!mask || !db->width || !db->height || !sb->width || !sb->height ||
+       sb->depth != 1 || db->depth != 1 || db->width < 0 || db->height < 0)
+      return;
+   if (zs != util_format_is_depth_or_stencil(info->src.format)) {
+      mesa_logw("xdroid: blit %s -> %s not supported", util_format_name(info->src.format),
+                util_format_name(info->dst.format));
       return;
    }
-   if (sb.width < 0) { sb.x += sb.width; sb.width = -sb.width; fx = !fx; }
-   if (sb.height < 0) { sb.y += sb.height; sb.height = -sb.height; fy = !fy; }
-   if (db.width < 0) { db.x += db.width; db.width = -db.width; fx = !fx; }
-   if (db.height < 0) { db.y += db.height; db.height = -db.height; fy = !fy; }
-   if (!sb.width || !sb.height || !db.width || !db.height)
+   const int SW = u_minify(src->width0, info->src.level), SH = u_minify(src->height0, info->src.level);
+   const int DW = u_minify(dst->width0, info->dst.level), DH = u_minify(dst->height0, info->dst.level);
+   /* the destination pixels written: the box inside the scissor and the
+    * level */
+   int x0 = db->x, y0 = db->y, x1 = db->x + db->width, y1 = db->y + db->height;
+   if (info->scissor_enable) {
+      x0 = MAX2(x0, (int)info->scissor.minx); y0 = MAX2(y0, (int)info->scissor.miny);
+      x1 = MIN2(x1, (int)info->scissor.maxx); y1 = MIN2(y1, (int)info->scissor.maxy);
+   }
+   x0 = MAX2(x0, 0); y0 = MAX2(y0, 0); x1 = MIN2(x1, DW); y1 = MIN2(y1, DH);
+   if (x0 >= x1 || y0 >= y1 || SW <= 0 || SH <= 0)
       return;
+
    xd_draw_flush(xd_context(pctx));
-   s = pctx->texture_map(pctx, info->src.resource, info->src.level, PIPE_MAP_READ, &sb, &st);
-   const bool partial = (info->mask & PIPE_MASK_RGBA) != PIPE_MASK_RGBA;
-   d = s ? pctx->texture_map(pctx, info->dst.resource, info->dst.level,
-                             PIPE_MAP_WRITE | (partial ? PIPE_MAP_READ : 0), &db, &dt)
-         : NULL;
-   float *srow = malloc(sizeof(float) * 4 * sb.width), *drow = malloc(sizeof(float) * 4 * db.width);
-   if (s && d && srow && drow) {
-      for (int y = 0; y < db.height; ++y) {
-         int sy = (int)(((int64_t)y * 2 + 1) * sb.height / (2 * db.height));
-         if (fy)
-            sy = sb.height - 1 - sy;
-         util_format_unpack_rgba(info->src.format, srow, s + (size_t)sy * st->stride, sb.width);
-         if (partial) /* channels left out keep the destination's */
-            util_format_unpack_rgba(info->dst.format, drow, d + (size_t)y * dt->stride, db.width);
-         for (int x = 0; x < db.width; ++x) {
-            int sx = (int)(((int64_t)x * 2 + 1) * sb.width / (2 * db.width));
-            if (fx)
-               sx = sb.width - 1 - sx;
-            for (unsigned c = 0; c < 4; ++c)
-               if (info->mask & (PIPE_MASK_R << c))
-                  drow[4 * x + c] = srow[4 * sx + c];
-         }
-         util_format_pack_rgba(info->dst.format, d + (size_t)y * dt->stride, drow, db.width);
-      }
+   struct pipe_box sbox, dbox;
+   u_box_2d_zslice(0, 0, sb->z, SW, SH, &sbox);
+   u_box_2d_zslice(x0, y0, db->z, x1 - x0, y1 - y0, &dbox);
+   const uint8_t *s = pctx->texture_map(pctx, src, info->src.level, PIPE_MAP_READ, &sbox, &st);
+   if (!s) {
+      mesa_logw("xdroid: blit source %s not mappable", util_format_name(info->src.format));
+      return;
    }
-   free(srow);
-   free(drow);
+   /* the same image as the destination: read from a copy */
+   uint8_t *copy = NULL;
+   if (src == dst && info->src.level == info->dst.level && sb->z == db->z) {
+      copy = malloc((size_t)st->stride * SH);
+      if (!copy) {
+         pctx->texture_unmap(pctx, st);
+         return;
+      }
+      memcpy(copy, s, (size_t)st->stride * SH);
+      pctx->texture_unmap(pctx, st);
+      st = NULL;
+      s = copy;
+   }
+   const unsigned sstride = st ? st->stride : util_format_get_stride(info->src.format, SW);
+   const bool keep = zs || mask != PIPE_MASK_RGBA;
+   uint8_t *d = pctx->texture_map(pctx, dst, info->dst.level,
+                                  PIPE_MAP_WRITE | (keep ? PIPE_MAP_READ : 0), &dbox, &dt);
+   const int w = x1 - x0;
+   /* source coordinate of a destination pixel: box start + (pixel centre
+    * - destination start) * source size / destination size (negative
+    * sizes flip) */
+   const double scx = (double)sb->width / db->width, scy = (double)sb->height / db->height;
+   const bool linear = info->filter == PIPE_TEX_FILTER_LINEAR && !zs &&
+                       !util_format_is_pure_integer(info->src.format);
+   const unsigned sbpp = util_format_get_blocksize(info->src.format);
+
+   if (d && zs) {
+      float *zrow = malloc(sizeof(float) * w);
+      uint8_t *srow = malloc(w);
+      int *sx = malloc(sizeof(int) * w);
+      if (zrow && srow && sx) {
+         for (int x = 0; x < w; ++x)
+            sx[x] = blit_clampi((int)floor(sb->x + (x0 + x - db->x + 0.5) * scx), SW - 1);
+         for (int y = 0; y < y1 - y0; ++y) {
+            const int sy = blit_clampi((int)floor(sb->y + (y0 + y - db->y + 0.5) * scy), SH - 1);
+            const uint8_t *sr = s + (size_t)sy * sstride;
+            uint8_t *dr = d + (size_t)y * dt->stride;
+            if ((mask & PIPE_MASK_Z) && util_format_has_depth(util_format_description(info->dst.format)) &&
+                util_format_has_depth(util_format_description(info->src.format))) {
+               for (int x = 0; x < w; ++x)
+                  util_format_unpack_z_float(info->src.format, &zrow[x], sr + sx[x] * sbpp, 1);
+               util_format_pack_z_float(info->dst.format, dr, zrow, w);
+            }
+            if ((mask & PIPE_MASK_S) && util_format_has_stencil(util_format_description(info->dst.format)) &&
+                util_format_has_stencil(util_format_description(info->src.format))) {
+               for (int x = 0; x < w; ++x)
+                  util_format_unpack_s_8uint(info->src.format, &srow[x], sr + sx[x] * sbpp, 1);
+               util_format_pack_s_8uint(info->dst.format, dr, srow, w);
+            }
+         }
+      }
+      free(zrow);
+      free(srow);
+      free(sx);
+   } else if (d) {
+      struct blit_rows rows = { info->src.format, s, sstride, SW, { -1, -1 },
+                                { malloc(sizeof(float) * 4 * SW), malloc(sizeof(float) * 4 * SW) } };
+      float *drow = malloc(sizeof(float) * 4 * w);
+      int *sx0 = malloc(sizeof(int) * w * 2);
+      float *fx = malloc(sizeof(float) * w);
+      const bool dint = util_format_is_pure_integer(info->dst.format);
+      union { float f; uint32_t u; } one = { .u = 1 };
+      if (!dint)
+         one.f = 1.0f;
+      if (rows.row[0] && rows.row[1] && drow && sx0 && fx) {
+         for (int x = 0; x < w; ++x) {
+            const double u = sb->x + (x0 + x - db->x + 0.5) * scx;
+            if (linear) {
+               const double t = u - 0.5, f0 = floor(t);
+               sx0[2 * x] = blit_clampi((int)f0, SW - 1);
+               sx0[2 * x + 1] = blit_clampi((int)f0 + 1, SW - 1);
+               fx[x] = (float)(t - f0);
+            } else {
+               sx0[2 * x] = sx0[2 * x + 1] = blit_clampi((int)floor(u), SW - 1);
+               fx[x] = 0;
+            }
+         }
+         for (int y = 0; y < y1 - y0; ++y) {
+            const double v = sb->y + (y0 + y - db->y + 0.5) * scy;
+            int ya, yb;
+            float fy = 0;
+            if (linear) {
+               const double t = v - 0.5, f0 = floor(t);
+               ya = blit_clampi((int)f0, SH - 1);
+               yb = blit_clampi((int)f0 + 1, SH - 1);
+               fy = (float)(t - f0);
+            } else {
+               ya = yb = blit_clampi((int)floor(v), SH - 1);
+            }
+            uint8_t *dr = d + (size_t)y * dt->stride;
+            if (keep)
+               util_format_unpack_rgba(info->dst.format, drow, dr, w);
+            const float *ra = blit_row(&rows, ya);
+            const float *rb = linear ? blit_row(&rows, yb) : ra;
+            for (int x = 0; x < w; ++x) {
+               float px[4];
+               const int a = sx0[2 * x], b = sx0[2 * x + 1];
+               if (linear) {
+                  for (unsigned c = 0; c < 4; ++c) {
+                     const float top = ra[4 * a + c] + (ra[4 * b + c] - ra[4 * a + c]) * fx[x];
+                     const float bot = rb[4 * a + c] + (rb[4 * b + c] - rb[4 * a + c]) * fx[x];
+                     px[c] = top + (bot - top) * fy;
+                  }
+               } else {
+                  memcpy(px, &ra[4 * a], sizeof(px));
+               }
+               for (unsigned c = 0; c < 4; ++c) {
+                  if (!(mask & (PIPE_MASK_R << c)))
+                     continue;
+                  float val = px[c];
+                  if (info->swizzle_enable) {
+                     const unsigned sw = info->swizzle[c];
+                     val = sw == PIPE_SWIZZLE_0 ? 0.0f : sw == PIPE_SWIZZLE_1 ? one.f :
+                           sw <= PIPE_SWIZZLE_W ? px[sw] : px[c];
+                  }
+                  drow[4 * x + c] = val;
+               }
+            }
+            util_format_pack_rgba(info->dst.format, dr, drow, w);
+         }
+      }
+      free(rows.row[0]);
+      free(rows.row[1]);
+      free(drow);
+      free(sx0);
+      free(fx);
+   } else {
+      mesa_logw("xdroid: blit destination %s not mappable", util_format_name(info->dst.format));
+   }
    if (dt)
       pctx->texture_unmap(pctx, dt);
    if (st)
       pctx->texture_unmap(pctx, st);
+   free(copy);
 }
 
 static void

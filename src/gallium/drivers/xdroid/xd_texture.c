@@ -165,6 +165,38 @@ xd_tex_format_zs(const struct xd_resource *res)
    return res->depth16 ? &zs_r16 : &zs_r32;
 }
 
+/*
+ * A depth-stencil buffer's bytes as the CPU sees them: pixel x, y at its
+ * 32x32 tile's place (xd_zs_tile) times the tile's bytes plus its place in
+ * the tile (the texture twiddle of 32x32), the depth plane from 0, the
+ * stencil plane after it at the next 16 KiB (or in the separate stencil
+ * buffer), through the buffer's page table (xd_bo_span_ptr: only the
+ * pages tiles land in are backed, one after another).
+ */
+static uint64_t
+xd_zs_index(unsigned x, unsigned y, unsigned w, unsigned h)
+{
+   static uint32_t mx, my;
+   if (!mx)
+      xd_twiddle_masks(32, 32, &mx, &my);
+   return xd_zs_tile(x / 32, y / 32, (w + 31) / 32, (h + 31) / 32) * 1024 +
+          (xd_pdep(x % 32, mx) | xd_pdep(y % 32, my));
+}
+
+static uint8_t *
+xd_zs_depth_ptr(struct xd_resource *res, uint64_t i)
+{
+   return xd_bo_span_ptr(res->bo, i * (res->depth16 ? 2 : 4));
+}
+
+static uint8_t *
+xd_zs_stencil_ptr(struct xd_resource *res, uint64_t i)
+{
+   if (res->sbo)
+      return i < res->sbo->size ? (uint8_t *)res->sbo->map + i : NULL;
+   return xd_bo_span_ptr(res->bo, XD_STENCIL_OFFSET(res->base.width0, res->base.height0) + i);
+}
+
 void
 xd_zs_materialize(struct xd_resource *res)
 {
@@ -174,23 +206,36 @@ xd_zs_materialize(struct xd_resource *res)
       return;
    if (!res->depth_valid || (res->stencil && !res->stencil_valid))
       xd_bo_wait(&xd_screen(res->base.screen)->dev, res->bo);
+   /* page by page: every backed page of the plane */
    if (!res->depth_valid) {
-      const uint64_t n = (res->depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h)) /
-                         (res->depth16 ? 2 : 4);
-      if (res->depth16) {
-         uint16_t *p = res->bo->map;
-         for (uint64_t i = 0; i < n; ++i)
-            p[i] = res->depth_clear;
-      } else {
-         uint32_t *p = res->bo->map;
-         for (uint64_t i = 0; i < n; ++i)
-            p[i] = res->depth_clear;
+      const uint64_t n = res->depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h);
+      for (uint64_t off = 0; off < n; off += XD_PAGE) {
+         uint8_t *p = xd_bo_span_ptr(res->bo, off);
+         const uint64_t len = MIN2(XD_PAGE, n - off);
+         if (!p || res->no_depth)
+            continue;
+         if (res->depth16) {
+            for (uint64_t k = 0; k < len / 2; ++k)
+               ((uint16_t *)p)[k] = res->depth_clear;
+         } else {
+            for (uint64_t k = 0; k < len / 4; ++k)
+               ((uint32_t *)p)[k] = res->depth_clear;
+         }
       }
       res->depth_valid = true;
    }
    if (res->stencil && !res->stencil_valid) {
-      memset((uint8_t *)res->bo->map + XD_STENCIL_OFFSET(w, h), res->stencil_clear,
-             XD_STENCIL_SIZE(w, h));
+      const uint64_t n = XD_STENCIL_SIZE(w, h);
+      if (res->sbo) {
+         memset(res->sbo->map, res->stencil_clear, MIN2(n, res->sbo->size));
+      } else {
+         const uint64_t s0 = XD_STENCIL_OFFSET(w, h);
+         for (uint64_t off = 0; off < n; off += XD_PAGE) {
+            uint8_t *p = xd_bo_span_ptr(res->bo, s0 + off);
+            if (p)
+               memset(p, res->stencil_clear, MIN2(XD_PAGE, n - off));
+         }
+      }
       res->stencil_valid = true;
    }
 }
@@ -202,24 +247,29 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
    const enum pipe_format f = res->base.format;
    const unsigned w = res->base.width0, h = res->base.height0;
    const unsigned bpp = util_format_get_blocksize(f);
-   uint8_t *depth = res->bo->map, *stencil = depth + XD_STENCIL_OFFSET(w, h);
-   uint32_t mx, my;
 
-   xd_twiddle_masks(util_next_power_of_two(w), util_next_power_of_two(h), &mx, &my);
    for (int y = 0; y < box->height; ++y) {
-      const uint32_t ty = xd_pdep(box->y + y, my);
       uint8_t *l = lin + (size_t)y * lin_stride;
 
       for (int x = 0; x < box->width; ++x, l += bpp) {
-         const uint32_t i = ty | xd_pdep(box->x + x, mx);
+         const uint64_t i = xd_zs_index(box->x + x, box->y + y, w, h);
+         uint8_t *dp = res->no_depth ? NULL : xd_zs_depth_ptr(res, i);
+         uint8_t *sp = res->stencil ? xd_zs_stencil_ptr(res, i) : NULL;
          uint32_t v = 0, s = 0;
-         float d;
+         float d = 1.0f;
 
+         if (f == PIPE_FORMAT_S8_UINT) {
+            if (sp && to_texture)
+               *sp = l[0];
+            else if (!to_texture)
+               l[0] = sp ? *sp : 0;
+            continue;
+         }
          if (f == PIPE_FORMAT_Z16_UNORM) {
-            if (to_texture)
-               memcpy(depth + 2 * i, l, 2);
-            else
-               memcpy(l, depth + 2 * i, 2);
+            if (dp && to_texture)
+               memcpy(dp, l, 2);
+            else if (!to_texture)
+               memcpy(l, dp ? dp : (uint8_t *)&res->depth_clear, 2);
             continue;
          }
          if (to_texture) {
@@ -231,13 +281,15 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
             case PIPE_FORMAT_S8_UINT_Z24_UNORM: d = (v >> 8) / 16777215.0f; s = v & 0xff; break;
             default: d = (v & 0xffffff) / 16777215.0f; s = v >> 24; break; /* Z24X8, Z24S8 */
             }
-            memcpy(depth + 4 * i, &d, 4);
-            if (res->stencil)
-               stencil[i] = s;
+            if (dp)
+               memcpy(dp, &d, 4);
+            if (sp)
+               *sp = s;
          } else {
-            memcpy(&d, depth + 4 * i, 4);
+            if (dp)
+               memcpy(&d, dp, 4);
             const uint32_t z = xd_unorm24(d);
-            s = res->stencil ? stencil[i] : 0;
+            s = sp ? *sp : 0;
             if (f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
                memcpy(l, &d, 4);
                l[4] = s;
