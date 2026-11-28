@@ -469,6 +469,11 @@ xd_init_caps(struct xd_screen *screen)
    caps->glsl_feature_level_compatibility = 120;
    caps->essl_feature_level = 100;
    caps->max_texture_2d_size = 4096;
+   /* the sample's constant offset: 4 bits per coordinate (xd_isel.c) */
+   caps->min_texel_offset = -8;
+   caps->max_texel_offset = 7;
+   /* depth comparisons in the sample (GL_TEXTURE_COMPARE_MODE) */
+   caps->texture_shadow_map = true;
    caps->max_texture_cube_levels = 13;
    /* OpenGL ES 3.0's minimums (the image state's fields allow more) */
    caps->max_texture_3d_levels = util_logbase2(XD_MAX_3D_SIZE) + 1;
@@ -542,7 +547,10 @@ xd_init_caps(struct xd_screen *screen)
       g->max_control_flow_depth = 32;
       g->max_inputs = st ? XD_MAX_VARYINGS : 16;
       g->max_outputs = st ? (screen->dev.client_programs ? XD_MAX_RTS : 1) : 1 + XD_MAX_VARYINGS;
-      g->max_const_buffer0_size = 4096;
+      /* 8 KiB: st/mesa reserves 9 vec4 of the vertex shader's for clip
+       * planes and the point size, which 4 KiB left below ES 3.0's 256;
+       * uniforms past the push bytes come from memory (xd_gl.c) */
+      g->max_const_buffer0_size = 8192;
       g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
       g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
       g->max_temps = 128;
