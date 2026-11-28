@@ -173,6 +173,7 @@ struct xd_shader {
     * RGBA8 attachment at offset 0, the original tail) */
    unsigned rt_count;
    uint8_t rt_format[8], rt_offset[8], rt_comps[8], rt_int[8];
+   bool rt_nowait;     /* fragment: no pixel waits or signals (xd_binary) */
    FILE *debug;
 };
 
@@ -212,9 +213,16 @@ struct xd_binary {
    uint8_t rt_offset[8];
    uint8_t rt_comps[8];
    uint8_t rt_int[8];
+   /* in, fragment shaders: a background (clear or load) program, which
+    * gets no pixel-ordering waits or signals (48/58): Apple's background
+    * programs have none, and the kernel's own clear and load programs run
+    * without them */
+   bool rt_nowait;
 };
 
 void xd_preprocess_nir(nir_shader *nir);
+/* a render pass's background program (clear or load per attachment) */
+nir_shader *xd_background_nir(struct xd_binary *bin, unsigned load_mask);
 bool xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug);
 extern const nir_shader_compiler_options xd_nir_options;
 

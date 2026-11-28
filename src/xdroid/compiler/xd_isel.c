@@ -2129,6 +2129,8 @@ static void
 push_pix(struct isel *c, unsigned op, unsigned mask)
 {
    struct xd_ins w = {.op = XD_OP_WAIT_PIX, .label = op | mask << 8};
+   if (c->s->rt_nowait)
+      return;
    push(c, &w);
 }
 

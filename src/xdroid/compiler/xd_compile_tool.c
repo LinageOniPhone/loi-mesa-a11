@@ -150,7 +150,8 @@ int
 main(int argc, char **argv)
 {
    if (argc < 4) {
-      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v] [--stage vert|frag]\n",
+      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v] [--stage vert|frag] [--rt I=F,OFF,COMPS,INT]...\n"
+                      "       [--background LOADMASK] (the driver's background program: no input file)\n",
               argv[0]);
       return 1;
    }
@@ -158,6 +159,7 @@ main(int argc, char **argv)
    mesa_shader_stage stage = MESA_SHADER_KERNEL;
    struct xd_binary bin = {0};
    unsigned blend = 0, fetch = 0, mask[8];
+   int background = -1; /* --background LOADMASK: the driver's background program */
    for (int i = 4; i < argc; ++i) {
       unsigned a, f, off, n, in;
       if (!strcmp(argv[i], "-v"))
@@ -190,6 +192,8 @@ main(int argc, char **argv)
          fetch |= 1u << a;
          mask[a] = m & 0xf;
       }
+      else if (!strcmp(argv[i], "--background") && i + 1 < argc)
+         background = (int)strtoul(argv[++i], NULL, 0);
       else if (!strcmp(argv[i], "--stage") && i + 1 < argc) {
          const char *st = argv[++i];
          stage = !strcmp(st, "vert") ? MESA_SHADER_VERTEX
@@ -201,6 +205,23 @@ main(int argc, char **argv)
       }
    }
 
+   if (background >= 0) {
+      glsl_type_singleton_init_or_ref();
+      nir_shader *nir = xd_background_nir(&bin, background);
+      xd_preprocess_nir(nir);
+      if (verbose)
+         nir_print_shader(nir, stderr);
+      if (!xd_compile_nir(nir, &bin, verbose ? stderr : NULL)) {
+         fprintf(stderr, "compilation failed\n");
+         return 1;
+      }
+      FILE *fp = fopen(argv[3], "wb");
+      fwrite(bin.code, 1, bin.size, fp);
+      fclose(fp);
+      printf("%s: %u bytes of A11 code, %u register halves\n", argv[3], bin.size, bin.nr_halves);
+      ralloc_free(nir);
+      return 0;
+   }
    int fd = open(argv[1], O_RDONLY);
    if (fd < 0) {
       perror(argv[1]);

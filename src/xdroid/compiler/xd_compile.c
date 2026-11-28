@@ -435,7 +435,7 @@ static bool
 compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
 {
    struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w,
-                         .rt_count = MIN2(out->rt_count, 8)};
+                         .rt_count = MIN2(out->rt_count, 8), .rt_nowait = out->rt_nowait};
    memcpy(s.rt_format, out->rt_format, sizeof(s.rt_format));
    memcpy(s.rt_offset, out->rt_offset, sizeof(s.rt_offset));
    memcpy(s.rt_comps, out->rt_comps, sizeof(s.rt_comps));
@@ -566,4 +566,48 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
    }
    ralloc_free(plain);
    return ok;
+}
+
+/*
+ * A background (clear or load) program for a render pass's attachments
+ * (bin's rt_*, the driver's xd_rt.c): attachment i stores its clear value,
+ * uniforms 4i..4i+3 (floats, or integers for integer formats), or with
+ * load_mask bit i the target's pixel, texture i read at the pixel clamped
+ * to uniforms 4i, 4i+1 (the last column and row: tiles reach past the
+ * image). Sets bin's inputs for it (no pixel waits, no z or w).
+ */
+nir_shader *
+xd_background_nir(struct xd_binary *bin, unsigned load_mask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &xd_nir_options,
+                                                  "xd_background");
+   nir_def *px = NULL;
+
+   bin->frag_z = bin->frag_w = -1;
+   bin->rt_nowait = true;
+   for (unsigned i = 0; i < bin->rt_count && i < 8; ++i) {
+      if (!bin->rt_comps[i])
+         continue;
+      const unsigned in = bin->rt_int[i];
+      const struct glsl_type *type = in == 1 ? glsl_uvec4_type()
+                                     : in == 2 ? glsl_ivec4_type() : glsl_vec4_type();
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, type, "colour");
+      out->data.location = FRAG_RESULT_DATA0 + i;
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+      nir_def *v;
+      if (!(load_mask >> i & 1)) {
+         v = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0), .base = 16 * i, .range = 16);
+      } else {
+         if (!px)
+            px = nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+         nir_def *last = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 0), .base = 16 * i,
+                                                .range = 8);
+         v = nir_txf(&b, nir_umin(&b, px, last), .texture_index = i, .sampler_index = i,
+                     .dim = GLSL_SAMPLER_DIM_2D,
+                     .dest_type = in == 1 ? nir_type_uint32 : in == 2 ? nir_type_int32
+                                                                      : nir_type_float32);
+      }
+      nir_store_var(&b, out, v, 0xf);
+   }
+   return b.shader;
 }
