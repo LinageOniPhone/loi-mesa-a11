@@ -318,7 +318,21 @@ xd_tex_layout(struct xd_resource *res)
       res->level_offset[l] = off;
       off += ALIGN_POT((uint64_t)bpp * xd_tex_level_pw(res, l) * xd_tex_level_ph(res, l), 128);
    }
-   res->layer_stride = ALIGN_POT(off, off >= 16384 ? 16384 : 128);
+   /* a mipmapped texture's layer stride as if the chain went down to 1x1,
+    * as the sampler reads it (texstorage3d with fewer levels than the full
+    * chain); one level: that level only (XD_LAYER_PARTIAL=1: the levels
+    * allocated only) */
+   uint64_t full = off;
+   /* (a 3D texture's chain counts its depth too) */
+   /* GL's full chain: floor(log2(the largest side)) + 1 levels (of the
+    * real size, not the padded one) */
+   const unsigned top = util_logbase2(MAX3(res->base.width0, res->base.height0,
+                                           res->base.target == PIPE_TEXTURE_3D ? res->base.depth0 : 1));
+   if (res->base.last_level && !getenv("XD_LAYER_PARTIAL"))
+      for (unsigned l = res->base.last_level + 1; l <= top; ++l)
+         full += ALIGN_POT((uint64_t)bpp * xd_tex_level_pw(res, l) * xd_tex_level_ph(res, l), 128);
+   res->layer_stride = ALIGN_POT(full, full >= 16384 ? 16384 : 128);
+   off = full;
    return xd_tex_layers(res) > 1 ? res->layer_stride * xd_tex_layers(res) : off;
 }
 
