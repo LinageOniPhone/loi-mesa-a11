@@ -346,6 +346,95 @@ lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * GLSL ES 3.00's packing builtins (st/mesa lowers them only with
+ * ARB_shading_language_packing): unorm/snorm through the float scale and
+ * round-to-even, halves through f2f16/f2f32, the 16- and 8-bit fields
+ * with shifts and masks.
+ */
+static nir_def *
+pack_fields(nir_builder *b, nir_def *v, unsigned bits)
+{
+   const unsigned n = v->num_components;
+   const uint32_t m = (1u << bits) - 1;
+   nir_def *r = nir_iand_imm(b, nir_channel(b, v, 0), m);
+   for (unsigned i = 1; i < n; ++i) {
+      nir_def *c = nir_channel(b, v, i);
+      if (i < n - 1)
+         c = nir_iand_imm(b, c, m);
+      r = nir_ior(b, r, nir_ishl_imm(b, c, i * bits));
+   }
+   return r;
+}
+
+static nir_def *
+unpack_fields(nir_builder *b, nir_def *u, unsigned n, unsigned bits, bool sign)
+{
+   nir_def *c[4];
+   for (unsigned i = 0; i < n; ++i) {
+      /* the field at the top, then shifted down (arithmetic for signed) */
+      nir_def *t = i == n - 1 ? u : nir_ishl_imm(b, u, 32 - (i + 1) * bits);
+      c[i] = sign ? nir_ishr_imm(b, t, 32 - bits) : nir_ushr_imm(b, t, 32 - bits);
+   }
+   return nir_vec(b, c, n);
+}
+
+static bool
+lower_packing(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   nir_def *r;
+   b->cursor = nir_before_instr(&alu->instr);
+   switch (alu->op) {
+   case nir_op_pack_unorm_2x16:
+   case nir_op_pack_unorm_4x8: {
+      const unsigned bits = alu->op == nir_op_pack_unorm_2x16 ? 16 : 8;
+      nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+      v = nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, v), (1u << bits) - 1));
+      r = pack_fields(b, nir_f2u32(b, v), bits);
+      break;
+   }
+   case nir_op_pack_snorm_2x16:
+   case nir_op_pack_snorm_4x8: {
+      const unsigned bits = alu->op == nir_op_pack_snorm_2x16 ? 16 : 8;
+      nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+      v = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+      v = nir_fround_even(b, nir_fmul_imm(b, v, (1u << (bits - 1)) - 1));
+      r = pack_fields(b, nir_f2i32(b, v), bits);
+      break;
+   }
+   case nir_op_unpack_unorm_2x16:
+   case nir_op_unpack_unorm_4x8: {
+      const unsigned bits = alu->op == nir_op_unpack_unorm_2x16 ? 16 : 8;
+      nir_def *u = unpack_fields(b, nir_ssa_for_alu_src(b, alu, 0), 32 / bits, bits, false);
+      r = nir_fdiv(b, nir_u2f32(b, u), nir_imm_float(b, (float)((1u << bits) - 1)));
+      break;
+   }
+   case nir_op_unpack_snorm_2x16:
+   case nir_op_unpack_snorm_4x8: {
+      const unsigned bits = alu->op == nir_op_unpack_snorm_2x16 ? 16 : 8;
+      nir_def *u = unpack_fields(b, nir_ssa_for_alu_src(b, alu, 0), 32 / bits, bits, true);
+      r = nir_fdiv(b, nir_i2f32(b, u), nir_imm_float(b, (float)((1u << (bits - 1)) - 1)));
+      r = nir_fmin(b, nir_fmax(b, r, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+      break;
+   }
+   case nir_op_pack_half_2x16: {
+      nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *h = nir_u2u32(b, nir_f2f16(b, v));
+      r = nir_ior(b, nir_channel(b, h, 0), nir_ishl_imm(b, nir_channel(b, h, 1), 16));
+      break;
+   }
+   case nir_op_unpack_half_2x16: {
+      nir_def *u = unpack_fields(b, nir_ssa_for_alu_src(b, alu, 0), 2, 16, false);
+      r = nir_f2f32(b, nir_u2u16(b, u));
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
 /* From spirv_to_nir's OpenCL kernel to the scalar, explicit-address NIR the
  * instruction selection takes: kernel arguments are load_kernel_input (byte
  * offsets), global memory 64-bit addresses. */
@@ -399,6 +488,7 @@ xd_preprocess_nir(nir_shader *nir)
                nir_metadata_control_flow, NULL);
    }
 
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_packing, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    optimize(nir);
