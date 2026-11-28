@@ -472,15 +472,21 @@ xd_init_caps(struct xd_screen *screen)
    caps->texture_float_linear = false;
    caps->generate_mipmap = true; /* on the CPU (xd_texture.c) */
    caps->blend_equation_separate = true;
-   caps->glsl_feature_level = 120;
+   /* GLSL ES 3.00: with the rest of compute_version_es2's list, Mesa
+    * offers OpenGL ES 3.0 without MESA_GLES_VERSION_OVERRIDE (desktop GL's
+    * compatibility profile stays at 1.20) */
+   caps->glsl_feature_level = 130;
    caps->glsl_feature_level_compatibility = 120;
-   caps->essl_feature_level = 100;
+   caps->essl_feature_level = 300;
    caps->max_texture_2d_size = 4096;
    /* the sample's constant offset: 4 bits per coordinate (xd_isel.c) */
    caps->min_texel_offset = -8;
    caps->max_texel_offset = 7;
    /* depth comparisons in the sample (GL_TEXTURE_COMPARE_MODE) */
    caps->texture_shadow_map = true;
+   /* textureLod and textureGrad in fragment shaders (xd_isel.c: the
+    * sample's explicit level and gradients); ES 3.0 needs them */
+   caps->fragment_shader_texture_lod = true;
    caps->max_texture_cube_levels = 13;
    /* OpenGL ES 3.0's minimums (the image state's fields allow more) */
    caps->max_texture_3d_levels = util_logbase2(XD_MAX_3D_SIZE) + 1;
