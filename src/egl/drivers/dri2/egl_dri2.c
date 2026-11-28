@@ -69,6 +69,7 @@
 #include "pipe/p_screen.h"
 #include "util/bitscan.h"
 #include "util/driconf.h"
+#include "util/format/u_format.h"
 #include "util/libsync.h"
 #include "util/os_file.h"
 #include "util/u_atomic.h"
@@ -466,6 +467,12 @@ dri2_add_config(_EGLDisplay *disp, const struct dri_config *dri_config,
 static int
 dri2_pbuffer_visual_index(enum pipe_format format)
 {
+   /* An sRGB config belongs to its linear visual: dri2_add_config() puts it
+    * in that EGL config's sRGB slot, which EGL_GL_COLORSPACE_SRGB_KHR picks
+    * (as platform_android.c and platform_wayland.c match by the linear
+    * format). Without this, pbuffers never got an sRGB config and an sRGB
+    * pbuffer silently fell back to the linear one. */
+   format = util_format_linear(format);
    for (unsigned i = 0; i < ARRAY_SIZE(dri2_pbuffer_visuals); i++) {
       if (dri2_pbuffer_visuals[i] == format)
          return i;
