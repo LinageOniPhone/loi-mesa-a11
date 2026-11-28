@@ -568,6 +568,10 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
    }
    /* OpenGL (st/mesa): lowered IO, packed uniforms (xd_gl.c) */
    if (nir->info.io_lowered) {
+      /* textureGrad on a cube map: NIR computes the level from the 3D
+       * gradients (an explicit-LOD sample), before the uniform layout
+       * reserves the size its query reads */
+      NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txd_cube_map = true });
       if (nir->info.stage == MESA_SHADER_VERTEX) {
          struct xd_vertex_layout all4;
          nir_shader *probe;
