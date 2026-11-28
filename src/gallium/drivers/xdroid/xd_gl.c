@@ -409,6 +409,14 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const struct xd_vertex_layout *vl = data;
 
+   /* gl_VertexID: the vertex's index (the index buffer's value, or the
+    * first vertex + the invocation), not the hardware's invocation index
+    * (the load_vertex_id pulled_vertex adds comes before, unvisited) */
+   if (intr->intrinsic == nir_intrinsic_load_vertex_id) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, pulled_vertex(b, vl->index_size));
+      return true;
+   }
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
    unsigned a = nir_intrinsic_base(intr), comp = nir_intrinsic_component(intr);
