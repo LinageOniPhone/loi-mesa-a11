@@ -17,8 +17,8 @@
  *               sampler and the tile offsets as uniforms; its main moves
  *               each offset into a register and emits the tile through
  *               the PBE: 71 R (I << 4) (K << 4 | 1) 00 74, I = the slot, K
- *               = 2 for 32-bit components, 4 for 8- and 16-bit ones
- *               (measured; XD_EOT_K overrides)
+ *               = 1 for 16-bit tile lanes, 2 for 32-bit ones, 4 for
+ *               the rest (measured; XD_EOT_K overrides)
  *   background  a fragment program compiled by x-droid's compiler: each
  *               cleared attachment stores its clear value (uniforms) with
  *               its format's tile store, each loaded one reads its
@@ -398,8 +398,10 @@ xd_rt_build(struct xd_context *ctx, const struct xd_rt_layout *l,
 {
    const bool trace = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
    const bool shared_r0 = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "eot-r0");
-   /* K: 2 for 32-bit components (F 2), 4 for 8- and 16-bit ones (1 is
-    * 16-bit only); measured on the phone with gles-test rtformats */
+   /* K: the tile's lane size, 1 for 16-bit lanes (F 1; RGB10A2UI's
+    * packing needs it, RGBA16 takes 4 too), 2 for 32-bit ones (F 2: 4
+    * stores zeros), 4 otherwise; measured on the phone (gles-test
+    * rtformats, fragment_out) */
    const char *ek = getenv("XD_EOT_K"), *ekr = getenv("XD_EOT_RESOLVE_K");
    const uint64_t bits = xd_rt_launch_bits(l, false);
    const uint32_t uoff = (uint32_t)(usc_va - XD_USC_BASE);
@@ -425,7 +427,7 @@ xd_rt_build(struct xd_context *ctx, const struct xd_rt_layout *l,
       const unsigned reg = shared_r0 ? 0 : 2 * nstore;
       *m++ = 0x02; *m++ = reg; *m++ = 2 * nstore; *m++ = 0x00;
       *m++ = 0x71; *m++ = reg << 2 | 1; *m++ = slot << 4;
-      unsigned K = l->F[i] == 2 ? 2 : 4;
+      unsigned K = l->F[i] == 2 ? 2 : l->F[i] == 1 ? 1 : 4;
       if (ek)
          K = env_k("XD_EOT_K", K);
       if (l->samples > 1 && ekr)

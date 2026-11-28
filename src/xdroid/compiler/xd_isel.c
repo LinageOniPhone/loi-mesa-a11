@@ -1314,10 +1314,15 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
             return;
          }
          const int a = frag_rt(sem.location);
-         if (a < 0 || (!c->s->rt_count && a > 0) || comp >= 4) {
+         if (a < 0 || comp >= 4) {
             fail(c, user, "fragment output");
             return;
          }
+         /* an output without an attachment (only DATA0 without
+          * xd_binary.rt_count, or past the pass's attachments): GL drops
+          * it */
+         if (a > 0 && a >= (int)c->s->rt_count)
+            return;
          c->color[a][comp] = v; /* stored at the end */
          return;
       }
