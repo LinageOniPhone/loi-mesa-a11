@@ -1436,13 +1436,17 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
             vl.per_instance |= 1u << a;
             divisor[a] = e->instance_divisor;
          }
-         if (xd_trace() && a == 0 && xd_resource(b->buffer.resource)->bo->map) {
+         if (xd_trace() && xd_resource(b->buffer.resource)->bo->map) {
+            /* the first two vertices' (or instances') words as floats */
             const float *f = (const float *)((const uint8_t *)xd_resource(b->buffer.resource)->bo->map +
                                              b->buffer_offset + e->src_offset +
-                                             (uint64_t)draws[0].start * stride);
-            fprintf(stderr, "xdroid: attribute 0 at %#" PRIx64 " (stride %u): %g %g %g %g | %g %g %g %g\n",
-                    addr, stride, f[0], f[1], f[2], f[3], f[stride / 4], f[stride / 4 + 1],
-                    f[stride / 4 + 2], f[stride / 4 + 3]);
+                                             (uint64_t)(e->instance_divisor ? info->start_instance
+                                                                            : draws[0].start) *
+                                                stride);
+            fprintf(stderr, "xdroid: attribute %u at %#" PRIx64 " (stride %u, %s%s): %g %g %g %g | "
+                    "%g %g %g %g\n", a, addr, stride, util_format_short_name(e->src_format),
+                    e->instance_divisor ? ", per instance" : "", f[0], f[1], f[2], f[3],
+                    f[stride / 4], f[stride / 4 + 1], f[stride / 4 + 2], f[stride / 4 + 3]);
          }
          pass_buffer(ctx, b->buffer.resource);
          memcpy(attrs + 16 * a, &addr, 8);
@@ -2459,21 +2463,27 @@ xd_draw_flush(struct xd_context *ctx)
        * (RGBA, top row first), for finding which pass went wrong */
       const char *dump = getenv("XD_DUMP_PASSES");
       const unsigned bpp = util_format_get_blocksize(ctx->target->format);
-      if (dump && !err && bpp == 4) {
+      if (dump && !err && (bpp == 4 || bpp == 1)) {
          static unsigned npass;
          uint8_t *px = malloc((size_t)W * H * 4);
          char path[512];
-         snprintf(path, sizeof(path), "%s/pass-%04u-%ux%u.pam", dump, npass++, W, H);
+         /* one-byte targets (Skia's R8 masks) as grey */
+         snprintf(path, sizeof(path), "%s/pass-%04u-%ux%u%s.pam", dump, npass++, W, H,
+                  bpp == 1 ? "-r8" : "");
          FILE *f = px ? fopen(path, "wb") : NULL;
          if (f) {
             if (rt->twiddled) {
                const struct pipe_box box = { .z = ctx->target_layer, .width = W, .height = H,
                                              .depth = 1 };
-               xd_tex_copy_box(rt, ctx->target_level, &box, px, W * 4, false);
+               xd_tex_copy_box(rt, ctx->target_level, &box, px, W * bpp, false);
             } else {
                for (unsigned y = 0; y < H; ++y)
-                  memcpy(px + (size_t)y * W * 4, (uint8_t *)rt->bo->map + (size_t)y * rt->stride,
-                         W * 4);
+                  memcpy(px + (size_t)y * W * bpp, (uint8_t *)rt->bo->map + (size_t)y * rt->stride,
+                         W * bpp);
+            }
+            for (size_t i = (size_t)W * H; bpp == 1 && i-- > 0;) {
+               px[4 * i] = px[4 * i + 1] = px[4 * i + 2] = px[i];
+               px[4 * i + 3] = 255;
             }
             const bool bgra = ctx->target->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
                               ctx->target->format == PIPE_FORMAT_B8G8R8X8_UNORM;
