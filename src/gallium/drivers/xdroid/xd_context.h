@@ -60,6 +60,8 @@ struct xd_context {
    float offset[3];                 /* glPolygonOffset's units, factor, then the clamp */
    struct pipe_sampler_view *fs_views[16]; /* fragment textures */
    uint64_t fs_samplers[16];        /* fragment samplers' words (0: none bound) */
+   struct pipe_sampler_view *vs_views[16]; /* vertex textures */
+   uint64_t vs_samplers[16];        /* vertex samplers' words (0: none bound) */
 
    /* GL state (xd_state.c): kept for the draw path, much of it not used yet */
    struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];

@@ -429,7 +429,8 @@ xd_init_caps(struct xd_screen *screen)
    caps->max_point_size = XD_POINT_SIZE_MAX;
    caps->max_point_size_aa = 1;
    caps->max_texture_anisotropy = 1;
-   caps->max_texture_lod_bias = 16;   /* the sampler's lod fields reach 14 (ES 3.0: 2) */
+   caps->max_texture_lod_bias = 16;
+   caps->max_texture_anisotropy = 16;   /* the sampler word's bits 20-22 (xd_texture.c) */   /* the sampler's lod fields reach 14 (ES 3.0: 2) */
    /* a uniform buffer is read where it is, at most this much of it
     * (OpenGL ES 3.0: at least 16 KB); its offset 16-byte aligned */
    caps->max_constant_buffer_size = 65536;
@@ -466,7 +467,7 @@ xd_init_caps(struct xd_screen *screen)
          &screen->base.shader_caps[st ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX];
 
       g->max_instructions = g->max_alu_instructions = 16384;
-      g->max_tex_instructions = g->max_tex_indirections = st ? 16384 : 0;
+      g->max_tex_instructions = g->max_tex_indirections = 16384;
       g->max_control_flow_depth = 32;
       g->max_inputs = st ? XD_MAX_VARYINGS : 16;
       g->max_outputs = st ? 1 : 1 + XD_MAX_VARYINGS;
@@ -477,7 +478,7 @@ xd_init_caps(struct xd_screen *screen)
       g->cont_supported = true;
       g->integers = true;
       g->fp16 = true;
-      g->max_texture_samplers = g->max_sampler_views = st ? XD_MAX_TEXTURES : 0;
+      g->max_texture_samplers = g->max_sampler_views = XD_MAX_TEXTURES;   /* vertex too */
       g->supported_irs = 1 << PIPE_SHADER_IR_NIR;
    }
 }

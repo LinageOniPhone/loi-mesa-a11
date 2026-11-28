@@ -442,6 +442,10 @@ xd_sampler_word(const struct pipe_sampler_state *ss)
     * Metal's notMipmapped), which then only picks min or mag: iOS's 0-14 */
    uint64_t w = lod(mip ? ss->min_lod : 0) | lod(mip ? ss->max_lod : 14) << 10;
 
+   /* anisotropic filtering: log2 of the maximum at bits 20-22 (iOS's
+    * maxAnisotropy 16: 4, capture aniso16) */
+   if (ss->max_anisotropy > 1)
+      w |= (uint64_t)MIN2(util_logbase2(ss->max_anisotropy), 4) << 20;
    if (ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR)
       w |= 1 << 23;
    if (ss->min_img_filter == PIPE_TEX_FILTER_LINEAR)

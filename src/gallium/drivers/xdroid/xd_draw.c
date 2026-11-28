@@ -129,10 +129,11 @@ struct xd_draw {
    uint32_t ispb[2];          /* stencil tests, pass type */
    uint32_t ispctl;
    float depth[2];            /* the viewport's z: translate, scale */
-   unsigned ntex;             /* fragment textures and samplers */
-   struct pipe_resource *tex[XD_MAX_TEXTURES]; /* referenced until the pass is submitted */
-   uint64_t tex_state[XD_MAX_TEXTURES][3];
-   uint64_t sampler[XD_MAX_TEXTURES];
+   unsigned ntex;             /* fragment textures and samplers (slots 0-15) */
+   unsigned vntex;            /* vertex ones (slots 16-31) */
+   struct pipe_resource *tex[2 * XD_MAX_TEXTURES]; /* referenced until the pass is submitted */
+   uint64_t tex_state[2 * XD_MAX_TEXTURES][3];
+   uint64_t sampler[2 * XD_MAX_TEXTURES];
    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
    bool has_viewport;
    float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
@@ -580,8 +581,8 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
       return NULL;
    }
    unsigned ntex = count_textures(nir);
-   if (ntex > XD_MAX_TEXTURES || (ntex && nir->info.stage != MESA_SHADER_FRAGMENT)) {
-      mesa_loge("xdroid: %u textures in a %s shader: up to 16, fragment shaders only so far", ntex,
+   if (ntex > XD_MAX_TEXTURES) {
+      mesa_loge("xdroid: %u textures in a %s shader: up to 16", ntex,
                 nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
       ralloc_free(nir);
       ralloc_free(gl_fs);
@@ -774,11 +775,14 @@ xd_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader, unsign
 {
    struct xd_context *ctx = xd_context(pctx);
 
-   if (shader != MESA_SHADER_FRAGMENT)
+   /* fragment and vertex textures (iOS loads a vertex texture's state in
+    * the vertex state program as the fragment one does) */
+   struct pipe_sampler_view **v = shader == MESA_SHADER_FRAGMENT ? ctx->fs_views
+                                  : shader == MESA_SHADER_VERTEX ? ctx->vs_views : NULL;
+   if (!v)
       return;
    for (unsigned i = 0; i < num + unbind_trailing && start + i < XD_MAX_TEXTURES; ++i)
-      pipe_sampler_view_reference(&ctx->fs_views[start + i],
-                                  i < num && views ? views[i] : NULL);
+      pipe_sampler_view_reference(&v[start + i], i < num && views ? views[i] : NULL);
 }
 
 static void *
@@ -795,11 +799,12 @@ static void
 xd_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader, unsigned start,
                        unsigned num, void **samplers)
 {
-   if (shader != MESA_SHADER_FRAGMENT)
+   uint64_t *w = shader == MESA_SHADER_FRAGMENT ? xd_context(pctx)->fs_samplers
+                 : shader == MESA_SHADER_VERTEX ? xd_context(pctx)->vs_samplers : NULL;
+   if (!w)
       return;
    for (unsigned i = 0; i < num && start + i < XD_MAX_TEXTURES; ++i)
-      xd_context(pctx)->fs_samplers[start + i] =
-         samplers && samplers[i] ? *(uint64_t *)samplers[i] : 0;
+      w[start + i] = samplers && samplers[i] ? *(uint64_t *)samplers[i] : 0;
 }
 
 static void
@@ -1079,6 +1084,12 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          return;
       }
    }
+   for (unsigned t = 0; t < ctx->vs->ntex; ++t) {
+      if (!ctx->vs_views[t]) {
+         mesa_loge("xdroid: the vertex shader samples texture %u, but none is bound", t);
+         return;
+      }
+   }
 
    /*
     * An OpenGL vertex shader: its variant for the bound vertex layout and
@@ -1344,7 +1355,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          .db = { db_units, ctx->offset[1], ctx->offset[2] },
          .sc = { ctx->scissor.minx, ctx->scissor.miny, ctx->scissor.maxx, ctx->scissor.maxy },
          .cull = prims[info->mode].obj ? 0 : ctx->cull, /* GL culls polygons only */
-         .ntex = ctx->fs->ntex,
+         .ntex = ctx->fs->ntex, .vntex = ctx->vs->ntex,
          .has_viewport = ctx->has_viewport,
          .vp = { ctx->viewport.translate[0], ctx->viewport.scale[0],
                  ctx->viewport.translate[1], ctx->viewport.scale[1] },
@@ -1384,7 +1395,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
        * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
        * with counter-clockwise fronts (xd_create_rasterizer_state);
        * points and lines are front */
-      /* textureSize: the views' sizes from their base levels */
+      /* textureSize: the views' sizes from their base levels (vertex too) */
+      for (unsigned t = 0; t < ctx->vs->ul.ntexq && ctx->vs->ul.texq >= 0; ++t) {
+         uint32_t sz[4] = { 0 };
+         if (t < XD_MAX_TEXTURES && ctx->vs_views[t])
+            xd_view_size((struct xd_sampler_view *)ctx->vs_views[t], sz);
+         memcpy(d.vcb.data + ctx->vs->ul.texq + 16 * t, sz, 16);
+         d.vcb.size = MAX2(d.vcb.size, (unsigned)ctx->vs->ul.texq + 16 * (t + 1));
+      }
       for (unsigned t = 0; t < ctx->fs->ul.ntexq && ctx->fs->ul.texq >= 0; ++t) {
          uint32_t sz[4] = { 0 };
          if (t < XD_MAX_TEXTURES && ctx->fs_views[t])
@@ -1436,6 +1454,19 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                                           ctx->fs_samplers[t] ? ctx->fs_samplers[t]
                                                               : XD_SAMPLER_NEAREST_CLAMP);
       }
+      /* the vertex shader's, in slots 16 on */
+      for (unsigned t = 0; t < d.vntex; ++t) {
+         struct pipe_resource *tex = ctx->vs_views[t]->texture;
+         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
+             !xd_resource(tex)->twiddled)
+            xd_zs_materialize(xd_resource(tex));
+         pipe_resource_reference(&d.tex[XD_MAX_TEXTURES + t], tex);
+         xd_image_state((struct xd_sampler_view *)ctx->vs_views[t],
+                        d.tex_state[XD_MAX_TEXTURES + t]);
+         d.sampler[XD_MAX_TEXTURES + t] =
+            xd_sampler_levels((struct xd_sampler_view *)ctx->vs_views[t],
+                              ctx->vs_samplers[t] ? ctx->vs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP);
+      }
       /* instances: a draw each until the draw command's instance count is
        * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the
        * per-instance attributes' rows in its push constants */
@@ -1443,7 +1474,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          struct xd_draw di = d;
          if (inst + 1 < info->instance_count) {
             /* every copy holds its own references (released per draw) */
-            for (unsigned t = 0; t < di.ntex; ++t)
+            for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
                if (di.tex[t])
                   p_atomic_inc(&di.tex[t]->reference.count);
             if (di.ib)
@@ -1466,7 +1497,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
          util_dynarray_append(&ctx->draws, struct xd_draw, di);
       }
       if (!info->instance_count) {
-         for (unsigned t = 0; t < d.ntex; ++t)
+         for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
             pipe_resource_reference(&d.tex[t], NULL);
          pipe_resource_reference(&d.ib, NULL);
       }
@@ -1489,13 +1520,15 @@ put64(uint8_t *p, uint64_t v)
 
 #define USC_PER_DRAW   0x180 /* vertex state program, fragment state program, varying block
                                * (3 copies of up to 1 + w + z + 16 + sprite words) */
-#define PPP_PER_DRAW   0x800 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
+#define PPP_PER_DRAW   0xa00 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
                               * texture states (0x500, 24 bytes each) and samplers (0x680,
                               * 8 bytes each) */
 #define PPP_VCB        0x100
 #define PPP_FCB        0x300
 #define PPP_TEX        0x500
 #define PPP_SAMPLER    0x680
+#define PPP_VTEX       0x800 /* the vertex textures' states (24 bytes each) */
+#define PPP_VSAMPLER   0x980 /* ... and samplers (8 bytes each) */
 
 /*
  * A stage's constants into uniform registers: one load per 32 words
@@ -1563,7 +1596,7 @@ mark_pass(struct xd_context *ctx, uint64_t point, struct xd_bo *usc, struct xd_b
    if (ctx->zs)
       xd_bo_use(xd_resource(ctx->zs)->bo, point);
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
-      for (unsigned t = 0; t < dr->ntex; ++t)
+      for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
          if (dr->tex[t])
             xd_bo_use(xd_resource(dr->tex[t])->bo, point);
       if (dr->ib)
@@ -1700,7 +1733,21 @@ xd_draw_flush(struct xd_context *ctx)
          any_dbias = true;
       }
 
-      /* the vertex state program */
+      /* the vertex state program: texture states and samplers first, as
+       * the fragment one (iOS's vertex-stage loads, capture vstex) */
+      if (dr->vntex) {
+         uint64_t ts_va = stream->va + pbase + PPP_VTEX, ss_va = stream->va + pbase + PPP_VSAMPLER;
+
+         for (unsigned t = 0; t < dr->vntex; ++t) {
+            for (unsigned k = 0; k < 3; ++k)
+               put64(pp + PPP_VTEX + 24 * t + 8 * k, dr->tex_state[XD_MAX_TEXTURES + t][k]);
+            put64(pp + PPP_VSAMPLER + 8 * t, dr->sampler[XD_MAX_TEXTURES + t]);
+         }
+         put64(u + off, 0x17 | (uint64_t)dr->vntex << 20 | (ts_va >> 2) << 26);
+         off += 8;
+         put64(u + off, 0x13 | (uint64_t)dr->vntex << 20 | (ss_va >> 2) << 26);
+         off += 8;
+      }
       memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
       if (dr->vcb.mem_ptr >= 0)
          put64(pp + PPP_VCB + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
@@ -1712,7 +1759,7 @@ xd_draw_flush(struct xd_context *ctx)
                      (nv == 4 ? 1ull << 36 : 0) | (uint64_t)(vmain >> 6) << 38);
       off += 8;
       u[off++] = 0x08; u[off++] = 0x01;
-      assert(off <= 0x40); /* uniforms 32 + launch 8 + stop */
+      assert(off <= 0x40); /* textures 16 + uniforms 32 + launch 8 + stop */
 
       /* the fragment state program: texture state and sampler first */
       off = 0x40;
@@ -1814,7 +1861,10 @@ xd_draw_flush(struct xd_context *ctx)
 
       /* the VDM words */
       vdm[nw++] = 0x48004000;
-      vdm[nw++] = uniform_chunks(dr->vcb.size); /* the vertex program's resource counts */
+      /* the vertex program's resource counts: uniform registers, textures
+       * / 8 << 4, samplers / 4 << 9 (iOS's vstex: 0x212) */
+      vdm[nw++] = uniform_chunks(dr->vcb.size) | DIV_ROUND_UP(dr->vntex, 8) << 4 |
+                  DIV_ROUND_UP(dr->vntex, 4) << 9;
       vdm[nw++] = vs_prog | 1 << 2;
       vdm[nw++] = 4 + nv + dr->psize; /* vertex outputs: position, the varyings, a point size */
       for (unsigned c = 0; c < 7; ++c) {
@@ -2023,7 +2073,7 @@ out:
    xd_bo_destroy(dev, usc);
    xd_bo_destroy(dev, stream);
    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
-      for (unsigned t = 0; t < dr->ntex; ++t)
+      for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
          pipe_resource_reference(&dr->tex[t], NULL);
       pipe_resource_reference(&dr->ib, NULL);
    }
@@ -2329,8 +2379,10 @@ xd_draw_fini(struct xd_context *ctx)
    xd_draw_flush(ctx);
    pipe_resource_reference(&ctx->target, NULL);
    pipe_resource_reference(&ctx->zs, NULL);
-   for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t)
+   for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t) {
       pipe_sampler_view_reference(&ctx->fs_views[t], NULL);
+      pipe_sampler_view_reference(&ctx->vs_views[t], NULL);
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->so); ++i)
       pipe_so_target_reference(&ctx->so[i], NULL);
    pipe_resource_reference(&ctx->xfb_spare, NULL);

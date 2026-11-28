@@ -2688,7 +2688,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
       xd_foreach_ins(s, I)
          if (I->op == XD_OP_TEX)
             last = I;
-      if (last)
+      /* fragment programs only: a vertex program has no helper
+       * invocations (Apple's vertex sample: byte 5 = 04, no 08) */
+      if (last && c.stage == MESA_SHADER_FRAGMENT)
          last->last = true;
    }
    if (c.stage == MESA_SHADER_VERTEX && !c.failed) {
