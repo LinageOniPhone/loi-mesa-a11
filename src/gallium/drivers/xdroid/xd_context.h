@@ -74,6 +74,7 @@ struct xd_context {
    float blend_color[4];
    struct pipe_depth_stencil_alpha_state *dsa; /* the depth and stencil tests (ISP words) */
    struct pipe_stencil_ref stencil_ref;
+   unsigned sample_mask;   /* glSampleCoverage's (pipe set_sample_mask) */
    bool has_zs;                     /* a depth buffer is bound */
    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
    struct pipe_resource *target;    /* colour buffer 0 (the client's tile programs: the

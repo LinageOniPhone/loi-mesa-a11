@@ -740,6 +740,104 @@ is_colour_store(const nir_instr *instr)
  * what the program writes, so a program without colour writes needs no
  * store of its own here.
  */
+/*
+ * Multisampled blending (bk->samples > 1), run from the compiler's
+ * preprocessing once outputs are intrinsics again (xd_gl_msaa_blend;
+ * nir_unlower_io_to_vars would merge the samples' stores): each colour
+ * store becomes one per sample, tagged with the sample in io_semantics'
+ * per_view and _pad bits (xd_binary.rt_per_sample), which nir_lower_blend
+ * copies onto its framebuffer read; the compiler reads and stores each
+ * sample with its own mask (the store keeps to the covered samples). The
+ * stores move to the program's end (where the preprocessing put them),
+ * after colour 0's alpha for alpha to coverage.
+ */
+static nir_def *
+split_samples(nir_shader *nir, const struct xd_blend_key *bk)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   nir_def *alpha = NULL;
+   nir_intrinsic_instr *stores[64];
+   unsigned ns = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+         const int a = (int)sem.location - FRAG_RESULT_DATA0;
+         if (a < 0 || a >= (int)bk->rt_count || !bk->rt_comps[a] || ns == ARRAY_SIZE(stores))
+            continue;
+         stores[ns++] = st;
+      }
+   }
+   for (unsigned i = 0; i < ns; ++i) {
+      nir_intrinsic_instr *st = stores[i];
+      nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+      nir_def *v = st->src[0].ssa;
+      const unsigned c0 = nir_intrinsic_component(st);
+      b.cursor = nir_after_impl(impl);
+      if (sem.location == FRAG_RESULT_DATA0 && c0 <= 3 && 3 < c0 + v->num_components)
+         alpha = nir_f2f32(&b, nir_channel(&b, v, 3 - c0));
+      for (unsigned smp = 0; smp < bk->samples; ++smp) {
+         sem.per_view = smp & 1;
+         sem._pad = smp >> 1;
+         nir_store_output(&b, v, st->src[1].ssa, .base = nir_intrinsic_base(st),
+                          .component = c0, .write_mask = nir_intrinsic_write_mask(st),
+                          .src_type = nir_intrinsic_src_type(st), .io_semantics = sem);
+      }
+      nir_instr_remove(&st->instr);
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   return alpha;
+}
+
+/* after the blend: samples outside the sample mask not stored; alpha to
+ * coverage keeps a sample's tile value unless round(alpha * samples) > the
+ * sample's index */
+static void
+mask_samples(nir_shader *nir, const struct xd_blend_key *bk, nir_def *alpha)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+         const int a = (int)sem.location - FRAG_RESULT_DATA0;
+         if (a < 0 || a >= (int)bk->rt_count || !bk->rt_comps[a])
+            continue;
+         const unsigned smp = sem.per_view | sem._pad << 1;
+         if (!(bk->smask >> smp & 1)) {
+            nir_instr_remove(instr);
+            continue;
+         }
+         if (!bk->a2c || !alpha)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *v = st->src[0].ssa;
+         sem.fb_fetch_output = true;
+         nir_def *dst = nir_load_output(&b, v->num_components, v->bit_size, nir_imm_int(&b, 0),
+                                        .component = nir_intrinsic_component(st),
+                                        .dest_type = nir_intrinsic_src_type(st),
+                                        .io_semantics = sem);
+         nir_def *cov = nir_fge_imm(&b, nir_fmul_imm(&b, alpha, bk->samples), smp + 0.5);
+         nir_src_rewrite(&st->src[0], nir_bcsel(&b, cov, v, dst));
+         nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
+         nir->info.fs.uses_fbfetch_output = true;
+      }
+   }
+   nir_progress(true, impl, nir_metadata_none);
+}
+
 static void
 lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
 {
@@ -768,6 +866,16 @@ lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
    NIR_PASS(_, nir, nir_lower_blend, &o);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, blend_constant, nir_metadata_control_flow,
             (void *)bk);
+}
+
+/* multisampled blending from the compiler's preprocessing (above) */
+void
+xd_gl_msaa_blend(nir_shader *nir, void *data)
+{
+   const struct xd_blend_key *bk = data;
+   nir_def *alpha = split_samples(nir, bk);
+   lower_blend_rt(nir, bk);
+   mask_samples(nir, bk, alpha);
 }
 
 /*
@@ -1142,7 +1250,8 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->rt_count)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, broadcast_color, nir_metadata_control_flow,
                (void *)bk);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on) {
+   /* (multisampled blending later: xd_gl_msaa_blend) */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on && bk->samples <= 1) {
       lower_blend(nir, bk);
       discard_to_select(nir);
    }

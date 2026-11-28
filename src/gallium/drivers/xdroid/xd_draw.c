@@ -358,13 +358,15 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
       memcpy(bin.rt_offset, bk->rt_offset, sizeof(bin.rt_offset));
       memcpy(bin.rt_comps, bk->rt_comps, sizeof(bin.rt_comps));
       memcpy(bin.rt_int, bk->rt_int, sizeof(bin.rt_int));
+      bin.rt_per_sample = bk->samples > 1;
    }
 
    if (xd_trace())
       fprintf(stderr, "xdroid: compiling the %s shader %s\n", vertex ? "vertex" : "fragment",
               nir->info.name ? nir->info.name : "");
 
-   xd_preprocess_nir(nir);
+   xd_preprocess_nir_hook(nir, !vertex && bk && bk->samples > 1 ? xd_gl_msaa_blend : NULL,
+                          (void *)bk);
    if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa"))
       nir_print_shader(nir, stderr);
    if (!xd_compile_nir(nir, &bin, getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa") ?
@@ -1483,6 +1485,18 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
       }
       if (ctx->blend && ctx->blend->logicop_enable)
          mesa_logw("xdroid: logic ops not supported yet: ignored");
+      /* multisampled: blending, colour masks, alpha to coverage and the
+       * sample mask per sample (xd_gl.c lower_blend_rt), translucent */
+      if (l->samples > 1) {
+         const unsigned all = (1u << l->samples) - 1;
+         const bool a2c = ctx->blend && ctx->blend->alpha_to_coverage;
+         if (bk.on || a2c || (ctx->sample_mask & all) != all) {
+            bk.samples = l->samples;
+            bk.smask = ctx->sample_mask & all;
+            bk.a2c = a2c;
+            translucent = true;
+         }
+      }
       if (ctx->fs->gl_fs) {
          if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks, &fs58))
             return;

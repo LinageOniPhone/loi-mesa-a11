@@ -916,6 +916,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
 
    if (!ctx)
       return NULL;
+   ctx->sample_mask = ~0u;
    struct pipe_context *p = &ctx->base;
    p->screen = screen;
    p->priv = priv;

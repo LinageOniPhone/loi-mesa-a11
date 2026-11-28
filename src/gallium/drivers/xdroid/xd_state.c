@@ -119,6 +119,7 @@ xd_set_stencil_ref(struct pipe_context *pctx, const struct pipe_stencil_ref ref)
 static void
 xd_set_sample_mask(struct pipe_context *pctx, unsigned mask)
 {
+   xd_context(pctx)->sample_mask = mask;
 }
 
 static void

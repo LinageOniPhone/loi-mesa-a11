@@ -61,6 +61,12 @@ struct xd_blend_key {
       bool on;
       unsigned rgb_func, rgb_src, rgb_dst, alpha_func, alpha_src, alpha_dst, colormask;
    } rt[8];
+   /* multisampled colour buffers (client programs) with blending, a colour
+    * mask, alpha to coverage or a sample mask: each sample blended and
+    * stored on its own (samples > 1), the samples smask keeps, alpha to
+    * coverage from colour 0's alpha */
+   unsigned samples, smask;
+   bool a2c;
 };
 
 /* a colour buffer's tile: 8-bit (and 10-bit), or the 16-bit packed formats'
@@ -71,6 +77,9 @@ struct xd_blend_key {
 /* a 16-bit packed format's clear colour as the two bytes in the tile */
 void xd_gl_pack16_clear(enum pipe_format f, const uint32_t raw[4], uint32_t out[4]);
 
+/* multisampled blending (xd_blend_key.samples > 1), from the compiler's
+ * preprocessing (xd_preprocess_nir_hook; data: the key) */
+void xd_gl_msaa_blend(struct nir_shader *nir, void *data);
 /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
 void xd_gl_normalize(struct nir_shader *nir);
 /* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 + 16 * n */
