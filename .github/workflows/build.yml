@@ -1,0 +1,155 @@
+name: Build
+# Compiles the drivers OrchardLinux ships from this fork, the way its package
+# builds them: the build() and package() of OrchardLinux/packages'
+# packages/mesa/arch/PKGBUILD, run on this checkout instead of the commit the
+# package pins, in the same Arch Linux ARM container the package is built in.
+# That is the Imagination PowerVR Vulkan driver (Wayland) and OpenGL through
+# Zink, llvmpipe and softpipe (X11 and Wayland), with exactly the package's
+# meson options; package() then checks that the drivers the image needs are
+# there. Build only: nothing is tested on a GPU or published.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    # The image OrchardLinux/packages pins for aarch64 (ci/containers.json).
+    container: docker.io/arch4edu/archlinuxarm@sha256:1db43d1af9917db5fd34af3dab64e2b229a21240e81bb765e3d2d3c34739d587
+    env:
+      ORCHARD_ARCH: aarch64
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 2G
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The package's recipe and the packages repository's container setup. The
+      # image has no git yet, so this comes as an archive: the whole small repository.
+      - uses: actions/checkout@v4
+        with:
+          repository: OrchardLinux/packages
+          path: packages
+          persist-credentials: false
+      # pacman made usable in a container and the system brought up to date, as
+      # for every package build there; then what makepkg would install: base-devel
+      # (the compiler: makepkg takes it as given, so the recipe does not list it)
+      # and the recipe's dependencies, those for every architecture and those for
+      # this one (depends_aarch64, makedepends_aarch64: clang, llvm, libclc...).
+      - name: Prepare the build system
+        run: |
+          bash packages/ci/prepare-pacman
+          pacman -S --noconfirm --needed base-devel git ccache
+          # shellcheck disable=SC1091
+          source packages/packages/mesa/arch/PKGBUILD
+          arch_depends="depends_${ORCHARD_ARCH}[@]" arch_makedepends="makedepends_${ORCHARD_ARCH}[@]"
+          pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}" \
+            "${!arch_depends}" "${!arch_makedepends}"
+          command -v cc gcc clang
+      - uses: actions/checkout@v4
+        with:
+          path: mesa
+          persist-credentials: false
+      # main keeps the compiler cache of its last build; a pull request only reads it.
+      - uses: actions/cache@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: .ccache
+          key: mesa-ccache-v1-aarch64-${{ github.sha }}
+          restore-keys: mesa-ccache-v1-aarch64-
+      - uses: actions/cache/restore@v4
+        if: github.event_name == 'pull_request'
+        with:
+          path: .ccache
+          key: mesa-ccache-v1-aarch64-${{ github.sha }}
+          restore-keys: mesa-ccache-v1-aarch64-
+      - name: Build as the package does
+        run: |
+          # makepkg's compiler flags; the recipe's options leave out LTO and debug.
+          # shellcheck disable=SC1091
+          source /etc/makepkg.conf
+          export CFLAGS CXXFLAGS LDFLAGS
+          # shellcheck disable=SC1091
+          source packages/packages/mesa/arch/PKGBUILD
+          # The recipe builds the source directory mesa-$_commit: this checkout.
+          work=$PWD/work
+          mkdir -p "$work"
+          ln -s "$GITHUB_WORKSPACE/mesa" "$work/mesa-${_commit}"
+          cp packages/packages/mesa/gpu-probe.c "$work/"
+          mkdir -p "$CCACHE_DIR"
+          ccache --zero-stats >/dev/null
+          started=$(date +%s)
+          # meson compiles through ccache when it finds it.
+          (cd "$work" && build)
+          export srcdir=$work pkgdir=$work/pkg
+          (cd "$work" && package)
+          # Keep only what this build used, so the saved cache stays one build large.
+          ccache --evict-older-than "$(( $(date +%s) - started + 60 ))s" >/dev/null
+          { echo 'Compiler cache:'; echo '```'; ccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          ls -l "$work/pkg/usr/lib/libvulkan_powervr_mesa.so" "$work"/pkg/usr/lib/libgallium-*.so
+  armv7h:
+    # The 32-bit boards' driver: sgx, the SGX543 Gallium driver, and softpipe,
+    # without LLVM, cross-compiled for armv7 with the toolchain and libraries of
+    # Ubuntu's armhf port. Cross, not in an armv7h container: not every arm64
+    # runner can run 32-bit code. A compile check only; OrchardLinux/packages
+    # builds the package itself.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mesa
+          persist-credentials: false
+      - name: Install the armhf toolchain and libraries
+        run: |
+          sudo dpkg --add-architecture armhf
+          # The archive mirrors carry amd64 only; armhf comes from the ports mirror.
+          sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports' \
+            'Suites: noble noble-updates' 'Components: main universe' 'Architectures: armhf' \
+            'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
+            sudo tee /etc/apt/sources.list.d/armhf.sources >/dev/null
+          sudo apt-get update -q
+          # GCC 14: the NEON intrinsics the driver's copies use (vld1q_u8_x4) are newer than GCC 13.
+          sudo apt-get install -y -q --no-install-recommends gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf \
+            pkgconf ninja-build bison flex python3-mako python3-yaml python3-ply python3-packaging \
+            libdrm-dev:armhf libexpat1-dev:armhf zlib1g-dev:armhf
+          pip install --user 'meson>=1.4'
+      - name: Build sgx and softpipe
+        run: |
+          cat > armv7.cross <<'CROSS'
+          [binaries]
+          c = 'arm-linux-gnueabihf-gcc-14'
+          cpp = 'arm-linux-gnueabihf-g++-14'
+          ar = 'arm-linux-gnueabihf-ar'
+          strip = 'arm-linux-gnueabihf-strip'
+          pkg-config = 'pkg-config'
+
+          [properties]
+          pkg_config_libdir = ['/usr/lib/arm-linux-gnueabihf/pkgconfig', '/usr/share/pkgconfig']
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'arm'
+          cpu = 'armv7'
+          endian = 'little'
+          CROSS
+          cd mesa
+          meson setup build --cross-file ../armv7.cross --buildtype=release -Db_ndebug=true -Dllvm=disabled \
+            -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers=sgx,softpipe -Dopengl=true -Dgles1=disabled \
+            -Dgles2=enabled -Degl=enabled -Dgbm=enabled -Dglx=disabled -Dglvnd=disabled -Dgallium-va=disabled \
+            -Dgallium-rusticl=false -Dgallium-extra-hud=false -Dlmsensors=disabled -Dvalgrind=disabled \
+            -Dlibunwind=disabled -Dteflon=false -Dzstd=disabled -Dshader-cache=disabled \
+            -Dmicrosoft-clc=disabled -Dspirv-tools=disabled -Dvideo-codecs= -Dtools= -Dvulkan-layers= \
+            -Dbuild-tests=false
+          ninja -C build
+          ls -l build/src/gallium/targets/dri/libgallium-*.so
+          grep -q apple_sgx build/src/gallium/targets/dri/libgallium-*.so
