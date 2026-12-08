@@ -21,6 +21,7 @@
 #include <xf86drm.h>
 
 #include "drm-uapi/pvr_drm.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_mman.h"
 #include "util/os_time.h"
@@ -196,6 +197,9 @@ struct agx_pvr_device {
    uint32_t free_list_handle;
 
    simple_mtx_t lock;
+   simple_mtx_t submit_lock;
+   uint32_t timeline_syncobj;
+   uint64_t timeline_seq;
    struct agx_pvr_hwrt_entry hwrt_cache[PVR_G10P_HWRT_CACHE_SIZE];
    uint64_t hwrt_lru_seq;
    struct agx_pvr_queue queues[PVR_G10P_MAX_QUEUES];
@@ -325,6 +329,7 @@ agx_pvr_open_device(struct agx_device *dev)
       return false;
 
    simple_mtx_init(&pvr->lock, mtx_plain);
+   simple_mtx_init(&pvr->submit_lock, mtx_plain);
    pvr->gen_heap_base = heaps[DRM_PVR_HEAP_GENERAL].base;
    pvr->gen_heap_size = heaps[DRM_PVR_HEAP_GENERAL].size;
    pvr->usc_heap_base = heaps[DRM_PVR_HEAP_USC_CODE].base;
@@ -337,6 +342,15 @@ agx_pvr_open_device(struct agx_device *dev)
    }
    dev->vm_id = vm_args.handle;
 
+   if (drmSyncobjCreate(dev->fd, 0, &pvr->timeline_syncobj) != 0) {
+      mesa_loge("agx_pvr: failed to create timeline syncobj: %m");
+      struct drm_pvr_ioctl_destroy_vm_context_args dvm = {.handle = dev->vm_id};
+      drmIoctl(dev->fd, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &dvm);
+      dev->vm_id = 0;
+      goto err_free;
+   }
+   pvr->timeline_seq = 0;
+
    pvr->fl_va = PVR_G10P_INTERNAL_VA + PVR_G10P_FL_VA_OFF;
    pvr->mlist_va = PVR_G10P_INTERNAL_VA + PVR_G10P_MLIST_VA_OFF;
    pvr->work_va = PVR_G10P_INTERNAL_VA + PVR_G10P_WORK_VA_OFF;
@@ -347,6 +361,7 @@ agx_pvr_open_device(struct agx_device *dev)
    return true;
 
 err_free:
+   simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    return false;
@@ -469,12 +484,24 @@ agx_pvr_close_device(struct agx_device *dev)
       pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->fl_va, PVR_G10P_FL_BO_SIZE,
                              pvr->fl_bo_handle, NULL);
 
+   if (pvr->timeline_syncobj) {
+      if (pvr->timeline_seq > 0) {
+         uint64_t seq = pvr->timeline_seq;
+         drmSyncobjTimelineWait(dev->fd, &pvr->timeline_syncobj, &seq, 1,
+                                INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                NULL);
+      }
+      drmSyncobjDestroy(dev->fd, pvr->timeline_syncobj);
+      pvr->timeline_syncobj = 0;
+   }
+
    if (dev->vm_id) {
       struct drm_pvr_ioctl_destroy_vm_context_args dvm = {.handle = dev->vm_id};
       drmIoctl(dev->fd, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &dvm);
       dev->vm_id = 0;
    }
 
+   simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    dev->pvr = NULL;
@@ -615,10 +642,28 @@ static int
 agx_pvr_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                 uint32_t count)
 {
+   struct agx_pvr_device *pvr = dev->pvr;
+   bool waited_for_unmap = false;
+
    for (uint32_t i = 0; i < count; i++) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
 
       if ((op->flags & DRM_ASAHI_BIND_UNBIND) || op->handle == 0) {
+         /* Ensure no in-flight GPU job in this VM is still reading this VA
+          * before removing the page table mapping.
+          */
+         if (!waited_for_unmap && pvr->timeline_syncobj) {
+            simple_mtx_lock(&pvr->lock);
+            uint64_t seq = pvr->timeline_seq;
+            simple_mtx_unlock(&pvr->lock);
+            if (seq > 0) {
+               drmSyncobjTimelineWait(dev->fd, &pvr->timeline_syncobj, &seq, 1,
+                                      INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                      NULL);
+            }
+            waited_for_unmap = true;
+         }
+
          struct drm_pvr_ioctl_vm_unmap_args unmap = {
             .vm_context_handle = dev->vm_id,
             .device_addr = op->addr,
@@ -626,10 +671,9 @@ agx_pvr_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          };
          int ret = drmIoctl(dev->fd, DRM_IOCTL_PVR_VM_UNMAP, &unmap);
          if (ret) {
-            fprintf(stderr,
-                    "agx_pvr: VM_UNMAP failed addr=0x%" PRIx64
-                    " size=0x%" PRIx64 ": %m\n",
-                    (uint64_t)op->addr, (uint64_t)op->range);
+            mesa_loge("agx_pvr: VM_UNMAP failed addr=0x%" PRIx64
+                      " size=0x%" PRIx64 ": %m",
+                      (uint64_t)op->addr, (uint64_t)op->range);
             return ret;
          }
       } else if (op->flags & DRM_ASAHI_BIND_SINGLE_PAGE) {
@@ -643,10 +687,9 @@ agx_pvr_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
             };
             int ret = drmIoctl(dev->fd, DRM_IOCTL_PVR_VM_MAP, &map);
             if (ret) {
-               fprintf(stderr,
-                       "agx_pvr: VM_MAP(single_page) failed addr=0x%" PRIx64
-                       ": %m\n",
-                       (uint64_t)(op->addr + off));
+               mesa_loge("agx_pvr: VM_MAP(single_page) failed addr=0x%" PRIx64
+                         ": %m",
+                         (uint64_t)(op->addr + off));
                return ret;
             }
          }
@@ -660,11 +703,10 @@ agx_pvr_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          };
          int ret = drmIoctl(dev->fd, DRM_IOCTL_PVR_VM_MAP, &map);
          if (ret) {
-            fprintf(stderr,
-                    "agx_pvr: VM_MAP failed handle=%u addr=0x%" PRIx64
-                    " size=0x%" PRIx64 " off=0x%" PRIx64 ": %m\n",
-                    op->handle, (uint64_t)op->addr, (uint64_t)op->range,
-                    (uint64_t)op->offset);
+            mesa_loge("agx_pvr: VM_MAP failed handle=%u addr=0x%" PRIx64
+                      " size=0x%" PRIx64 " off=0x%" PRIx64 ": %m",
+                      op->handle, (uint64_t)op->addr, (uint64_t)op->range,
+                      (uint64_t)op->offset);
             return ret;
          }
       }
@@ -738,6 +780,15 @@ agx_pvr_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
 {
    assert(bo->_map == NULL && "not double mapped");
 
+   int flags = MAP_SHARED | (fixed_addr ? MAP_FIXED : 0);
+   if (bo->prime_fd >= 0) {
+      bo->_map = os_mmap(fixed_addr, bo->size, PROT_READ | PROT_WRITE, flags,
+                         bo->prime_fd, 0);
+      if (bo->_map != MAP_FAILED)
+         return;
+      bo->_map = NULL;
+   }
+
    struct drm_pvr_ioctl_get_bo_mmap_offset_args args = {
       .handle = bo->uapi_handle,
    };
@@ -748,7 +799,6 @@ agx_pvr_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
       return;
    }
 
-   int flags = MAP_SHARED | (fixed_addr ? MAP_FIXED : 0);
    bo->_map = os_mmap(fixed_addr, bo->size, PROT_READ | PROT_WRITE, flags,
                       dev->fd, args.offset);
    if (bo->_map == MAP_FAILED) {
@@ -1164,13 +1214,22 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       cmd_ptr += hdr.size;
    }
 
-   /* Wire sync ops: first job waits on in_syncs, chain between jobs, last signals out_syncs */
+   /* Wire sync ops: first job waits on in_syncs + prior VM submit (to protect
+    * shared work_bo/free_list/hwrt), chain between jobs, last signals out_syncs
+    * + timeline_syncobj (so agx_pvr_bo_bind can safely wait before VM_UNMAP).
+    */
    const struct drm_asahi_sync *asahi_syncs =
       (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
 
+   simple_mtx_lock(&pvr->submit_lock);
+   simple_mtx_lock(&pvr->lock);
+   uint64_t prev_seq = pvr->timeline_seq;
+   uint64_t cur_seq = ++pvr->timeline_seq;
+   simple_mtx_unlock(&pvr->lock);
+
    for (unsigned i = 0; i < num_jobs; i++) {
-      uint32_t n_in = (i == 0) ? submit->in_sync_count : 1;
-      uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count : 1;
+      uint32_t n_in = (i == 0) ? (submit->in_sync_count + (prev_seq > 0 ? 1 : 0)) : 1;
+      uint32_t n_out = (i + 1 == num_jobs) ? (submit->out_sync_count + 1) : 1;
       uint32_t total = n_in + n_out;
 
       if (!total)
@@ -1178,6 +1237,8 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
       job_syncs[i] = calloc(total, sizeof(struct drm_pvr_sync_op));
       if (!job_syncs[i]) {
+         drmSyncobjTimelineSignal(dev->fd, &pvr->timeline_syncobj, &cur_seq, 1);
+         simple_mtx_unlock(&pvr->submit_lock);
          ret = -ENOMEM;
          goto out;
       }
@@ -1186,6 +1247,14 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       if (i == 0) {
          for (uint32_t s = 0; s < submit->in_sync_count; s++)
             job_syncs[i][k++] = translate_sync_op(&asahi_syncs[s], false);
+         if (prev_seq > 0) {
+            job_syncs[i][k++] = (struct drm_pvr_sync_op){
+               .handle = pvr->timeline_syncobj,
+               .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                        DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+               .value = prev_seq,
+            };
+         }
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i - 1],
@@ -1199,6 +1268,12 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             job_syncs[i][k++] =
                translate_sync_op(&asahi_syncs[submit->in_sync_count + s], true);
          }
+         job_syncs[i][k++] = (struct drm_pvr_sync_op){
+            .handle = pvr->timeline_syncobj,
+            .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+            .value = cur_seq,
+         };
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i],
@@ -1231,9 +1306,10 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
       ret = drmIoctl(dev->fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &submit_args);
       if (ret) {
-         fprintf(stderr,
-                 "agx_pvr: SUBMIT_JOBS failed (at job %u/%u): %m\n",
-                 b + submit_args.jobs.count, num_jobs);
+         mesa_loge("agx_pvr: SUBMIT_JOBS failed (at job %u/%u): %m",
+                   b + submit_args.jobs.count, num_jobs);
+         /* Signal timeline_syncobj on failure so future waits do not deadlock */
+         drmSyncobjTimelineSignal(dev->fd, &pvr->timeline_syncobj, &cur_seq, 1);
          break;
       }
 
@@ -1245,6 +1321,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
       b += count;
    }
+   simple_mtx_unlock(&pvr->submit_lock);
 
 out:
    for (unsigned i = 0; i < num_jobs; i++)

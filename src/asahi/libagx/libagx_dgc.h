@@ -317,8 +317,9 @@ agx_vdm_draw_g11(GLOBAL uint32_t *out, struct agx_draw draw,
       *(out++) = draw.b.ptr >> 32;
       *(out++) = draw.b.ptr & BITFIELD_MASK(32);
    } else {
-      *(out++) = draw.b.count[0];
-      *(out++) = draw.b.count[1];
+      uint32_t instances = draw.b.count[1];
+      *(out++) = instances ? draw.b.count[0] : 0;
+      *(out++) = instances ? instances - 1 : 0;
       *(out++) = draw.indexed ? draw.index_bias : draw.start;
    }
 

@@ -64,9 +64,9 @@ g10p_int_size_bits(agx_index s)
    case AGX_SIZE_16:
       return 0;
    case AGX_SIZE_32:
-      return 2;
-   case AGX_SIZE_64:
       return 1;
+   case AGX_SIZE_64:
+      return 2;
    default:
       UNREACHABLE("invalid integer size");
    }

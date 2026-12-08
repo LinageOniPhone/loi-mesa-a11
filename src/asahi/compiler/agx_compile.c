@@ -3769,8 +3769,12 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
    agx_lower_pseudo(ctx);
 
-   /* Set last-use bits after lowering pseudo for best results. */
-   agx_opt_register_cache(ctx);
+   /* Set last-use bits after lowering pseudo for best results.
+    * Skip on G10P: g10p_src_type() forces plain GPR reads, and G10P dest cache
+    * bits (bit 9 / 0x80) break register retention / instruction semantics.
+    */
+   if (!ctx->key->dev.g10p)
+      agx_opt_register_cache(ctx);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);

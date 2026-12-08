@@ -52,6 +52,7 @@ MESA_VK_LIB_SUFFIX_panfrost := panfrost
 MESA_VK_LIB_SUFFIX_virtio := virtio
 MESA_VK_LIB_SUFFIX_swrast := lvp
 MESA_VK_LIB_SUFFIX_imagination := powervr_mesa
+MESA_VK_LIB_SUFFIX_asahi := asahi
 
 include $(CLEAR_VARS)
 
