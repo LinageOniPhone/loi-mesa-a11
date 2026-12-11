@@ -1618,12 +1618,12 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 
    assert(batch->initialized);
 
-   /* G10P requires an explicit PPP terminate block before VDM stream terminate */
+   /* G10P requires an explicit PPP terminate block before VDM stream terminate.
+    * The tiler always counts in 32x32 tiles even when ISP uses 32x16 tiles.
+    */
    if (dev->params.gpu_generation == 10) {
-      unsigned tw = batch->tilebuffer_layout.tile_size >= 32 * 16 ? 32 : 16;
-      unsigned th = batch->tilebuffer_layout.tile_size <= 32 * 16 ? 16 : 32;
-      unsigned tx = DIV_ROUND_UP(MAX2(batch->key.width, 1u), tw);
-      unsigned ty = DIV_ROUND_UP(MAX2(batch->key.height, 1u), th);
+      unsigned tx = DIV_ROUND_UP(MAX2(batch->key.width, 1u), 32u);
+      unsigned ty = DIV_ROUND_UP(MAX2(batch->key.height, 1u), 32u);
       uint32_t term_words[3] = {
          0x02000000u,
          ((tx - 1) << 18) | (ty - 1),

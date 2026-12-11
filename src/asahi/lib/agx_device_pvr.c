@@ -49,9 +49,9 @@
 #define PVR_G10P_INTERNAL_VA  0x2400000000ull
 
 /* Internal PM / HWRT / scratch BO layout relative to PVR_G10P_INTERNAL_VA */
-#define PVR_G10P_FL_PAGES     1024u /* 4 MiB of PM pages */
+#define PVR_G10P_FL_PAGES     2048u /* 8 MiB of PM pages */
 #define PVR_G10P_FL_VA_OFF    0x000000ull
-#define PVR_G10P_FL_BO_SIZE   0x004000ull /* 16 KiB (>= 1024 * 4 B) */
+#define PVR_G10P_FL_BO_SIZE   0x004000ull /* 16 KiB (>= 2048 * 4 B) */
 
 #define PVR_G10P_MLIST_VA_OFF  0x100000ull
 #define PVR_G10P_MLIST_BO_SIZE 0x040000ull /* 256 KiB PM-protected MList */
@@ -952,11 +952,15 @@ fill_g10p_render_streams(struct agx_device *dev,
    unsigned tile_h = c->utile_height_px ? c->utile_height_px : 32u;
    unsigned samples = MAX2(c->samples, 1u);
 
-   unsigned tx = DIV_ROUND_UP(w, tile_w);
-   unsigned ty = DIV_ROUND_UP(h, tile_h);
+   /* The tiler always counts in 32x32 tiles; smaller ISP tiles multiply the
+    * ISP tiles per tiler tile (upt = utiles_per_tile) in isp_rgn (0x16048).
+    */
+   unsigned tx = DIV_ROUND_UP(w, 32u);
+   unsigned ty = DIV_ROUND_UP(h, 32u);
    unsigned mx = ALIGN_POT(DIV_ROUND_UP(tx, 4), 4);
    unsigned my = ALIGN_POT(DIV_ROUND_UP(ty, 4), 4);
-   uint64_t isp_rgn = (5ull * mx * my) >> 2;
+   unsigned upt = (32u / tile_w) * (32u / tile_h);
+   uint64_t isp_rgn = (5ull * mx * my * upt) >> 2;
 
    /* G10P tile_mode (0x10008): tile_w/h (32->0x2000/0x8000, 16->0x1000/0x4000)
     * | sample count log2 (1->0, 2->1, 4->2).
@@ -989,7 +993,7 @@ fill_g10p_render_streams(struct agx_device *dev,
    }
    g->fl_buf[0] = base + WORK_OFF_FL38;
    g->fl_buf[1] = base + WORK_OFF_FL58;
-   g->r64_0 = 0;
+   g->r64_0 = 0x200ull;
    g->r64_8 = 1;
    g->r_10130 = (uint32_t)sample_pos;
 
@@ -1019,18 +1023,12 @@ fill_g10p_render_streams(struct agx_device *dev,
    f->ext_hdr = PVR_STREAM_EXTHDR_FRAG_G10P;
    f->tile_mode = tile_mode;
 
-   /* G10P LoadShader word (0x15368): bits 0..7 USC counts, bit 8 imageblock
-    * non-empty, bits 17..21 ceil(imageblock_bytes/2048) (32->0), bits 22..23
-    * log2(samples), bits 32..35 pixel_bytes/8 (16->0).
+   /* G10P background header (0x15368) holds the USC resource counts and
+    * tilebuffer write mask (e.g. 0xffff8212 on iOS); tilebuffer size / pixel
+    * stride belong in the USC launch word (agx_usc_shader_g10p_frag) and
+    * 0x11f70 (f->tib).
     */
-   uint64_t bg0 = c->bg.rsrc_spec & 0x7fffull;
-   if (tib > 0) {
-      unsigned log2_s = (samples >= 4) ? 2u : (samples >= 2) ? 1u : 0u;
-      unsigned pbytes8 = (c->sample_size_B / 8u) & 0xfu;
-      bg0 |= BITFIELD64_BIT(8) | ((uint64_t)(tib & 0x1fu) << 17) |
-             ((uint64_t)log2_s << 22) | ((uint64_t)pbytes8 << 32);
-   }
-   f->bg[0] = bg0;
+   f->bg[0] = c->bg.rsrc_spec;
    f->bg[1] = c->bg.usc;
    f->sample_pos = sample_pos;
    f->r_15048 = 0;
@@ -1046,7 +1044,8 @@ fill_g10p_render_streams(struct agx_device *dev,
    f->tib = tib;
    f->r_15358 = 0x1fu;
    f->r_10038 =
-      (c->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) ? 0x10000ull : 0ull;
+      0x280ull |
+      ((c->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) ? 0x10000ull : 0ull);
 }
 
 static struct drm_pvr_sync_op

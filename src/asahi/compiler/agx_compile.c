@@ -656,6 +656,15 @@ agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
       return;
    }
 
+   /* On G10P, Apple emits wait_pix 0xc200 (48 00 c2 00) once before the first
+    * tile access, discard, or depth output (per docs/G10-TILE-STORES.md).
+    */
+   if (b->shader->key->dev.g10p && !b->shader->g10p_pix_prelude) {
+      agx_wait_pix(b, 0xc200);
+      if (b->shader->total_nesting == 0)
+         b->shader->g10p_pix_prelude = true;
+   }
+
    agx_wait_pix(b, mask);
 
    /* Only mark the fence as waited if we're not in control flow. Eventually we
@@ -725,7 +734,10 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
    b->shader->out->writes_sample_mask = true;
 
    agx_wait_pixel_mask(b, 0x1);
-   return agx_zs_emit(b, agx_src_index(&instr->src[0]), zs, base);
+   agx_instr *I = agx_zs_emit(b, agx_src_index(&instr->src[0]), zs, base);
+   if (b->shader->key->dev.g10p && !b->shader->key->fs.ignore_tib_dependencies)
+      agx_signal_pix(b, 0x1);
+   return I;
 }
 
 static void
@@ -1447,8 +1459,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       if (!no_tests)
          agx_wait_pixel_mask(b, 0x1);
 
-      return agx_sample_mask(b, agx_src_index(&instr->src[0]),
-                             agx_src_index(&instr->src[1]));
+      agx_instr *I = agx_sample_mask(b, agx_src_index(&instr->src[0]),
+                                     agx_src_index(&instr->src[1]));
+      if (!no_tests && b->shader->key->dev.g10p &&
+          !b->shader->key->fs.ignore_tib_dependencies)
+         agx_signal_pix(b, 0x1);
+      return I;
    }
 
    case nir_intrinsic_load_back_face_agx:

@@ -80,6 +80,59 @@ agx_usc_shader_g11(struct agx_usc_builder *b, uint32_t code, unsigned nr_gprs,
 }
 
 /*
+ * G10P (A11) fragment / background / end-of-tile USC launch word (per Apple
+ * iOS 16 captures and x-droid's docs/G10-CAPTURES-SET4.md section 3.2):
+ *   [3:0]   = 0xf (tag)
+ *   [7:4]   = register chunks of 16 halves (0 = 16 chunks = 256 halves)
+ *   [8]     = 1 when tilebuffer is non-empty
+ *   [9]     = 1 for multisampled draw fragment shaders
+ *   [10]    = 1 for draw fragment shaders (0 for background / end-of-tile)
+ *   [15]    = 1 when draw fragment shader loads varyings
+ *   [16]    = 1
+ *   [21:19] = tilebuffer size one-hot: <=8 KiB bit 19, <=16 KiB bit 20,
+ *             <=32 KiB bit 21
+ *   [23:22] = log2(samples) (0: 1x, 1: 2x, 2: 4x)
+ *   [35:32] = pixel bytes / 8 (1..8)
+ *   [37:36] = 3 on background / end-of-tile launch words
+ *   [63:38] = main shader USC offset >> 6
+ */
+static inline void
+agx_usc_shader_g10p_frag(struct agx_usc_builder *b, uint32_t code,
+                         unsigned nr_gprs, unsigned sample_size_B,
+                         unsigned tile_size, unsigned samples, bool is_draw,
+                         bool has_varyings)
+{
+   unsigned chunks = DIV_ROUND_UP(MAX2(nr_gprs, 1u), 16u) & 0xfu;
+   uint64_t w = 0xfull | ((uint64_t)chunks << 4) | BITFIELD64_BIT(16) |
+                ((uint64_t)(code >> 6) << 38);
+
+   if (is_draw) {
+      w |= BITFIELD64_BIT(10);
+      if (has_varyings)
+         w |= BITFIELD64_BIT(15);
+      if (samples > 1)
+         w |= BITFIELD64_BIT(9);
+   } else {
+      w |= 3ull << 36;
+   }
+
+   unsigned pbytes = sample_size_B ? ALIGN_POT(sample_size_B, 8) : 0;
+   unsigned tb = pbytes * tile_size * MAX2(samples, 1u);
+   if (tb) {
+      uint64_t onehot = tb <= 8192    ? BITFIELD64_BIT(19)
+                        : tb <= 16384 ? BITFIELD64_BIT(20)
+                                      : BITFIELD64_BIT(21);
+      uint64_t sc = samples >= 4 ? 2ull : samples >= 2 ? 1ull : 0ull;
+
+      w |= BITFIELD64_BIT(8) | onehot | (sc << 22) |
+           ((uint64_t)((pbytes / 8u) & 0xfu) << 32);
+   }
+
+   memcpy(b->head, &w, 8);
+   b->head += 8;
+}
+
+/*
  * G11 fragment programs describe the tilebuffer in the same word, as Metal's
  * LoadShader::setFragmentImageBlockData does: bytes per pixel in 8-byte units
  * at 35:32, the tile layout at 31:26 (47 for 32x32 tiles, 63 for 32x16, 54

@@ -475,10 +475,17 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
 
 #if AGX_G11
-   agx_usc_shader_g11_frag(&b, agx_usc_addr(&dev->dev, shader->ptr +
-                                               shader->info.main_offset),
-                           shader->info.nr_gprs, agx_g11_tib_size_B(&key.tib),
-                           key.tib.tile_size);
+   if (dev->dev.params.gpu_generation == 10) {
+      agx_usc_shader_g10p_frag(
+         &b, agx_usc_addr(&dev->dev, shader->ptr + shader->info.main_offset),
+         shader->info.nr_gprs, agx_g11_tib_size_B(&key.tib), key.tib.tile_size,
+         key.tib.nr_samples, false, false);
+   } else {
+      agx_usc_shader_g11_frag(&b, agx_usc_addr(&dev->dev, shader->ptr +
+                                                  shader->info.main_offset),
+                              shader->info.nr_gprs, agx_g11_tib_size_B(&key.tib),
+                              key.tib.tile_size);
+   }
 #else
    agx_usc_pack(&b, SHADER, cfg) {
       cfg.code = agx_usc_addr(&dev->dev, shader->ptr);
@@ -692,9 +699,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * Layered renders record every layer's stream up front and keep it, and
     * so do renders that clear part of the image with draws.
     */
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   render->g11_tib = (dev->dev.params.gpu_generation != 10) &&
-                     (render->g11_layers != 0 || incomplete_render_area);
+   render->g11_tib = render->g11_layers != 0 || incomplete_render_area;
    if (!render->g11_tib)
       agx_tilebuffer_drop_g11_tib(&render->tilebuffer);
 
@@ -3998,9 +4003,6 @@ static void hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id,
 static bool
 hk_g11_tib_on(struct hk_cmd_buffer *cmd)
 {
-   if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation == 10)
-      return false;
-
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    VkRenderingAttachmentInfo atts[HK_MAX_RTS] = {0};
    struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout(

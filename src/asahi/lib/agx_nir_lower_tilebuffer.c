@@ -464,7 +464,7 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          store_memory(b, ctx->bindless_base, tib->nr_samples, logical_format,
                       rt, value, ctx->write_samples);
          ctx->any_memory_stores = true;
-      } else {
+      } else if (!tib->g11_tib[rt]) {
          store_tilebuffer(b, tib, format, logical_format, rt, value,
                           ctx->write_samples, write_mask);
       }

@@ -661,9 +661,13 @@ agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
       agx_index sample_index = load ? I->src[0] : I->src[1];
       agx_index coords = load ? I->src[1] : I->src[2];
 
-      g10p_assert(I, reg.type == AGX_INDEX_REGISTER && reg.value < 0x100);
-      g10p_assert(I, I->format < AGX_FORMAT_RGB10A2);
-      g10p_assert(I, I->mask < 0x10 && I->pixel_offset < 0x100);
+      /* On G10P, the tile register field is 6 bits (r0-r31 halves only) and
+       * byte 5 (bits 40-47) is always 0 (docs/G10-TILE-STORES.md section 1/6).
+       */
+      g10p_assert(I, reg.type == AGX_INDEX_REGISTER && reg.value < 64);
+      g10p_assert(I, reg.size != AGX_SIZE_32 || (reg.value & 1) == 0);
+      g10p_assert(I, I->format < 16 && I->format != AGX_FORMAT_F16);
+      g10p_assert(I, I->mask < 0x10 && I->pixel_offset < 64);
       g10p_assert(I, sample_index.type == AGX_INDEX_IMMEDIATE &&
                         sample_index.value < 0x100);
       g10p_assert(I, I->explicit_coords == (coords.type == AGX_INDEX_REGISTER));
@@ -675,7 +679,7 @@ agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
          ((uint64_t)(C & 0xf) << 16) |
          ((uint64_t)(I->pixel_offset & 0xf) << 20) |
          ((uint64_t)(I->pixel_offset >> 4) << 32) |
-         ((uint64_t)(C >> 4) << 36) | ((uint64_t)(reg.value >> 6) << 40) |
+         ((uint64_t)(C >> 4) << 36) |
          ((uint64_t)(I->format >> 3) << 48) |
          ((reg.size == AGX_SIZE_32) ? BITFIELD64_BIT(49) : 0) |
          (I->explicit_coords ? BITFIELD64_BIT(50) : 0) |

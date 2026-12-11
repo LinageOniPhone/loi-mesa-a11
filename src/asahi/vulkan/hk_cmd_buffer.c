@@ -927,9 +927,17 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
-      agx_usc_shader_g11_frag(
-         &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
-         linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+      if (dev->dev.params.gpu_generation == 10) {
+         agx_usc_shader_g10p_frag(
+            &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
+            linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size,
+            tib->nr_samples, true, linked->b.cf.nr_bindings > 0);
+         agx_usc_push_packed(&b, FRAGMENT_PROPERTIES, linked->b.fragment_props);
+      } else {
+         agx_usc_shader_g11_frag(
+            &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
+            linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+      }
    }
 #endif
 

@@ -505,6 +505,9 @@ typedef struct {
    /* Mask of pixel fences we've definitely already waited for. */
    uint16_t already_pixel_waited;
 
+   /* On G10P, whether wait_pix 0xc200 (48 00 c2 00) has already been emitted. */
+   bool g10p_pix_prelude;
+
    /* Has r0l been zeroed yet due to control flow? */
    bool any_cf;
 

@@ -3238,15 +3238,41 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
       unsigned gprs = linked ? linked->nr_gprs : cs->b.info.nr_gprs;
 
       /* Spills take the whole window, see agx_lower_spill.c */
-      if (stage == MESA_SHADER_FRAGMENT)
-         agx_usc_shader_g11_frag(
-            &b, code, gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
-            batch->tilebuffer_layout.tile_size);
-      else
+      if (stage == MESA_SHADER_FRAGMENT) {
+         if (dev->params.gpu_generation == 10) {
+            agx_usc_shader_g10p_frag(
+               &b, code, gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
+               batch->tilebuffer_layout.tile_size,
+               batch->tilebuffer_layout.nr_samples, true,
+               linked ? linked->cf.nr_bindings > 0 : false);
+
+            /* G10P fragment state programs emit 58 MM 02 00 (pixel-order
+             * start-of-program signal) right after the launch word
+             * (docs/G10-CAPTURES-SET4.md section 4).
+             */
+            if (linked) {
+               agx_usc_push_packed(&b, FRAGMENT_PROPERTIES,
+                                   linked->fragment_props);
+            } else {
+               agx_usc_pack(&b, FRAGMENT_PROPERTIES, cfg) {
+                  cfg.early_z_testing = true;
+                  cfg.unk_2 = true;
+                  cfg.unk_3 = 0xf;
+                  cfg.unk_4 = 0x2;
+                  cfg.unk_5 = 0x0;
+               }
+            }
+         } else {
+            agx_usc_shader_g11_frag(
+               &b, code, gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
+               batch->tilebuffer_layout.tile_size);
+         }
+      } else {
          agx_usc_shader_g11(&b, code, gprs,
                             cs->b.info.spill_stride
                                ? AGX_G11_SPILL_TOP
                                : cs->b.info.local_size + variable_shared_mem);
+      }
    } else {
       if (stage == MESA_SHADER_FRAGMENT) {
          agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
@@ -3513,10 +3539,18 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
    assert(shader->info.rodata.size_16 == 0);
 
    if (AGX_G11) {
-      agx_usc_shader_g11_frag(
-         &b, agx_usc_addr(dev, shader->ptr + shader->info.main_offset),
-         shader->info.nr_gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
-         batch->tilebuffer_layout.tile_size);
+      if (dev->params.gpu_generation == 10) {
+         agx_usc_shader_g10p_frag(
+            &b, agx_usc_addr(dev, shader->ptr + shader->info.main_offset),
+            shader->info.nr_gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
+            batch->tilebuffer_layout.tile_size,
+            batch->tilebuffer_layout.nr_samples, false, false);
+      } else {
+         agx_usc_shader_g11_frag(
+            &b, agx_usc_addr(dev, shader->ptr + shader->info.main_offset),
+            shader->info.nr_gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
+            batch->tilebuffer_layout.tile_size);
+      }
    } else {
       agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
 
@@ -3853,8 +3887,11 @@ agx_g11_encode_ppp(struct agx_batch *batch, uint8_t **out,
                       (depth & BITFIELD_BIT(21)) |
                       (((fs_control >> 29) & 7) << 24) | (type << 28);
 
-      if (ctx->fs->b.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED)
+      if (ctx->fs->b.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED) {
          face |= BITFIELD_BIT(20);
+         if (agx_device(ctx->base.screen)->params.gpu_generation == 10)
+            control |= BITFIELD_BIT(26);
+      }
 
       bool twosided = ctx->zs->base.stencil[1].enabled;
 
@@ -5525,11 +5562,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          util_framebuffer_get_num_layers(&batch->key) > 1);
 
       unsigned copied = 0;
-      if (agx_device(ctx->base.screen)->params.gpu_generation != 10) {
-         u_foreach_bit(rt, reads) {
-            if (tib.g11_tib[rt])
-               copied |= BITFIELD_BIT(rt);
-         }
+      u_foreach_bit(rt, reads) {
+         if (tib.g11_tib[rt])
+            copied |= BITFIELD_BIT(rt);
       }
 
       if (copied && !batch->g11_tib) {
@@ -5544,6 +5579,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          }
 
          batch->g11_tib = true;
+         ctx->dirty |= AGX_DIRTY_FS | AGX_DIRTY_FS_PROG;
       }
 
       if ((reads & ~copied) &&
